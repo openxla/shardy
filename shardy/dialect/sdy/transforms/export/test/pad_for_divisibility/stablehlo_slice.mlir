@@ -104,3 +104,15 @@ func.func @strided_slice_unpadded_dim(%arg0: tensor<7x10xf32>) -> tensor<7x5xf32
   %2 = sdy.all_gather [{"x"}, {}] %1 out_sharding=<@mesh_4_2, [{}, {}]> : tensor<7x5xf32>
   return %2 : tensor<7x5xf32>
 }
+
+// CHECK-LABEL: func @result_indivisible_preserves_frontend_attrs
+// CHECK-SAME:    (%[[ARG0:.*]]: tensor<4x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) -> tensor<3x8xbf16> {
+func.func @result_indivisible_preserves_frontend_attrs(%arg0: tensor<4x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) -> tensor<3x8xbf16> {
+  // CHECK-NEXT: %[[SLICE:.*]] = stablehlo.slice %[[ARG0]] [0:4, 0:8] {mhlo.frontend_attributes = {allow_excess_precision = "false", custom_window_bounds = "1,1"}, mhlo.layout_mode = "default", sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<4x8xbf16>) -> tensor<4x8xbf16>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x"}, {}] %[[SLICE]] out_sharding=<@mesh_4_2, [{}, {}]> : tensor<4x8xbf16>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:3, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {}]>]>} : (tensor<4x8xbf16>) -> tensor<3x8xbf16>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<3x8xbf16>
+  %0 = stablehlo.slice %arg0 [0:3, 0:8] {mhlo.frontend_attributes = {allow_excess_precision = "false", custom_window_bounds = "1,1", iteration_bounds = "4,1", output_window_bounds = "1,1"}, mhlo.layout_mode = "default", sdy.propagation_edges = #sdy.propagation_edges<[{step-0 = [{"x" = operand-0 -> [result-0]}]}]>, sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>, sdy.sharding_origins = [{x = "input: 0"}], sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([k, j]) {i=4, j=8, k=3} need_replication={i, k}>} : (tensor<4x8xbf16>) -> tensor<3x8xbf16>
+  %1 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh_4_2, [{}, {}]> : tensor<3x8xbf16>
+  return %1 : tensor<3x8xbf16>
+}
