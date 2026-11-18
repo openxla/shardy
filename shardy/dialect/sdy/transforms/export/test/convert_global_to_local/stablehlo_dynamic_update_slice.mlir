@@ -264,3 +264,82 @@ func.func @single_element_slice_narrow_i8_index(%arg0: tensor<200x4xf32> {sdy.sh
   return %0 : tensor<200x4xf32>
 }
 
+// Verifies that discardable attributes outside the sdy dialect such as
+// mhlo.frontend_attributes are preserved on both the local
+// dynamic_update_slice and the masking select op for dynamic and constant
+// single shard updates, while sdy attributes such as sdy.sharding and
+// sdy.sharding_rule are excluded.
+// CHECK-LABEL: func @single_element_slice_dynamic_index_preserves_frontend_attrs
+// CHECK-SAME:    (%[[OPERAND:.*]]: tensor<8x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>},
+// CHECK-SAME:     %[[UPDATE:.*]]: tensor<1x8xbf16>, %[[IDX0:.*]]: tensor<i32>, %[[IDX1:.*]]: tensor<i32>)
+// CHECK:       %[[LOCAL_DUS:.*]] = stablehlo.dynamic_update_slice %[[OPERAND]], %[[UPDATE]], %{{.*}}, %[[IDX1]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}} : (tensor<8x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<8x8xbf16>
+// CHECK-NEXT:  %[[MASK:.*]] = stablehlo.broadcast_in_dim %{{.*}}, dims = [] : (tensor<i1>) -> tensor<8x8xi1>
+// CHECK-NEXT:  %[[RES:.*]] = stablehlo.select %[[MASK]], %[[LOCAL_DUS]], %[[OPERAND]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}} : tensor<8x8xi1>, tensor<8x8xbf16>
+// CHECK-NEXT:  return %[[RES]] : tensor<8x8xbf16>
+func.func @single_element_slice_dynamic_index_preserves_frontend_attrs(%arg0: tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}, %arg1: tensor<1x8xbf16>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> (tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}) {
+  %0 = stablehlo.dynamic_update_slice %arg0, %arg1, %arg2, %arg3 {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{"x"}, {}]>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, k], [j, k], [], [])->([i, k]) {i=16, j=1, k=8} permutation={i, j}>} : (tensor<16x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<16x8xbf16>
+  return %0 : tensor<16x8xbf16>
+}
+
+// CHECK-LABEL: func @single_shard_constant_index_preserves_frontend_attrs
+// CHECK-SAME:    (%[[OPERAND:.*]]: tensor<4x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>},
+// CHECK-SAME:     %[[UPDATE:.*]]: tensor<4x8xbf16>)
+// CHECK:       %[[LOCAL_DUS:.*]] = stablehlo.dynamic_update_slice %[[OPERAND]], %[[UPDATE]], %{{.*}}, %{{.*}} {mhlo.frontend_attributes = {allow_excess_precision = "false"}} : (tensor<4x8xbf16>, tensor<4x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<4x8xbf16>
+// CHECK-NEXT:  %[[MASK:.*]] = stablehlo.broadcast_in_dim %{{.*}}, dims = [] : (tensor<i1>) -> tensor<4x8xi1>
+// CHECK-NEXT:  %[[RES:.*]] = stablehlo.select %[[MASK]], %[[LOCAL_DUS]], %[[OPERAND]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}} : tensor<4x8xi1>, tensor<4x8xbf16>
+// CHECK-NEXT:  return %[[RES]] : tensor<4x8xbf16>
+func.func @single_shard_constant_index_preserves_frontend_attrs(%arg0: tensor<8x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}, %arg1: tensor<4x8xbf16>) -> (tensor<8x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}) {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %0 = stablehlo.dynamic_update_slice %arg0, %arg1, %c0, %c0 {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{"x"}, {}]>]>} : (tensor<8x8xbf16>, tensor<4x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<8x8xbf16>
+  return %0 : tensor<8x8xbf16>
+}
+
+// Verifies that mhlo.original_value is only placed on the masked select result
+// (not the intermediate unmasked dynamic_update_slice), and that any sdy.*
+// discardable attribute is excluded from both local ops.
+// CHECK-LABEL: func @single_element_slice_skips_original_value_on_unmasked_update
+// CHECK-SAME:    (%[[OPERAND:.*]]: tensor<8x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>},
+// CHECK-SAME:     %[[UPDATE:.*]]: tensor<1x8xbf16>, %[[IDX0:.*]]: tensor<i32>, %[[IDX1:.*]]: tensor<i32>)
+// CHECK:       %[[LOCAL_DUS:.*]] = stablehlo.dynamic_update_slice %[[OPERAND]], %[[UPDATE]], %{{.*}}, %[[IDX1]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}} : (tensor<8x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<8x8xbf16>
+// CHECK-NEXT:  %[[MASK:.*]] = stablehlo.broadcast_in_dim %{{.*}}, dims = [] : (tensor<i1>) -> tensor<8x8xi1>
+// CHECK-NEXT:  %[[RES:.*]] = stablehlo.select %[[MASK]], %[[LOCAL_DUS]], %[[OPERAND]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}, mhlo.original_value = "dus"} : tensor<8x8xi1>, tensor<8x8xbf16>
+// CHECK-NEXT:  return %[[RES]] : tensor<8x8xbf16>
+func.func @single_element_slice_skips_original_value_on_unmasked_update(%arg0: tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}, %arg1: tensor<1x8xbf16>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> (tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}) {
+  %0 = stablehlo.dynamic_update_slice %arg0, %arg1, %arg2, %arg3 {mhlo.frontend_attributes = {allow_excess_precision = "false"}, mhlo.original_value = "dus", sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{"x"}, {}]>]>, sdy.sharding_origin_name = "origin", sdy.sharding_rule = #sdy.op_sharding_rule<([i, k], [j, k], [], [])->([i, k]) {i=16, j=1, k=8} permutation={i, j}>} : (tensor<16x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<16x8xbf16>
+  return %0 : tensor<16x8xbf16>
+}
+
+// Verifies that xla_disjoint_read_write_regions and
+// xla.disjoint_read_write_regions are stripped from mhlo.frontend_attributes
+// on both the local dynamic_update_slice and the masking select, while other
+// frontend attributes are preserved.
+// CHECK-LABEL: func @single_element_slice_strips_disjoint_read_write_regions_mixed
+// CHECK-SAME:    (%[[OPERAND:.*]]: tensor<8x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>},
+// CHECK-SAME:     %[[UPDATE:.*]]: tensor<1x8xbf16>, %[[IDX0:.*]]: tensor<i32>, %[[IDX1:.*]]: tensor<i32>)
+// CHECK:       %[[LOCAL_DUS:.*]] = stablehlo.dynamic_update_slice %[[OPERAND]], %[[UPDATE]], %{{.*}}, %[[IDX1]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}} : (tensor<8x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<8x8xbf16>
+// CHECK-NEXT:  %[[MASK:.*]] = stablehlo.broadcast_in_dim %{{.*}}, dims = [] : (tensor<i1>) -> tensor<8x8xi1>
+// CHECK-NEXT:  %[[RES:.*]] = stablehlo.select %[[MASK]], %[[LOCAL_DUS]], %[[OPERAND]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}} : tensor<8x8xi1>, tensor<8x8xbf16>
+// CHECK-NEXT:  return %[[RES]] : tensor<8x8xbf16>
+func.func @single_element_slice_strips_disjoint_read_write_regions_mixed(%arg0: tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}, %arg1: tensor<1x8xbf16>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> (tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}) {
+  %0 = stablehlo.dynamic_update_slice %arg0, %arg1, %arg2, %arg3 {mhlo.frontend_attributes = {allow_excess_precision = "false", xla.disjoint_read_write_regions = "true", xla_disjoint_read_write_regions = "true"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{"x"}, {}]>]>} : (tensor<16x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<16x8xbf16>
+  return %0 : tensor<16x8xbf16>
+}
+
+// Verifies that mhlo.frontend_attributes is omitted completely on both local
+// ops when stripping xla_disjoint_read_write_regions or
+// xla.disjoint_read_write_regions empties the dictionary.
+// CHECK-LABEL: func @single_element_slice_omits_empty_disjoint_frontend_attrs
+// CHECK-SAME:    (%[[OPERAND:.*]]: tensor<8x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>},
+// CHECK-SAME:     %[[UPDATE:.*]]: tensor<1x8xbf16>, %[[IDX0:.*]]: tensor<i32>, %[[IDX1:.*]]: tensor<i32>)
+// CHECK:       %[[LOCAL_DUS0:.*]] = stablehlo.dynamic_update_slice %[[OPERAND]], %[[UPDATE]], %{{.*}}, %[[IDX1]] : (tensor<8x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<8x8xbf16>
+// CHECK-NEXT:  %[[MASK0:.*]] = stablehlo.broadcast_in_dim %{{.*}}, dims = [] : (tensor<i1>) -> tensor<8x8xi1>
+// CHECK-NEXT:  %[[RES0:.*]] = stablehlo.select %[[MASK0]], %[[LOCAL_DUS0]], %[[OPERAND]] : tensor<8x8xi1>, tensor<8x8xbf16>
+// CHECK:       %[[LOCAL_DUS1:.*]] = stablehlo.dynamic_update_slice %[[OPERAND]], %[[UPDATE]], %{{.*}}, %[[IDX1]] : (tensor<8x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<8x8xbf16>
+// CHECK-NEXT:  %[[MASK1:.*]] = stablehlo.broadcast_in_dim %{{.*}}, dims = [] : (tensor<i1>) -> tensor<8x8xi1>
+// CHECK-NEXT:  %[[RES1:.*]] = stablehlo.select %[[MASK1]], %[[LOCAL_DUS1]], %[[OPERAND]] : tensor<8x8xi1>, tensor<8x8xbf16>
+// CHECK-NEXT:  return %[[RES0]], %[[RES1]] : tensor<8x8xbf16>, tensor<8x8xbf16>
+func.func @single_element_slice_omits_empty_disjoint_frontend_attrs(%arg0: tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}, %arg1: tensor<1x8xbf16>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> (tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}, tensor<16x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>}) {
+  %0 = stablehlo.dynamic_update_slice %arg0, %arg1, %arg2, %arg3 {mhlo.frontend_attributes = {xla_disjoint_read_write_regions = "true"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{"x"}, {}]>]>} : (tensor<16x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<16x8xbf16>
+  %1 = stablehlo.dynamic_update_slice %arg0, %arg1, %arg2, %arg3 {mhlo.frontend_attributes = {xla.disjoint_read_write_regions = "true"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{"x"}, {}]>]>} : (tensor<16x8xbf16>, tensor<1x8xbf16>, tensor<i32>, tensor<i32>) -> tensor<16x8xbf16>
+  return %0, %1 : tensor<16x8xbf16>, tensor<16x8xbf16>
+}
