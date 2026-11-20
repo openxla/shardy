@@ -987,6 +987,55 @@ TEST_F(UtilsTest, IsFullyReplicatedWithoutUnreducedAxes) {
       /*replicatedAxes=*/{}, /*unreducedAxes=*/{});
   EXPECT_FALSE(isFullyReplicatedWithoutUnreducedAxes(sharded));
 }
+
+TEST_F(UtilsTest, IsShardingEquivalentAcrossReshapes_OvershardedAndMerged) {
+  auto module = mlir::parseSourceString<ModuleOp>(R"mlir(
+module {
+  sdy.mesh @mesh = <["y"=2, "x"=4, "z"=4, "w"=8]>
+  func.func @test(
+      %arg0: tensor<2x2x6xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"y", "x":(1)2}, {}, {"z"}]>},
+      %arg1: tensor<2x1x2x3x2xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x":(1)2}, {}, {"z"}, {}]>},
+      %arg2: tensor<1x1x8xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}, {}]>},
+      %arg3: tensor<1x1x8xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}, {}]>},
+      %arg4: tensor<2x6xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+      %arg5: tensor<2x1x6xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"x":(2)2}, {}]>},
+      %arg6: tensor<2x2xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+      %arg7: tensor<2x2xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"x":(2)2}]>},
+      %arg8: tensor<1x3xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+      %arg9: tensor<3xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>},
+      %arg10: tensor<4x1x2xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}, {}]>},
+      %arg11: tensor<2x4xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"x":(2)2}]>},
+      %arg12: tensor<2x2x3xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"x":(2)2}, {}]>},
+      %arg13: tensor<2x6xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"x":(2)2}]>},
+      %arg14: tensor<4x2x6xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}, {"z"}]>},
+      %arg15: tensor<2x4x2x3xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"x":(2)2}, {"z"}, {}]>},
+      %arg16: tensor<2x4x2x3xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"x":(2)2}, {"z":(1)2}, {"z":(2)2}]>},
+      %arg17: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"w"}, {}]>},
+      %arg18: tensor<2x2x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"w":(1)2}, {"w":(2)4}, {}]>}) {
+    return
+  }
+}
+)mlir",
+                                                  &context);
+  auto func = cast<func::FuncOp>(module->lookupSymbol("test"));
+  auto eq = [&](int a, int b, bool allowNonDivisible = true) {
+    return isShardingEquivalentAcrossReshapes(
+        getSharding(func.getArgument(a)), func.getArgument(a).getType(),
+        getSharding(func.getArgument(b)), func.getArgument(b).getType(), func,
+        allowNonDivisible);
+  };
+  EXPECT_FALSE(eq(0, 1));
+  EXPECT_FALSE(eq(2, 3));
+  EXPECT_FALSE(eq(4, 5));
+  EXPECT_FALSE(eq(6, 7));
+  EXPECT_FALSE(eq(8, 9));
+  EXPECT_TRUE(eq(10, 11, /*allowNonDivisible=*/false));
+  EXPECT_TRUE(eq(10, 11));
+  EXPECT_TRUE(eq(12, 13));
+  EXPECT_TRUE(eq(14, 15));
+  EXPECT_TRUE(eq(14, 16));
+  EXPECT_FALSE(eq(17, 18));
+}
 }  // namespace
 
 }  // namespace sdy

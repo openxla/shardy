@@ -13,6 +13,8 @@ sdy.mesh @mesh_a_4 = <["a"=4]>
 sdy.mesh @mesh_xy_8 = <["x"=8, "y"=8]>
 // CHECK: @mesh_custom = <["b"=2, "c"=2], device_ids=[3, 2, 1, 0]>
 sdy.mesh @mesh_custom = <["b"=2, "c"=2], device_ids=[3, 2, 1, 0]>
+// CHECK: @mesh_xz_4 = <["x"=4, "z"=4]>
+sdy.mesh @mesh_xz_4 = <["x"=4, "z"=4]>
 
 // CHECK-LABEL: func @reshape_replicated_operand_missing_result_sharding(
 // CHECK-SAME:      %[[ARG0:.*]]: tensor<6xi32> {sdy.sharding = #sdy.sharding<@mesh_a_4, [{}]>})
@@ -316,4 +318,28 @@ func.func @reshape_mix_split_combine_halo_impossible(%arg0: tensor<6x8xi32> {sdy
 
   // CHECK-NEXT:     return %[[RES]]
   return %1 : tensor<4x12xi32>
+}
+
+// CHECK-LABEL: func @reshape_oversharded_passthrough_mismatch(
+func.func @reshape_oversharded_passthrough_mismatch(%arg0: tensor<2x3x2xi32> {sdy.sharding = #sdy.sharding<@mesh_xz_4, [{"x":(1)2, "z":(1)2}, {}, {}]>}) -> tensor<2x6xi32> {
+  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %arg0 <@mesh_xz_4, [{}, {}, {}]> : tensor<2x3x2xi32>
+  // CHECK-NEXT: %[[RESHAPE_REPL:.*]] = stablehlo.reshape %[[RESHARD_IN]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{}, {}]>]>} : (tensor<2x3x2xi32>) -> tensor<2x6xi32>
+  // CHECK-NEXT: %[[RES_SHARDED:.*]] = sdy.reshard %[[RESHAPE_REPL]] <@mesh_xz_4, [{"x":(1)2}, {"z":(1)2}]> : tensor<2x6xi32>
+  // CHECK-NEXT: return %[[RES_SHARDED]]
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_xz_4, [{"x":(1)2}, {"z":(1)2}]>]>} : (tensor<2x3x2xi32>) -> tensor<2x6xi32>
+  return %0 : tensor<2x6xi32>
+}
+
+// CHECK-LABEL: func @reshape_divisible_merge_preserves_halo(
+func.func @reshape_divisible_merge_preserves_halo(%arg0: tensor<4x2x6xf32> {sdy.sharding = #sdy.sharding<@mesh_xz_4, [{"x"}, {}, {"z"}]>}) -> tensor<2x4x2x3xf32> {
+  // REPL-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %arg0 <@mesh_xz_4, [{"x"}, {}, {}]> : tensor<4x2x6xf32>
+  // REPL-NEXT: %[[RESHAPE_REPL:.*]] = stablehlo.reshape %[[RESHARD_IN]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x":(1)2}, {"x":(2)2}, {}, {}]>]>} : (tensor<4x2x6xf32>) -> tensor<2x4x2x3xf32>
+  // REPL-NEXT: %[[RES_SHARDED:.*]] = sdy.reshard %[[RESHAPE_REPL]] <@mesh_xz_4, [{"x":(1)2}, {"x":(2)2}, {"z":(1)2}, {"z":(2)2}]> : tensor<2x4x2x3xf32>
+  // HALO: %[[PAD:.*]] = stablehlo.pad %arg0, %{{.*}}, low = [0, 0, 0], high = [0, 0, 2], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {"z"}]>]>} : (tensor<4x2x6xf32>, tensor<f32>) -> tensor<4x2x8xf32>
+  // HALO-NEXT: %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %{{.*}}) in_shardings=[<@mesh_xz_4, [{"x"}, {}, {"z"}]>, <@mesh_xz_4, []>] out_shardings=[<@mesh_xz_4, [{"x":(1)2}, {"x":(2)2}, {"z":(1)2}, {"z":(2)2}]>] manual_axes={"z"}
+  // HALO: "stablehlo.collective_permute"
+  // HALO: %[[RES_SHARDED:.*]] = stablehlo.slice %[[MC]] [0:2, 0:4, 0:2, 0:3] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x":(1)2}, {"x":(2)2}, {"z":(1)2}, {"z":(2)2}]>]>} : (tensor<2x4x2x4xf32>) -> tensor<2x4x2x3xf32>
+  // CHECK-NEXT: return %[[RES_SHARDED]]
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_xz_4, [{"x":(1)2}, {"x":(2)2}, {"z":(1)2}, {"z":(2)2}]>]>} : (tensor<4x2x6xf32>) -> tensor<2x4x2x3xf32>
+  return %0 : tensor<2x4x2x3xf32>
 }
