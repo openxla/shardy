@@ -4451,13 +4451,20 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
                                conversionState, rewriter);
     }
 
-    auto globalInputType = op.getOperand().getType();
-    SmallVector<int64_t> newStartIndices, newLimitIndices;
-    int64_t rank = globalInputType.getRank();
-    newStartIndices.reserve(rank);
-    newLimitIndices.reserve(rank);
+    auto localInType = cast<RankedTensorType>(adaptor.getOperand().getType());
+    int64_t rank = localInType.getRank();
     MeshAttr mesh =
         getCommonMesh({inSharding}, {outSharding}, converter->getSymbolTable());
+    int64_t numDevices = mesh ? mesh.getTotalSize() : 1;
+
+    SmallVector<int64_t> staticStarts(rank, 0);
+    SmallVector<int64_t> staticLimits(rank, 0);
+    SmallVector<int64_t> staticStrides(rank, 1);
+    SmallVector<int64_t> dynSliceSizes =
+        llvm::to_vector(localInType.getShape());
+    SmallVector<SmallVector<int64_t>> dynSliceOffsetsPerDevice(
+        rank, SmallVector<int64_t>(1, 0));
+    bool needsDynamicSlice = false;
 
     for (int64_t i = 0; i < rank; ++i) {
       ArrayRef<AxisRefAttr> inAxes = getDimAxes(inSharding, i);
@@ -4468,44 +4475,132 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
 
       int64_t globalStart = op.getStartIndices()[i];
       int64_t globalLimit = op.getLimitIndices()[i];
-      if (inAxes.empty()) {
-        // Unsharded -> Unsharded. Use global indices.
-        newStartIndices.push_back(globalStart);
-        newLimitIndices.push_back(globalLimit);
+      int64_t stride = op.getStrides()[i];
+      if (!inAxes.empty() && !mesh) {
+        return op.emitOpError("failed to resolve mesh");
+      }
+      int64_t shardCount = inAxes.empty() ? 1 : getTotalAxesSize(inAxes, mesh);
+      if (shardCount <= 1) {
+        // Unsharded or size-1 sharded dimension: use global indices directly.
+        staticStarts[i] = globalStart;
+        staticLimits[i] = globalLimit;
+        staticStrides[i] = stride;
+        continue;
+      }
+
+      int64_t sIn = localInType.getDimSize(i);
+      int64_t sOut = localResultType.getDimSize(i);
+      if (ShapedType::isDynamic(sIn) || ShapedType::isDynamic(sOut)) {
+        return op.emitOpError()
+               << "dimension " << i
+               << " is sharded with dynamic size and cannot be sliced locally.";
+      }
+      if (sOut == 0) {
+        staticStarts[i] = 0;
+        staticLimits[i] = 0;
+        staticStrides[i] = 1;
+        dynSliceSizes[i] = 0;
+        continue;
+      }
+
+      int64_t localFootprint = (sOut - 1) * stride + 1;
+      int64_t delta = sOut * stride - sIn;
+      // The smallest pre-padding output size that yields
+      // sOut = ceil(origOut / shardCount) is (sOut - 1) * shardCount + 1. Its
+      // last active output index is (sOut - 1) * shardCount, which falls on
+      // shard minLastActiveShard. Shards past minLastActiveShard may contain
+      // only padding when delta < 0.
+      int64_t minLastActiveShard = ((sOut - 1) * shardCount) / sOut;
+      if (globalStart < 0 || globalStart + localFootprint > sIn ||
+          (delta < 0 && globalStart + minLastActiveShard * delta < 0)) {
+        return op.emitOpError() << "dimension " << i
+                                << " is sharded but the slice is not a full "
+                                   "slice and requires device communication.";
+      }
+
+      if (delta == 0 || (sOut == 1 && globalStart + delta < 0)) {
+        // Every active shard uses the same local start offset: either delta is
+        // 0 (so sOut * stride == sIn and the local limit is sIn for sOut > 1),
+        // or sOut == 1 and only shard 0 holds real output.
+        staticStarts[i] = globalStart;
+        staticLimits[i] = sOut == 1 ? globalStart + 1 : sIn;
+        staticStrides[i] = sOut == 1 ? 1 : stride;
       } else {
-        if (!mesh) {
-          return op.emitOpError("failed to resolve mesh");
+        // Shards read different local offsets inside their own local shard.
+        needsDynamicSlice = true;
+        dynSliceSizes[i] = localFootprint;
+        dynSliceOffsetsPerDevice[i].resize(numDevices);
+        for (int64_t devId = 0; devId < numDevices; ++devId) {
+          int64_t t = getShardIndex(devId, mesh, inAxes);
+          int64_t localStart = globalStart + t * delta;
+          dynSliceOffsetsPerDevice[i][devId] =
+              std::clamp<int64_t>(localStart, 0, sIn - localFootprint);
         }
-        int64_t localOutDimSize = localResultType.getDimSize(i);
-        // Sharded -> Sharded. Expect a full slice or communication-free slice.
-        // A communication-free [0:1] slice on a sharded dimension has its
-        // global limit expanded from 1 to shardCount by
-        // sdy-pad-for-divisibility so that the global result type is evenly
-        // divisible by shardCount, yielding localOutDimSize == 1 here while
-        // op.getResult() has global size shardCount > 1.
-        if (globalStart != 0 ||
-            (globalLimit != globalInputType.getDimSize(i) &&
-             !(localOutDimSize == 1 && op.getStrides()[i] == 1) &&
-             !isCommunicationFreeSliceDim(i, op, inSharding, mesh))) {
-          return op.emitOpError() << "dimension " << i
-                                  << " is sharded but the slice is not a full "
-                                     "slice and requires device communication.";
-        }
-        newStartIndices.push_back(0);
-        newLimitIndices.push_back(
-            globalLimit == globalInputType.getDimSize(i)
-                ? cast<RankedTensorType>(adaptor.getOperand().getType())
-                      .getDimSize(i)
-                : localOutDimSize);
+        staticStarts[i] = 0;
+        staticLimits[i] = localFootprint;
+        staticStrides[i] = sOut == 1 ? 1 : stride;
       }
     }
 
-    // Generate a local slice.
-    auto newOp = stablehlo::SliceOp::create(
-        rewriter, op.getLoc(), localResultType, adaptor.getOperand(),
-        newStartIndices, newLimitIndices, op.getStrides());
-    copyFrontendAttributes(op, newOp);
-    rewriter.replaceOp(op, newOp.getResult());
+    if (needsDynamicSlice) {
+      for (int64_t i = 0; i < rank; ++i) {
+        if (!ShapedType::isDynamic(dynSliceSizes[i])) {
+          continue;
+        }
+        int64_t outDim = localResultType.getDimSize(i);
+        if (ShapedType::isDynamic(outDim)) {
+          return op.emitOpError()
+                 << "dimension " << i
+                 << " has dynamic output size and cannot be sliced alongside a "
+                    "non-uniform sharded dimension.";
+        }
+        if (outDim == 0) {
+          dynSliceSizes[i] = 0;
+          dynSliceOffsetsPerDevice[i] = {0};
+          staticStarts[i] = 0;
+          staticLimits[i] = 0;
+          staticStrides[i] = 1;
+        } else {
+          int64_t footprint = (outDim - 1) * staticStrides[i] + 1;
+          dynSliceSizes[i] = footprint;
+          dynSliceOffsetsPerDevice[i] = {staticStarts[i]};
+          staticStarts[i] = 0;
+          staticLimits[i] = footprint;
+          staticStrides[i] = outDim == 1 ? 1 : staticStrides[i];
+        }
+      }
+    }
+
+    Value result = adaptor.getOperand();
+    if (needsDynamicSlice) {
+      Value deviceId;
+      SmallVector<Value> offsets =
+          buildPerDeviceSliceOffsets(op.getLoc(), dynSliceOffsetsPerDevice,
+                                     conversionState, rewriter, deviceId);
+      auto dynResultType = RankedTensorType::get(
+          dynSliceSizes, localResultType.getElementType());
+      result = stablehlo::DynamicSliceOp::create(
+          rewriter, op.getLoc(), dynResultType, result, offsets, dynSliceSizes);
+    }
+
+    auto currentType = cast<RankedTensorType>(result.getType());
+    bool needsStaticSlice = !needsDynamicSlice;
+    for (int64_t i = 0; i < rank && !needsStaticSlice; ++i) {
+      if (staticStarts[i] != 0 ||
+          staticLimits[i] != currentType.getDimSize(i) ||
+          staticStrides[i] != 1) {
+        needsStaticSlice = true;
+      }
+    }
+    if (needsStaticSlice) {
+      result = stablehlo::SliceOp::create(rewriter, op.getLoc(),
+                                          localResultType, result, staticStarts,
+                                          staticLimits, staticStrides)
+                   .getResult();
+    }
+
+    copyFrontendAttributes(op, result.getDefiningOp());
+    rewriter.replaceOp(op, result);
 
     conversionState.removeToConvertOp(op);
     return success();

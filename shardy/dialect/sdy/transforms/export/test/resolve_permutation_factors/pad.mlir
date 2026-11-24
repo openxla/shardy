@@ -841,8 +841,7 @@ func.func @pad_slice_strided_not_merged(
   // HALO-NEXT:   %[[ADD1:.*]] = stablehlo.add %[[MUL1]], %[[C_OFF1]] : tensor<i32>
   // HALO-NEXT:   %[[C_ZERO1:.*]] = stablehlo.constant dense<0> : tensor<i32>
   // HALO-NEXT:   %[[DSLICE1:.*]] = stablehlo.dynamic_slice %[[CONCAT1]], %[[ADD1]], sizes = [1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}]>]>} : (tensor<4xi32>, tensor<i32>) -> tensor<1xi32>
-  // HALO-NEXT:   %[[SLICE_STRIDE:.*]] = stablehlo.slice %[[DSLICE1]] [0:1:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}]>]>} : (tensor<1xi32>) -> tensor<1xi32>
-  // HALO-NEXT:   sdy.return %[[SLICE_STRIDE]] : tensor<1xi32>
+  // HALO-NEXT:   sdy.return %[[DSLICE1]] : tensor<1xi32>
   // HALO-NEXT: } : (tensor<12xi32>, tensor<i32>) -> tensor<4xi32>
   %1 = stablehlo.slice %0 [0:8:2]
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{"a"}]>]>} : (tensor<12xi32>) -> tensor<4xi32>
