@@ -1027,10 +1027,10 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
     // padding the input for divisibility can increases the size of the new
     // pad op to beyond the original padded result size.
     //
-    // We use this formula to calculate `high` as the new edge-padding-high to
-    // the padd op:
-    // paddedResultSize = paddedInputSize + low + high +
-    //   std::max(0, paddedInputSize - 1) * interior
+    // We use this formula to calculate high as the new edge-padding-high for
+    // the pad op:
+    // paddedResultSize =
+    //   low + high + getDilatedDimSize(paddedInputSize, interior)
     SmallVector<int64_t> newHigh;
     newHigh.reserve(rankedInputType.getRank());
     bool needsInputMasking = false;
@@ -1041,8 +1041,8 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
       int64_t paddedResultSize = paddedType.getDimSize(d);
       int64_t dLow = low[d];
       int64_t dInterior = interior[d];
-      int64_t dHigh = paddedResultSize - paddedInputSize - dLow -
-                      std::max<int64_t>(0, paddedInputSize - 1) * dInterior;
+      int64_t dHigh = paddedResultSize - dLow -
+                      getDilatedDimSize(paddedInputSize, dInterior);
       newHigh.push_back(dHigh);
       if (dHigh < high[d] ||
           (paddedInputSize > origInputShape[d] && high[d] > 0)) {
