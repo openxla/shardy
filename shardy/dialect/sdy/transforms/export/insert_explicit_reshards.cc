@@ -41,6 +41,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "shardy/common/logging.h"
+#include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/enums.h"
 #include "shardy/dialect/sdy/ir/utils.h"
@@ -240,31 +241,146 @@ void insertExplicitReshardsOnDataFlowOp(ShardableDataFlowOpInterface op,
   }
 }
 
+// Resolves expected closed target shardings for callee argument or result
+// slots. Annotated callee slots keep their sharding and unannotated sibling
+// slots are closed onto the callee's mesh; if no callee slot has a
+// non-single-device sharding, returns getFallbackShardings().
+template <typename RawSlotShardingFn, typename FallbackShardingsFn>
+SmallVector<TensorShardingAttr> getClosedCalleeSlotShardings(
+    TypeRange slotTypes, const SymbolTable& symbolTable,
+    RawSlotShardingFn getRawCalleeSharding,
+    FallbackShardingsFn getFallbackShardings) {
+  if (Attribute meshOrRef =
+          getMeshOrRef(slotTypes.size(), symbolTable, getRawCalleeSharding)) {
+    SmallVector<TensorShardingAttr> shardings;
+    shardings.reserve(slotTypes.size());
+    for (auto [index, type] : llvm::enumerate(slotTypes)) {
+      TensorShardingAttr rawSharding = getRawCalleeSharding(index);
+      shardings.push_back(
+          rawSharding ? rawSharding
+                      : TensorShardingAttr::getFullyClosed(
+                            type.getContext(), getTensorRank(type), meshOrRef));
+    }
+    return shardings;
+  }
+  return getFallbackShardings();
+}
+
+void insertExplicitReshardsOnCallResults(CallOp callOp, FuncOp funcOp,
+                                         IRRewriter& rewriter,
+                                         const SymbolTable& symbolTable) {
+  TensorShardingPerValueAttr callResultShardings = getShardingPerValue(callOp);
+  SmallVector<TensorShardingAttr> calleeResultShardings =
+      getClosedCalleeSlotShardings(
+          funcOp.getResultTypes(), symbolTable,
+          [&](int64_t i) { return getFuncResultSharding(funcOp, i); },
+          [&]() -> SmallVector<TensorShardingAttr> {
+            return callResultShardings
+                       ? llvm::to_vector(getFullyClosedLike(callResultShardings)
+                                             .getShardings())
+                       : SmallVector<TensorShardingAttr>{};
+          });
+  if (calleeResultShardings.empty()) {
+    return;
+  }
+
+  SmallVector<TensorShardingAttr> newCallShardings(callOp.getNumResults());
+  SmallVector<TensorShardingAttr> postCallTargets(callOp.getNumResults());
+  bool modifiedCallShardings = false;
+  for (int i = 0; i < static_cast<int>(callOp.getNumResults()); ++i) {
+    TensorShardingAttr calleeSharding = calleeResultShardings[i];
+    TensorShardingAttr callResultSharding =
+        callResultShardings ? callResultShardings.getSharding(i)
+                            : TensorShardingAttr();
+    // Skip non-RankedTensorType results (e.g. tokens): cross-mesh reshards are
+    // only inserted on ranked tensors.
+    if (!isa<RankedTensorType>(callOp.getResult(i).getType())) {
+      newCallShardings[i] =
+          callResultSharding ? callResultSharding : calleeSharding;
+      continue;
+    }
+    if (!callResultSharding ||
+        !hasSameMeshAndEquivalentSharding(calleeSharding, callResultSharding)) {
+      newCallShardings[i] = calleeSharding;
+      postCallTargets[i] = callResultSharding;
+      modifiedCallShardings = true;
+    } else {
+      newCallShardings[i] = callResultSharding;
+    }
+  }
+
+  // Materialize all updated result shardings in one pass before inserting
+  // post-call reshards, so setting a single slot on an initially unannotated
+  // CallOp does not synthesize open shardings onto sibling slots.
+  if (modifiedCallShardings) {
+    setShardings(callOp, newCallShardings);
+  }
+
+  for (int i = static_cast<int>(callOp.getNumResults()) - 1; i >= 0; --i) {
+    TensorShardingAttr postCallTarget = postCallTargets[i];
+    if (!postCallTarget) {
+      continue;
+    }
+    Value callResult = callOp.getResult(i);
+    rewriter.setInsertionPointAfter(callOp);
+    // Anchor a temporary reshard so insertExplicitReshardsToTargetSharding
+    // can chain ops on an OpOperand, then bypass it if its new input already
+    // satisfies postCallTarget.
+    auto tmpReshard = ReshardOp::create(rewriter, callResult.getLoc(),
+                                        callResult, postCallTarget);
+    rewriter.replaceAllUsesExcept(callResult, tmpReshard.getResult(),
+                                  tmpReshard);
+    rewriter.setInsertionPoint(tmpReshard);
+    insertExplicitReshardsToTargetSharding(
+        tmpReshard.getOperation()->getOpOperand(0), postCallTarget, rewriter,
+        symbolTable, /*insertAfterOperand=*/false, /*onFullVersion=*/true,
+        /*enableFullVersion=*/true);
+    Value newInput = tmpReshard.getInput();
+    TensorShardingAttr newInputSharding = getSharding(newInput);
+    if (newInput != callResult && newInputSharding &&
+        hasSameMeshAndEquivalentSharding(newInputSharding, postCallTarget)) {
+      rewriter.replaceAllUsesWith(tmpReshard.getResult(), newInput);
+      rewriter.eraseOp(tmpReshard);
+    }
+  }
+}
+
 void insertExplicitReshardsOnCallOp(CallOp callOp, IRRewriter& rewriter,
                                     const SymbolTable& symbolTable,
                                     const bool onFullVersion,
                                     const bool enableFullVersion) {
   FuncOp funcOp = symbolTable.lookup<FuncOp>(callOp.getCallee());
-  TensorShardingPerValueAttr funcArgShardings =
-      mlir::sdy::getFuncArgShardings(funcOp, symbolTable);
-  if (!funcArgShardings) {
-    mlir::Attribute meshOrRef = getMeshOrRef(
-        callOp.getNumOperands(), symbolTable,
-        [&](int64_t i) { return getSharding(callOp.getOperand(i)); });
-    // Return without inserting reshards as neither func arguments nor call
-    // operands have a sharding with non-single-device mesh.
-    if (!meshOrRef) {
-      return;
+  SmallVector<TensorShardingAttr> calleeArgShardings =
+      getClosedCalleeSlotShardings(
+          funcOp.getArgumentTypes(), symbolTable,
+          [&](int64_t i) {
+            return funcOp.getArgAttrOfType<TensorShardingAttr>(i,
+                                                               kShardingAttr);
+          },
+          [&]() -> SmallVector<TensorShardingAttr> {
+            if (Attribute meshOrRef = getMeshOrRef(
+                    callOp.getNumOperands(), symbolTable, [&](int64_t i) {
+                      return getSharding(callOp.getOperand(i));
+                    })) {
+              return llvm::to_vector(
+                  getFullyClosedLike(callOp.getOperands(), meshOrRef)
+                      .getShardings());
+            }
+            return {};
+          });
+  if (!calleeArgShardings.empty()) {
+    rewriter.setInsertionPoint(callOp);
+    for (auto [calleeArgSharding, sourceOpOperand] :
+         llvm::zip_equal(calleeArgShardings, callOp->getOpOperands())) {
+      insertExplicitReshardsToTargetSharding(
+          sourceOpOperand,
+          /*targetSharding=*/calleeArgSharding, rewriter, symbolTable,
+          /*insertAfterOperand=*/true, onFullVersion, enableFullVersion);
     }
-    funcArgShardings = getFullyClosedLike(callOp.getOperands(), meshOrRef);
   }
-  rewriter.setInsertionPoint(callOp);
-  for (auto [funcArgSharding, sourceOpOperand] : llvm::zip_equal(
-           funcArgShardings.getShardings(), callOp->getOpOperands())) {
-    insertExplicitReshardsToTargetSharding(
-        sourceOpOperand,
-        /*targetSharding=*/funcArgSharding, rewriter, symbolTable,
-        /*insertAfterOperand=*/true, onFullVersion, enableFullVersion);
+
+  if (enableFullVersion && callOp.getNumResults() > 0) {
+    insertExplicitReshardsOnCallResults(callOp, funcOp, rewriter, symbolTable);
   }
 }
 
