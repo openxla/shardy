@@ -23,17 +23,25 @@ limitations under the License.
 #include <string_view>
 #include <utility>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/Region.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
@@ -77,6 +85,65 @@ using SetShardingPerTensorCallback =
 using SetTensorShardingCallback = std::function<void(TensorShardingAttr)>;
 
 using NotifyOpModifiedCallback = std::function<void(Operation*)>;
+using DirectionAlongFactorRef =
+    llvm::function_ref<PropagationDirection(int64_t)>;
+
+// Per-invocation state for `runOnOperation`; direct `propagate` callers fall
+// back to `userMap` and `symbolTable`.
+struct ActiveRunState {
+  const SymbolUserMap* placeholderUserMap = nullptr;
+  const SymbolTable* symbolTable = nullptr;
+  llvm::DenseMap<Operation*, SmallVector<CallOp>> funcCallers;
+  FlatSymbolRefAttr meshRef;
+  MeshAttr mesh;
+};
+thread_local ActiveRunState* activeRunState = nullptr;
+
+// Indexes `func.call` ops in `SymbolUserMap`'s exact LIFO region order.
+void collectFuncCallers(
+    ModuleOp moduleOp, SymbolTableCollection& tables,
+    llvm::DenseMap<Operation*, SmallVector<CallOp>>& callers) {
+  SmallVector<Region*, 4> worklist;
+  SymbolTable::walkSymbolTables(
+      moduleOp, !moduleOp->getBlock(), [&](Operation* symTableOp, bool) {
+        const SymbolTable* st = nullptr;
+        auto record = [&](Operation& op) {
+          if (auto call = dyn_cast<CallOp>(op)) {
+            if (!st) st = &tables.getSymbolTable(symTableOp);
+            if (auto fn = st->lookup<FuncOp>(call.getCalleeAttr().getAttr())) {
+              callers[fn.getOperation()].push_back(call);
+            }
+          }
+        };
+        for (Operation& top : symTableOp->getRegion(0).getOps()) {
+          record(top);
+          if (top.hasTrait<OpTrait::SymbolTable>()) continue;
+          for (Region& r : top.getRegions()) worklist.push_back(&r);
+          while (!worklist.empty()) {
+            for (Operation& op : worklist.pop_back_val()->getOps()) {
+              record(op);
+              if (!op.hasTrait<OpTrait::SymbolTable>()) {
+                for (Region& r : op.getRegions()) worklist.push_back(&r);
+              }
+            }
+          }
+        }
+      });
+}
+
+template <typename Fn>
+void forEachFuncCaller(FuncOp funcOp, const SymbolUserMap& userMap, Fn&& fn) {
+  if (activeRunState && activeRunState->placeholderUserMap == &userMap) {
+    if (auto it = activeRunState->funcCallers.find(funcOp.getOperation());
+        it != activeRunState->funcCallers.end()) {
+      llvm::for_each(it->second, fn);
+    }
+    return;
+  }
+  for (Operation* funcUser : userMap.getUsers(funcOp)) {
+    if (CallOp callOp = dyn_cast<CallOp>(funcUser)) fn(callOp);
+  }
+}
 
 void notifyUsersModified(Value value, const SymbolTable& symbolTable,
                          const SymbolUserMap& userMap,
@@ -94,12 +161,10 @@ void notifyUsersModifiedOnTerminator(
   FuncOp funcOp = user->getParentOfType<func::FuncOp>();
   // Iterates over all callers of `funcOp` (empty for `@main` or uncalled
   // functions). Thus supports non-flat graphs.
-  for (Operation* funcUser : userMap.getUsers(funcOp)) {
-    if (CallOp callOp = dyn_cast<CallOp>(funcUser)) {
-      Value callOpResult = callOp.getResult(use.getOperandNumber());
-      notifyUsersModified(callOpResult, symbolTable, userMap, notifyOpModified);
-    }
-  }
+  forEachFuncCaller(funcOp, userMap, [&](CallOp callOp) {
+    Value callOpResult = callOp.getResult(use.getOperandNumber());
+    notifyUsersModified(callOpResult, symbolTable, userMap, notifyOpModified);
+  });
 }
 
 void notifyFuncOpArgumentUsersModified(
@@ -299,6 +364,111 @@ void updateTensorShardings(const PropagationTensorParams& operandsParams,
                         shardingRule.getFactorSizes(), updateResult, params);
 }
 
+LogicalResult noFactorUpdate(Operation* op, PatternRewriter* rewriter) {
+  if (!rewriter) return failure();
+  return rewriter->notifyMatchFailure(op, [](Diagnostic& d) {
+    d << "Couldn't update any of the factor shardings";
+  });
+}
+bool fillDirs(OpShardingRuleAttr rule, DirectionAlongFactorRef dirFn,
+              SmallVectorImpl<PropagationDirection>& dirs, bool& hasFwd,
+              bool& hasBwd) {
+  dirs.resize_for_overwrite(rule.getNumFactors());
+  hasFwd = hasBwd = false;
+  for (int64_t i = 0, n = dirs.size(); i < n; ++i) {
+    auto d = rule.isBlockedPropagationFactor(i) ? PropagationDirection::NONE
+                                                : dirFn(i);
+    dirs[i] = d;
+    hasFwd |=
+        d != PropagationDirection::NONE && d != PropagationDirection::BACKWARD;
+    hasBwd |=
+        d != PropagationDirection::NONE && d != PropagationDirection::FORWARD;
+  }
+  return hasFwd || hasBwd;
+}
+
+std::optional<std::pair<StringRef, MeshAttr>> resolveCommonMesh(
+    ArrayRef<TensorShardingAttr> opSh, ArrayRef<TensorShardingAttr> resSh,
+    const SymbolTable& symbolTable) {
+  FlatSymbolRefAttr commonRef;
+  bool singleRef = true;
+  for (TensorShardingAttr s :
+       llvm::concat<const TensorShardingAttr>(opSh, resSh)) {
+    if (!s) continue;
+    auto ref = dyn_cast<FlatSymbolRefAttr>(s.getMeshOrRef());
+    if (!ref || (commonRef && ref != commonRef)) {
+      singleRef = false;
+      break;
+    }
+    commonRef = ref;
+  }
+  if (singleRef && !commonRef) return std::nullopt;
+  if (singleRef && activeRunState &&
+      activeRunState->symbolTable == &symbolTable) {
+    StringRef name = commonRef.getValue();
+    if (activeRunState->meshRef != commonRef) {
+      activeRunState->meshRef = commonRef;
+      activeRunState->mesh = getMeshAttr(symbolTable, name);
+    }
+    SDY_CHECK(activeRunState->mesh)
+        << "unknown mesh: " << std::string_view(name);
+    return std::make_pair(name, activeRunState->mesh);
+  }
+  std::optional<StringRef> name =
+      singleRef ? std::optional<StringRef>(commonRef.getValue())
+                : getCommonMeshName(opSh, resSh, symbolTable, false);
+  if (!name.has_value()) return std::nullopt;
+  MeshAttr mesh = getMeshAttr(symbolTable, *name);
+  SDY_CHECK(mesh) << "unknown mesh: " << std::string_view(*name);
+  return std::make_pair(*name, mesh);
+}
+
+bool canSkipProjection(ArrayRef<TensorShardingAttr> opSh,
+                       ArrayRef<TensorShardingAttr> resSh,
+                       OpShardingRuleAttr shardingRule, bool hasForward,
+                       bool hasBackward) {
+  auto hasAxis = [](ArrayRef<TensorShardingAttr> sh) {
+    return llvm::any_of(
+        sh, [](TensorShardingAttr s) { return s && !s.isFullyReplicated(); });
+  };
+  if ((!hasForward || !hasAxis(opSh)) && (!hasBackward || !hasAxis(resSh))) {
+    return true;
+  }
+  ArrayRef<TensorMappingAttr> opMap = shardingRule.getOperandMappings();
+  ArrayRef<TensorMappingAttr> resMap = shardingRule.getResultMappings();
+  auto hasOpen = [](ArrayRef<TensorShardingAttr> sh,
+                    ArrayRef<TensorMappingAttr> mp) {
+    return llvm::any_of(llvm::zip_equal(sh, mp), [](auto p) {
+      return !std::get<1>(p).empty() &&
+             (!std::get<0>(p) || !std::get<0>(p).isFullyClosed());
+    });
+  };
+  bool opOpen = hasOpen(opSh, opMap), resOpen = hasOpen(resSh, resMap);
+  if ((!opOpen && !resOpen) || (!hasBackward && opSh.size() <= 1 && !resOpen) ||
+      (!hasForward && resSh.size() <= 1 && !opOpen)) {
+    return true;
+  }
+  TensorShardingAttr commonSh;
+  TensorMappingAttr commonMp;
+  for (auto [s, m] :
+       llvm::zip_equal(llvm::concat<const TensorShardingAttr>(opSh, resSh),
+                       llvm::concat<const TensorMappingAttr>(opMap, resMap))) {
+    if (m.empty()) continue;
+    if (!s || (commonSh && (s != commonSh || m != commonMp))) return false;
+    commonSh = s;
+    commonMp = m;
+  }
+  if (!commonSh) return false;
+  llvm::SmallBitVector seen(shardingRule.getNumFactors());
+  for (DimMappingAttr dm : commonMp.getDimMappings()) {
+    for (int64_t f : dm.getFactorIndices()) {
+      if (seen.test(f)) return false;
+      seen.set(f);
+    }
+  }
+  return true;
+}
+
 // Propagates tensor shardings of the given `operands` and `results` according
 // to `shardingRule`.
 //
@@ -309,15 +479,16 @@ LogicalResult propagateTensorShardings(
     const PropagationTensorParams& operandsParams,
     const PropagationTensorParams& resultsParams, const SymbolUserMap& userMap,
     OpShardingRuleAttr shardingRule,
-    PropagationDirectionAlongFactor directionAlongFactor,
+    DirectionAlongFactorRef directionAlongFactor,
     const FactorPropagation& factorPropagation, bool conservativePropagation,
     Operation* op, const SymbolTable& symbolTable, PatternRewriter* rewriter,
-    const ShardingGroupMap& shardingGroupMap) {
-  std::optional<StringRef> meshName =
-      getCommonMeshName(operandsParams.shardings, resultsParams.shardings,
-                        symbolTable, /*ignoreDeviceIds=*/false);
-
-  if (!meshName.has_value()) {
+    const ShardingGroupMap& shardingGroupMap,
+    ArrayRef<PropagationDirection> precomputedDirs = {}, bool hasForward = true,
+    bool hasBackward = true) {
+  std::optional<std::pair<StringRef, MeshAttr>> resolvedMesh =
+      resolveCommonMesh(operandsParams.shardings, resultsParams.shardings,
+                        symbolTable);
+  if (!resolvedMesh.has_value()) {
     // This means none of the operands or results have a sharding attribute or
     // the sharding attributes use different meshes.
     if (rewriter) {
@@ -326,8 +497,7 @@ LogicalResult propagateTensorShardings(
     }
     return failure();
   }
-  MeshAttr mesh = getMeshAttr(symbolTable, meshName.value());
-  SDY_CHECK(mesh) << "unknown mesh: " << std::string_view(meshName.value());
+  auto [meshName, mesh] = *resolvedMesh;
   if (mesh.isSingleDevice()) {
     // Single-device meshes and shardings are usually a placeholder for special
     // operations, such as send and recv. We do not propagate single-device
@@ -338,6 +508,23 @@ LogicalResult propagateTensorShardings(
       });
     }
     return failure();
+  }
+
+  MLIRContext* context = op->getContext();
+  bool hasAction = context->hasActionHandler();
+  SmallVector<PropagationDirection, 8> localDirs;
+  if (precomputedDirs.empty()) {
+    if (!fillDirs(shardingRule, directionAlongFactor, localDirs, hasForward,
+                  hasBackward) &&
+        !hasAction) {
+      return noFactorUpdate(op, rewriter);
+    }
+    precomputedDirs = localDirs;
+  }
+  if (!hasAction &&
+      canSkipProjection(operandsParams.shardings, resultsParams.shardings,
+                        shardingRule, hasForward, hasBackward)) {
+    return noFactorUpdate(op, rewriter);
   }
 
   std::optional<NotifyOpModifiedCallback> notifyOpModified = std::nullopt;
@@ -355,21 +542,14 @@ LogicalResult propagateTensorShardings(
 
   ShardingProjection shardingProjection = ShardingProjection::build(
       operandsParams.shardings, resultsParams.shardings, shardingRule, mesh);
-  PropagationDirectionAlongFactor localDirectionAlongFactor =
-      [shardingRule, directionAlongFactor](int64_t factorIndex) {
-        if (shardingRule.isBlockedPropagationFactor(factorIndex)) {
-          return PropagationDirection::NONE;
-        }
-        return directionAlongFactor(factorIndex);
-      };
-
   bool anyUpdated = false;
   auto updateShardings = [&]() {
     auto [updateOperand, updateResult] =
         factorPropagation.propagateFactorShardings(
-            shardingProjection, localDirectionAlongFactor,
+            shardingProjection,
+            [precomputedDirs](int64_t i) { return precomputedDirs[i]; },
             shardingRule.getFactorSizes(), mesh, conservativePropagation, op);
-    PropagationSharedParams params{shardingGroupMap, meshName.value(), mesh,
+    PropagationSharedParams params{shardingGroupMap, meshName, mesh,
                                    notifyOpModified};
 
     updateTensorShardings(operandsParams, resultsParams, symbolTable, userMap,
@@ -379,8 +559,7 @@ LogicalResult propagateTensorShardings(
     anyUpdated = updateOperand.any() || updateResult.any();
   };
 
-  MLIRContext* context = op->getContext();
-  if (context->hasActionHandler()) {
+  if (hasAction) {
     context->executeAction<SourceShardingAction>(
         updateShardings,
         /*IRUnits=*/{op}, op, operandsParams.tensors, resultsParams.tensors,
@@ -389,11 +568,7 @@ LogicalResult propagateTensorShardings(
     updateShardings();
   }
 
-  if (rewriter && !anyUpdated) {
-    return rewriter->notifyMatchFailure(op, [](Diagnostic& diag) {
-      diag << "Couldn't update any of the factor shardings";
-    });
-  }
+  if (rewriter && !anyUpdated) return noFactorUpdate(op, rewriter);
   return success(anyUpdated);
 }
 
@@ -403,10 +578,17 @@ LogicalResult propagateTensorShardings(
     ValueRange operands, ValueRange results, const SymbolUserMap& userMap,
     OpShardingRuleAttr shardingRule, Operation* op,
     const SymbolTable& symbolTable, PatternRewriter& rewriter,
-    PropagationDirectionAlongFactor directionAlongFactor,
+    DirectionAlongFactorRef directionAlongFactor,
     const FactorPropagation& factorPropagation,
     const ShardingGroupMap& shardingGroupMap,
     bool conservativePropagation = false) {
+  SmallVector<PropagationDirection, 8> dirs;
+  bool hasForward = false, hasBackward = false;
+  if (!op->getContext()->hasActionHandler() &&
+      !fillDirs(shardingRule, directionAlongFactor, dirs, hasForward,
+                hasBackward)) {
+    return noFactorUpdate(op, &rewriter);
+  }
   SmallVector<TensorShardingAttr> operandsShardings = getShardings(operands);
   SmallVector<TensorShardingAttr> resultsShardings = getShardings(results);
   PropagationTensorParams operandsParams = PropagationTensorParams(
@@ -422,10 +604,10 @@ LogicalResult propagateTensorShardings(
         setSharding(results[index], sharding);
       });
 
-  return propagateTensorShardings(operandsParams, resultsParams, userMap,
-                                  shardingRule, directionAlongFactor,
-                                  factorPropagation, conservativePropagation,
-                                  op, symbolTable, &rewriter, shardingGroupMap);
+  return propagateTensorShardings(
+      operandsParams, resultsParams, userMap, shardingRule,
+      directionAlongFactor, factorPropagation, conservativePropagation, op,
+      symbolTable, &rewriter, shardingGroupMap, dirs, hasForward, hasBackward);
 }
 
 // Propagates the shardings between the operands of the `funcOp`'s terminator
@@ -476,8 +658,7 @@ void propagateFuncResults(FuncOp funcOp, const SymbolUserMap& userMap,
         // Treat the sharding data flow b/w the `funcOp` terminator and func
         // result attrs as an identity op. Create an equivalent sharding rule.
         createIdentityShardingRule(tensorType),
-        std::bind(propagateAny, funcOp, std::placeholders::_1),
-        factorPropagation,
+        [](int64_t) { return PropagationDirection::BOTH; }, factorPropagation,
         /*conservativePropagation=*/false, funcOp, symbolTable,
         /*rewriter=*/nullptr, shardingGroupMap);
   }
@@ -525,12 +706,11 @@ class PropagateRegisteredOp : public RewritePattern {
       });
     }
 
-    PropagationDirectionAlongFactor directionAlongFactor =
-        std::bind(getDirectionToPropagate, op, std::placeholders::_1);
     return propagateTensorShardings(
         op->getOperands(), op->getResults(), userMap, shardingRule, op,
-        symbolTable, rewriter, directionAlongFactor, factorPropagation,
-        shardingGroupMap, conservativePropagation);
+        symbolTable, rewriter,
+        [&](int64_t factor) { return getDirectionToPropagate(op, factor); },
+        factorPropagation, shardingGroupMap, conservativePropagation);
   }
 
  private:
@@ -598,8 +778,9 @@ class PropagateDataFlowEdgeOp : public OpRewritePattern<DataFlowEdgeOp> {
               sharding, DataFlowShardingTransformType::kAfterEdgePropagation));
         });
 
-    PropagationDirectionAlongFactor directionAlongFactor = std::bind(
-        getDirectionToPropagate, dataFlowEdgeOp, std::placeholders::_1);
+    auto directionAlongFactor = [&](int64_t factorIndex) {
+      return getDirectionToPropagate(dataFlowEdgeOp, factorIndex);
+    };
     return propagateTensorShardings(
         operandsParams, resultsParams, userMap,
         createIdentityShardingRule(shapedType, sources.size()),
@@ -653,11 +834,9 @@ class PropagateFuncDataFlowEdgeOp
     Value operand = funcEdgeOp.getOperand();
     if (auto blockArg = dyn_cast<BlockArgument>(operand)) {
       FuncOp funcOp = funcEdgeOp->getParentOfType<func::FuncOp>();
-      for (Operation* user : userMap.getUsers(funcOp)) {
-        if (CallOp callOp = dyn_cast<CallOp>(user)) {
-          sources.push_back(callOp.getOperand(blockArg.getArgNumber()));
-        }
-      }
+      forEachFuncCaller(funcOp, userMap, [&](CallOp callOp) {
+        sources.push_back(callOp.getOperand(blockArg.getArgNumber()));
+      });
       // The sources can be empty if a func is never called, such as called
       // computations on custom calls.
       if (sources.empty()) {
@@ -694,8 +873,9 @@ class PropagateFuncDataFlowEdgeOp
           setSharding(result, sharding);
         });
 
-    PropagationDirectionAlongFactor directionAlongFactor =
-        std::bind(getDirectionToPropagate, funcEdgeOp, std::placeholders::_1);
+    auto directionAlongFactor = [&](int64_t factorIndex) {
+      return getDirectionToPropagate(funcEdgeOp, factorIndex);
+    };
     return propagateTensorShardings(
         operandsParams, resultsParams, userMap,
         createIdentityShardingRule(funcEdgeOp.getType(), sources.size()),
@@ -869,13 +1049,18 @@ void BasicPropagationPassImpl::runOnOperation() {
   // `updateTensorShardings` can enforce the sharding group constraints.
   ShardingGroupMap shardingGroupMap(moduleOp);
   shardingGroupMap.syncGroupMemberShardings(moduleOp);
-  // `SymbolUserMap` is only used to query `func.func` users, which aren't added
-  // or removed during propagation.
-  SymbolTableCollection symbolTableCollection;
-  SymbolUserMap userMap(symbolTableCollection, moduleOp);
-  const SymbolTable& symbolTable =
-      symbolTableCollection.getSymbolTable(moduleOp);
-  if (failed(propagate(moduleOp, symbolTable, userMap, shardingGroupMap))) {
+  // Index `func.call` users directly; pass an empty `SymbolUserMap` to preserve
+  // protected `propagate` signatures for external subclasses.
+  SymbolTableCollection tables;
+  const SymbolTable& symbolTable = tables.getSymbolTable(moduleOp);
+  OwningOpRef<ModuleOp> empty =
+      ModuleOp::create(UnknownLoc::get(moduleOp.getContext()));
+  SymbolUserMap placeholder(tables, *empty);
+  ActiveRunState state{&placeholder, &symbolTable, {}, {}, {}};
+  collectFuncCallers(moduleOp, tables, state.funcCallers);
+  ActiveRunState* prev = std::exchange(activeRunState, &state);
+  llvm::scope_exit guard([prev] { activeRunState = prev; });
+  if (failed(propagate(moduleOp, symbolTable, placeholder, shardingGroupMap))) {
     signalPassFailure();
     return;
   }
