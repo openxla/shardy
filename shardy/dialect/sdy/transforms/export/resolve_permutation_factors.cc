@@ -3871,12 +3871,14 @@ DataExchangeInfo getReshapeDataExchangeInfo(
 }
 
 // Resolves non-divisible dimensions across a stablehlo.reshape by falling back
-// to replication for non-passthrough dimensions.
+// to replication for non-passthrough dimensions. When `isEquivalent` is false,
+// replicates all sharded groups so passthrough mismatches are also resolved.
 LogicalResult handleReshapeOpReplicate(stablehlo::ReshapeOp reshapeOp,
                                        TensorShardingAttr inSharding,
                                        TensorShardingAttr outSharding,
                                        RankedTensorType resultType,
                                        ArrayRef<ReshapeGroupInfo> reshapeGroups,
+                                       bool isEquivalent,
                                        ResolutionState& state) {
   Value operand = reshapeOp.getOperand();
   IRRewriter& rewriter = state.rewriter;
@@ -3886,14 +3888,15 @@ LogicalResult handleReshapeOpReplicate(stablehlo::ReshapeOp reshapeOp,
   MeshAttr mesh = inSharding.getMesh(state.symbolTable);
 
   // Find the sharding axes for which we want to remove indivisibility through
-  // replication.
+  // replication. When the reshape shardings are not equivalent across groups,
+  // replicate all sharded groups so passthrough mismatches are also resolved.
   SmallVector<AxisRefAttr> toRemoveAxisRefs;
   for (const ReshapeGroupInfo& g : reshapeGroups) {
-    if (g.isPassthrough()) {
+    if (isEquivalent && g.isPassthrough()) {
       continue;
     }
-    if (g.hasIndivisibility(inSharding, outSharding, mesh, origInputType,
-                            resultType)) {
+    if (!isEquivalent || g.hasIndivisibility(inSharding, outSharding, mesh,
+                                             origInputType, resultType)) {
       SmallVector<AxisRefAttr> groupAxes =
           g.getAllAxisRefs(inSharding, outSharding);
       toRemoveAxisRefs.append(groupAxes.begin(), groupAxes.end());
@@ -3940,7 +3943,8 @@ LogicalResult handleReshapeHaloExchange(
   RankedTensorType resultType = reshapeOp.getResult().getType();
   if (!canUseHalo(info)) {
     return handleReshapeOpReplicate(reshapeOp, inSharding, outSharding,
-                                    resultType, reshapeGroups, state);
+                                    resultType, reshapeGroups,
+                                    /*isEquivalent=*/true, state);
   }
 
   Location loc = reshapeOp.getLoc();
@@ -4038,7 +4042,8 @@ LogicalResult handleReshapeOp(stablehlo::ReshapeOp reshapeOp,
   }
 
   return handleReshapeOpReplicate(reshapeOp, inSharding, outSharding,
-                                  resultType, analysis.reshapeGroups, state);
+                                  resultType, analysis.reshapeGroups,
+                                  analysis.isEquivalent, state);
 }
 
 // -----------------------------------------------------------------------------

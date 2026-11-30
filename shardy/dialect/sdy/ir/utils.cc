@@ -1501,11 +1501,23 @@ LogicalResult verifyUnreducedAxesTransition(
 
 namespace {
 
+enum class AxisSpan {
+  // Preceding axes stay within the dimension size.
+  kWithin,
+  // Preceding axes exceed the dimension size (oversharded).
+  kOversharded,
+  // Merged from sub-axes that stayed within the dimension size.
+  kMerged,
+};
+
 struct AxisStrideInfo {
   AxisRefAttr axis;
   double stride;
   int64_t prefixSize;
   int64_t dimSize;
+  // basePrefixSize when preceding axes exhaust dimSize, 0 otherwise.
+  int64_t overBase = 0;
+  AxisSpan span = AxisSpan::kWithin;
 };
 
 int64_t getPrefixSize(RankedTensorType type, int64_t dim) {
@@ -1537,16 +1549,22 @@ SmallVector<AxisStrideInfo> getAxisStrides(TensorShardingAttr sharding,
     int64_t basePrefixSize = getPrefixSize(type, i);
     int64_t precedingAxesSize = totalAxesSize;
     for (int64_t j = static_cast<int64_t>(axes.size()) - 1; j >= 0; --j) {
+      int64_t dimSize = type.getDimSize(i);
+      AxisSpan span = precedingAxesSize > dimSize ? AxisSpan::kOversharded
+                                                  : AxisSpan::kWithin;
       precedingAxesSize /= axes[j].getSize(mesh);
-      axisStrides.push_back({axes[j], currentAxisStride,
-                             basePrefixSize * precedingAxesSize,
-                             type.getDimSize(i)});
+      axisStrides.push_back(
+          {axes[j], currentAxisStride, basePrefixSize * precedingAxesSize,
+           dimSize % precedingAxesSize ? 0 : dimSize / precedingAxesSize,
+           precedingAxesSize >= dimSize ? basePrefixSize : 0, span});
       currentAxisStride *= axes[j].getSize(mesh);
     }
     cumulativeDimSize *= type.getDimSize(i);
   }
-  llvm::stable_sort(axisStrides, [](const auto& a, const auto& b) {
-    return a.stride < b.stride;
+  // Preserve minor to major dimension order when allowNonDivisible is true so
+  // oversharded axes with smaller fractional strides cannot swap order.
+  llvm::stable_sort(axisStrides, [&](const auto& a, const auto& b) {
+    return !allowNonDivisible && a.stride < b.stride;
   });
   SmallVector<AxisStrideInfo> merged;
   for (const auto& entry : axisStrides) {
@@ -1558,9 +1576,9 @@ SmallVector<AxisStrideInfo> getAxisStrides(TensorShardingAttr sharding,
           currAxis.getSubAxisPreSize() * currAxis.getSize(mesh) ==
               prevAxis.getSubAxisPreSize() &&
           (allowNonDivisible
-               ? (back.prefixSize == entry.prefixSize ||
-                  (back.prefixSize == entry.prefixSize * entry.dimSize &&
-                   entry.axis.getSize(mesh) == entry.dimSize))
+               ? (back.span != AxisSpan::kOversharded &&
+                  entry.dimSize == currAxis.getSize(mesh) &&
+                  back.prefixSize == entry.prefixSize * entry.dimSize)
                : isNear(entry.stride, back.stride * prevAxis.getSize(mesh)))) {
         int64_t minPreSize = std::min(prevAxis.getSubAxisPreSize(),
                                       currAxis.getSubAxisPreSize());
@@ -1573,6 +1591,7 @@ SmallVector<AxisStrideInfo> getAxisStrides(TensorShardingAttr sharding,
                                    minPreSize, size);
         back.axis = combined;
         back.prefixSize = std::min(back.prefixSize, entry.prefixSize);
+        back.span = AxisSpan::kMerged;
         continue;
       }
     }
@@ -1626,7 +1645,12 @@ bool isShardingEquivalentAcrossReshapes(TensorShardingAttr s1, Type t1,
       return false;
     }
     if (allowNonDivisible) {
-      if (strides1[i].prefixSize != strides2[i].prefixSize) {
+      bool overshardedVsMerged = (strides1[i].span == AxisSpan::kOversharded &&
+                                  strides2[i].span == AxisSpan::kMerged) ||
+                                 (strides1[i].span == AxisSpan::kMerged &&
+                                  strides2[i].span == AxisSpan::kOversharded);
+      if (strides1[i].prefixSize != strides2[i].prefixSize ||
+          strides1[i].overBase != strides2[i].overBase || overshardedVsMerged) {
         return false;
       }
     } else if (!isNear(strides1[i].stride, strides2[i].stride)) {
