@@ -56,7 +56,7 @@ module {
     return %4, %5, %6 : !mpmd.mesh_tensor<"m1", tensor<3x5xf32>>, !mpmd.mesh_tensor<"m2", tensor<3x5xf32>>, !mpmd.mesh_tensor<"m3", tensor<3x5xf32>>
   }
 
-  // expected-error @+1 {{Mesh assignment is not possible for mpmd.call "f"}}
+  // expected-error @+1 @times(3) {{Mesh assignment is not possible for mpmd.call "f"}}
   func.func private @f(
     %arg0: tensor<3x5xf32>, %arg1: tensor<3x5xf32>, %arg2: tensor<3x5xf32>
   ) -> (tensor<3x5xf32>, tensor<3x5xf32>, tensor<3x5xf32>) attributes

@@ -131,7 +131,7 @@ func.func @z_0(%arg0: tensor<2x4xf32>) -> tensor<8xf32> {
 
 func.func @int_overflow(%arg0: tensor<2x4xf32>) -> tensor<8xf32> {
   // expected-error@+2 {{expecting factor indices to be ordered like an iota ([0,1,2,...], e.g. {i=#, j=#, ...})}}
-  // expected-error@+1 {{expecting symbol index <=2^63-1. Received: '9223372036854775808'}}
+  // expected-error@+1 @times(3) {{expecting symbol index <=2^63-1. Received: '9223372036854775808'}}
   %0 = stablehlo.reshape %arg0 {sdy.sharding_rule = #sdy.op_sharding_rule<([j, z_9223372036854775808])->([jz_9223372036854775808]) {i=4, z_9223372036854775808=2}>} : (tensor<2x4xf32>) -> tensor<8xf32>
   return %0 : tensor<8xf32>
 }
