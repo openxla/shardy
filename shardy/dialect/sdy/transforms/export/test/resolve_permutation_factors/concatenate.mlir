@@ -556,3 +556,77 @@ func.func @concatenate_large_i64_dim_fallback(
   // CHECK-NEXT: return %[[RES]] : tensor<5000000004xf32>
   return %0 : tensor<5000000004xf32>
 }
+
+// CHECK-LABEL: func @concatenate_rotate_right_max_shard_offset_exceeds_int32_max
+func.func @concatenate_rotate_right_max_shard_offset_exceeds_int32_max(
+    %arg0: tensor<4294967297xf32> {sdy.sharding = #sdy.sharding<@mesh_a_4, [{"a"}]>})
+    -> (tensor<4294967297xf32> {sdy.sharding = #sdy.sharding<@mesh_a_4, [{"a"}]>}) {
+  // HALO:      %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // HALO-NEXT: %[[PID_I64:.*]] = stablehlo.convert %[[PID]] : (tensor<ui32>) -> tensor<i64>
+  // HALO-NEXT: %[[SHARD_SZ:.*]] = stablehlo.constant dense<1073741825> : tensor<i64>
+  // HALO-NEXT: %[[OFFSET:.*]] = stablehlo.multiply %[[PID_I64]], %[[SHARD_SZ]] : tensor<i64>
+  // HALO-NEXT: %[[AMOUNT:.*]] = stablehlo.constant dense<10> : tensor<i64>
+  // HALO-NEXT: %[[BOUNDARY:.*]] = stablehlo.subtract %[[AMOUNT]], %[[OFFSET]] : tensor<i64>
+  // HALO-NEXT: %[[BCAST:.*]] = stablehlo.broadcast_in_dim %[[BOUNDARY]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}]>]>} : (tensor<i64>) -> tensor<1073741825xi64>
+  // HALO-NEXT: %[[IOTA:.*]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}]>]>} : tensor<1073741825xi64>
+  // HALO-NEXT: %[[PRED:.*]] = stablehlo.compare LT, %[[IOTA]], %[[BCAST]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}]>]>} : (tensor<1073741825xi64>, tensor<1073741825xi64>) -> tensor<1073741825xi1>
+  // HALO-NEXT: %[[SEL:.*]] = stablehlo.select %[[PRED]], {{.*}} : tensor<1073741825xi1>, tensor<1073741825xf32>
+  %0 = stablehlo.slice %arg0 [4294967287:4294967297] {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a"}]>]>
+  } : (tensor<4294967297xf32>) -> tensor<10xf32>
+  %1 = stablehlo.slice %arg0 [0:4294967287] {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a"}]>]>
+  } : (tensor<4294967297xf32>) -> tensor<4294967287xf32>
+  %2 = stablehlo.concatenate %0, %1, dim = 0 {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a"}]>]>
+  } : (tensor<10xf32>, tensor<4294967287xf32>) -> tensor<4294967297xf32>
+  return %2 : tensor<4294967297xf32>
+}
+
+// CHECK-LABEL: func @concatenate_rotate_right_large_amount_exceeds_int32_max
+func.func @concatenate_rotate_right_large_amount_exceeds_int32_max(
+    %arg0: tensor<8589934589xf32> {sdy.sharding = #sdy.sharding<@mesh_a_4, [{"a"}]>})
+    -> (tensor<8589934589xf32> {sdy.sharding = #sdy.sharding<@mesh_a_4, [{"a"}]>}) {
+  // HALO:      %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // HALO-NEXT: %[[PID_I64:.*]] = stablehlo.convert %[[PID]] : (tensor<ui32>) -> tensor<i64>
+  // HALO-NEXT: %[[SHARD_SZ:.*]] = stablehlo.constant dense<2147483648> : tensor<i64>
+  // HALO-NEXT: %[[OFFSET:.*]] = stablehlo.multiply %[[PID_I64]], %[[SHARD_SZ]] : tensor<i64>
+  // HALO-NEXT: %[[AMOUNT:.*]] = stablehlo.constant dense<4294967296> : tensor<i64>
+  // HALO-NEXT: %[[BOUNDARY:.*]] = stablehlo.subtract %[[AMOUNT]], %[[OFFSET]] : tensor<i64>
+  // HALO-NEXT: %[[BCAST:.*]] = stablehlo.broadcast_in_dim %[[BOUNDARY]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}]>]>} : (tensor<i64>) -> tensor<2147483648xi64>
+  // HALO-NEXT: %[[IOTA:.*]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}]>]>} : tensor<2147483648xi64>
+  // HALO-NEXT: %[[PRED:.*]] = stablehlo.compare LT, %[[IOTA]], %[[BCAST]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}]>]>} : (tensor<2147483648xi64>, tensor<2147483648xi64>) -> tensor<2147483648xi1>
+  // HALO-NEXT: %[[SEL:.*]] = stablehlo.select %[[PRED]], {{.*}} : tensor<2147483648xi1>, tensor<2147483648xf32>
+  %0 = stablehlo.slice %arg0 [4294967293:8589934589] {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a"}]>]>
+  } : (tensor<8589934589xf32>) -> tensor<4294967296xf32>
+  %1 = stablehlo.slice %arg0 [0:4294967293] {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a"}]>]>
+  } : (tensor<8589934589xf32>) -> tensor<4294967293xf32>
+  %2 = stablehlo.concatenate %0, %1, dim = 0 {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a"}]>]>
+  } : (tensor<4294967296xf32>, tensor<4294967293xf32>) -> tensor<8589934589xf32>
+  return %2 : tensor<8589934589xf32>
+}
+
+// CHECK-LABEL: func @concatenate_rotate_right_small_dim_with_large_unrotated_dim_stays_i32
+func.func @concatenate_rotate_right_small_dim_with_large_unrotated_dim_stays_i32(
+    %arg0: tensor<2147483650x5xf32> {sdy.sharding = #sdy.sharding<@mesh_a_4, [{}, {"a"}]>})
+    -> (tensor<2147483650x5xf32> {sdy.sharding = #sdy.sharding<@mesh_a_4, [{}, {"a"}]>}) {
+  // HALO:      %[[SHARD_SZ:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // HALO-NEXT: %[[OFFSET:.*]] = stablehlo.multiply %{{.*}}, %[[SHARD_SZ]] : tensor<i32>
+  // HALO-NEXT: %[[AMOUNT:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // HALO-NEXT: %[[BOUNDARY:.*]] = stablehlo.subtract %[[AMOUNT]], %[[OFFSET]] : tensor<i32>
+  // HALO-NEXT: %[[BCAST:.*]] = stablehlo.broadcast_in_dim %[[BOUNDARY]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}, {}]>]>} : (tensor<i32>) -> tensor<2147483650x2xi32>
+  // HALO-NEXT: %[[IOTA:.*]] = stablehlo.iota dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}, {}]>]>} : tensor<2147483650x2xi32>
+  %0 = stablehlo.slice %arg0 [0:2147483650, 3:5] {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}, {"a"}]>]>
+  } : (tensor<2147483650x5xf32>) -> tensor<2147483650x2xf32>
+  %1 = stablehlo.slice %arg0 [0:2147483650, 0:3] {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}, {"a"}]>]>
+  } : (tensor<2147483650x5xf32>) -> tensor<2147483650x3xf32>
+  %2 = stablehlo.concatenate %0, %1, dim = 1 {
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}, {"a"}]>]>
+  } : (tensor<2147483650x2xf32>, tensor<2147483650x3xf32>) -> tensor<2147483650x5xf32>
+  return %2 : tensor<2147483650x5xf32>
+}

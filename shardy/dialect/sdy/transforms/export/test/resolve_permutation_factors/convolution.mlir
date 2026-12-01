@@ -1075,3 +1075,43 @@ func.func @convolution_spatial_sharded_large_dim_all_gather(
     : (tensor<1x8589934592x1xf32>, tensor<2x1x1xf32>) -> tensor<1x8589934592x1xf32>
   return %0 : tensor<1x8589934592x1xf32>
 }
+
+// Large sharded spatial convolution with lhs_dilate=3 exercising 64-bit
+// offsets in both getDeviceOffsetInfo (pre-op slice) and
+// computeWindowPostOpSliceOffset + localConvolution post-op dynamic_slice.
+// CHECK-LABEL: func @convolution_lhs_dilation_large_dim_i64_offsets
+func.func @convolution_lhs_dilation_large_dim_i64_offsets(
+    %arg0: tensor<1x1x4294967298x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>},
+    %arg1: tensor<4294967299x1x1x1xf32>)
+    -> (tensor<1x1x8589934594x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>}) {
+  // HALO:      %[[ID1_64:.*]] = stablehlo.convert %{{.*}} : (tensor<i32>) -> tensor<i64>
+  // HALO-NEXT: %[[DIFF1:.*]] = stablehlo.constant dense<-2147483650> : tensor<i64>
+  // HALO-NEXT: %[[BASE1:.*]] = stablehlo.constant dense<2147483652> : tensor<i64>
+  // HALO-NEXT: %[[MUL1:.*]] = stablehlo.multiply %[[ID1_64]], %[[DIFF1]] : tensor<i64>
+  // HALO-NEXT: %[[ADD1:.*]] = stablehlo.add %[[MUL1]], %[[BASE1]] : tensor<i64>
+  // HALO-NEXT: %[[ZERO1:.*]] = stablehlo.constant dense<0> : tensor<i64>
+  // HALO-NEXT: %[[DIL1:.*]] = stablehlo.constant dense<3> : tensor<i64>
+  // HALO-NEXT: %[[UNDIL1:.*]] = stablehlo.divide %[[ADD1]], %[[DIL1]] : tensor<i64>
+  // HALO-NEXT: stablehlo.dynamic_slice %{{.*}}, %[[ZERO1]], %[[ZERO1]], %[[UNDIL1]], %[[ZERO1]], sizes = [1, 1, 2863311533, 8]
+  // HALO:      stablehlo.convolution
+  // HALO:      %[[POST_ZERO:.*]] = stablehlo.constant dense<0> : tensor<i64>
+  // HALO:      %[[ID2_64:.*]] = stablehlo.convert %{{.*}} : (tensor<ui32>) -> tensor<i64>
+  // HALO-NEXT: %[[DIFF2:.*]] = stablehlo.constant dense<-2147483650> : tensor<i64>
+  // HALO-NEXT: %[[BASE2:.*]] = stablehlo.constant dense<2147483652> : tensor<i64>
+  // HALO-NEXT: %[[MUL2:.*]] = stablehlo.multiply %[[ID2_64]], %[[DIFF2]] : tensor<i64>
+  // HALO-NEXT: %[[ADD2:.*]] = stablehlo.add %[[MUL2]], %[[BASE2]] : tensor<i64>
+  // HALO-NEXT: %[[MAX_ZERO:.*]] = stablehlo.constant dense<0> : tensor<i64>
+  // HALO-NEXT: %[[MAX2:.*]] = stablehlo.maximum %[[ADD2]], %[[MAX_ZERO]] : tensor<i64>
+  // HALO-NEXT: %[[DIL2:.*]] = stablehlo.constant dense<3> : tensor<i64>
+  // HALO-NEXT: %[[REM2:.*]] = stablehlo.remainder %[[MAX2]], %[[DIL2]] : tensor<i64>
+  // HALO-NEXT: stablehlo.dynamic_slice %{{.*}}, %[[POST_ZERO]], %[[POST_ZERO]], %[[REM2]], %[[POST_ZERO]], sizes = [1, 1, 4294967297, 8] {{.*}} : (tensor<1x1x4294967299x8xf32>, tensor<i64>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<1x1x4294967297x8xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, f, 0, 1] x [0, 1, i, o] -> [b, f, 0, 1],
+    window = {stride = [1, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [3, 1]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {"a"}, {}]>]>
+    }
+    : (tensor<1x1x4294967298x8xf32>, tensor<4294967299x1x1x1xf32>) -> tensor<1x1x8589934594x8xf32>
+  return %0 : tensor<1x1x8589934594x8xf32>
+}

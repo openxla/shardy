@@ -317,32 +317,30 @@ int64_t getShardIndex(int64_t deviceId, MeshAttr mesh,
 Value convertPartitionIdToIdInGroup(Location loc, Value globalPartitionId,
                                     MeshAttr mesh,
                                     DimensionShardingAttr targetDimSharding,
-                                    IRRewriter& rewriter) {
-  Type i32Ty = rewriter.getI32Type();
+                                    IRRewriter& rewriter,
+                                    Type targetElemTy = nullptr) {
+  if (!targetElemTy) {
+    targetElemTy = rewriter.getI32Type();
+  }
 
   // If mesh has explicit non-iota device_ids mapping, use lookup table
   // constant.
   if (!mesh.getDeviceIds().empty()) {
     int64_t totalDevices = mesh.getTotalSize();
-    SmallVector<int32_t> shardIndices;
-    shardIndices.reserve(totalDevices);
-    for (int64_t devId = 0; devId < totalDevices; ++devId) {
-      int64_t shardIndex = getShardIndex(devId, mesh, targetDimSharding);
-      SDY_CHECK_LE(shardIndex, std::numeric_limits<int32_t>::max());
-      shardIndices.push_back(static_cast<int32_t>(shardIndex));
-    }
-
-    auto shardIndicesConst = stablehlo::ConstantOp::create(
-        rewriter, loc,
-        DenseIntElementsAttr::get(RankedTensorType::get({totalDevices}, i32Ty),
-                                  shardIndices));
+    SmallVector<int64_t> shardIndices = llvm::map_to_vector(
+        llvm::seq<int64_t>(0, totalDevices), [&](int64_t devId) {
+          return getShardIndex(devId, mesh, targetDimSharding);
+        });
+    Value shardIndicesConst = create1DOffsetsConstant(
+        loc, rewriter, shardIndices, targetElemTy.isInteger(64));
 
     auto sliceOp = stablehlo::DynamicSliceOp::create(
-        rewriter, loc, RankedTensorType::get({1}, i32Ty), shardIndicesConst,
-        globalPartitionId, rewriter.getDenseI64ArrayAttr({1}));
+        rewriter, loc, RankedTensorType::get({1}, targetElemTy),
+        shardIndicesConst, globalPartitionId,
+        rewriter.getDenseI64ArrayAttr({1}));
 
     return stablehlo::ReshapeOp::create(
-        rewriter, loc, RankedTensorType::get({}, i32Ty), sliceOp);
+        rewriter, loc, RankedTensorType::get({}, targetElemTy), sliceOp);
   }
 
   Type pidElemTy =
@@ -371,9 +369,9 @@ Value convertPartitionIdToIdInGroup(Location loc, Value globalPartitionId,
     int64_t divisor = suffixSize * subAxisStride;
 
     // Compute div, rem, and multi-axis accumulation in the native element type
-    // of globalPartitionId (for example, ui32) before converting to i32, and
-    // skip rem when the axis spans the most significant dimension of the mesh
-    // (axisSize * divisor == totalMeshDevices).
+    // of globalPartitionId (for example, ui32) before converting to
+    // targetElemTy, and skip rem when the axis spans the most significant
+    // dimension of the mesh (axisSize * divisor == totalMeshDevices).
     Value coord = globalPartitionId;
     if (divisor > 1) {
       coord = stablehlo::DivOp::create(
@@ -397,10 +395,10 @@ Value convertPartitionIdToIdInGroup(Location loc, Value globalPartitionId,
   }
 
   if (!idInGroup) {
-    idInGroup = createScalarIntConstant(loc, i32Ty, 0, rewriter);
-  } else if (pidElemTy != i32Ty) {
+    idInGroup = createScalarIntConstant(loc, targetElemTy, 0, rewriter);
+  } else if (pidElemTy != targetElemTy) {
     idInGroup = stablehlo::ConvertOp::create(
-        rewriter, loc, RankedTensorType::get({}, i32Ty), idInGroup);
+        rewriter, loc, RankedTensorType::get({}, targetElemTy), idInGroup);
   }
 
   return idInGroup;
@@ -437,32 +435,56 @@ Value convertPartitionIdToIdInGroup(Location loc, Value globalPartitionId,
 //      diffSize = sOut * stride - sInDilated
 //      baseOffset = -padLow + leftHops * sInDilated
 //                                 + sFootprint * baseDilation
-DeviceOffsetInfo getDeviceOffsetInfo(Location loc, Value partitionId,
-                                     int64_t diffSize, int64_t baseOffset,
-                                     int64_t baseDilation,
-                                     ResolutionState& state,
-                                     bool needUndilated = true,
-                                     bool clampToZero = true) {
+// Returns true if offset calculation in getDeviceOffsetInfo requires 64-bit
+// arithmetic across [0, shardCount - 1].
+bool deviceOffsetRequires64Bit(int64_t shardCount, int64_t diffSize,
+                               int64_t baseOffset, int64_t baseDilation,
+                               bool usesBaseDilationConstant) {
+  int64_t endInPartition = (shardCount - 1) * diffSize;
+  int64_t endOffset = endInPartition + baseOffset;
+  return requires64BitOffset(
+             {diffSize, baseOffset, endInPartition, endOffset}) ||
+         (usesBaseDilationConstant && requires64BitOffset(baseDilation));
+}
+
+DeviceOffsetInfo getDeviceOffsetInfo(
+    Location loc, Value partitionId, int64_t shardCount, int64_t diffSize,
+    int64_t baseOffset, int64_t baseDilation, ResolutionState& state,
+    bool needUndilated = true, bool clampToZero = true,
+    Type offsetElemTy = nullptr) {
   IRRewriter& rewriter = state.rewriter;
-  Type i32Ty = rewriter.getI32Type();
+  if (!offsetElemTy) {
+    bool usesBaseDilationConstant =
+        !(diffSize == 0 && baseOffset >= 0) && needUndilated &&
+        baseDilation != 1;
+    bool useI64 = deviceOffsetRequires64Bit(
+        shardCount, diffSize, baseOffset, baseDilation,
+        usesBaseDilationConstant);
+    offsetElemTy = getIndexOrOffsetType(rewriter, useI64);
+  }
+  auto scalarOffsetType = RankedTensorType::get({}, offsetElemTy);
   Value dilatedOffset;
   Value zeroConst;
   // When diffSize == 0 and baseOffset >= 0, every shard has the same
   // non-negative offset in the HALO buffer, so fold directly to a constant.
   if (diffSize == 0 && baseOffset >= 0) {
-    dilatedOffset = createScalarIntConstant(loc, i32Ty, baseOffset, rewriter);
-    zeroConst =
-        createZeroConstant(loc, RankedTensorType::get({}, i32Ty), rewriter);
+    dilatedOffset =
+        createScalarIntConstant(loc, offsetElemTy, baseOffset, rewriter);
+    zeroConst = createZeroConstant(loc, scalarOffsetType, rewriter);
   } else {
-    Value diffSizeVal = createScalarIntConstant(loc, i32Ty, diffSize, rewriter);
+    if (partitionId.getType() != scalarOffsetType) {
+      partitionId = stablehlo::ConvertOp::create(
+          rewriter, loc, scalarOffsetType, partitionId);
+    }
+    Value diffSizeVal =
+        createScalarIntConstant(loc, offsetElemTy, diffSize, rewriter);
     Value baseOffsetVal =
-        createScalarIntConstant(loc, i32Ty, baseOffset, rewriter);
+        createScalarIntConstant(loc, offsetElemTy, baseOffset, rewriter);
     Value offsetInPartition =
         stablehlo::MulOp::create(rewriter, loc, partitionId, diffSizeVal);
     dilatedOffset = stablehlo::AddOp::create(rewriter, loc, offsetInPartition,
                                              baseOffsetVal);
-    zeroConst =
-        createZeroConstant(loc, RankedTensorType::get({}, i32Ty), rewriter);
+    zeroConst = createZeroConstant(loc, scalarOffsetType, rewriter);
     // Only clamp dilatedOffset to 0 when the minimum offset across all shards
     // can be negative.
     if (clampToZero) {
@@ -477,10 +499,10 @@ DeviceOffsetInfo getDeviceOffsetInfo(Location loc, Value partitionId,
       undilatedOffset = dilatedOffset;
     } else if (diffSize == 0 && baseOffset >= 0) {
       undilatedOffset = createScalarIntConstant(
-          loc, i32Ty, baseOffset / baseDilation, rewriter);
+          loc, offsetElemTy, baseOffset / baseDilation, rewriter);
     } else {
       Value baseDilationVal =
-          createScalarIntConstant(loc, i32Ty, baseDilation, rewriter);
+          createScalarIntConstant(loc, offsetElemTy, baseDilation, rewriter);
       undilatedOffset =
           stablehlo::DivOp::create(rewriter, loc, dilatedOffset.getType(),
                                    dilatedOffset, baseDilationVal);
@@ -1341,11 +1363,10 @@ Value exchangeDimWithDynamicOffset(
   } else {
     int64_t minOffsetInBuffer = std::min(
         bufferBaseOffset, (shardCount - 1) * diffSize + bufferBaseOffset);
-    DeviceOffsetInfo offsetInfo =
-        getDeviceOffsetInfo(loc, idInPartitionGroup, diffSize, bufferBaseOffset,
-                            baseDilation, state,
-                            /*needUndilated=*/!dilatedHaloBuffer,
-                            /*clampToZero=*/minOffsetInBuffer < 0);
+    DeviceOffsetInfo offsetInfo = getDeviceOffsetInfo(
+        loc, idInPartitionGroup, shardCount, diffSize, bufferBaseOffset,
+        baseDilation, state, /*needUndilated=*/!dilatedHaloBuffer,
+        /*clampToZero=*/minOffsetInBuffer < 0);
     offset = dilatedHaloBuffer ? offsetInfo.dilatedOffset
                                : offsetInfo.undilatedOffset;
     zeroConst = offsetInfo.zeroConst;
@@ -1624,33 +1645,61 @@ Value haloDataExchange(
   return results[0];
 }
 
-// Computes the dynamic slice offset along a sharded output dimension when a
-// windowed op (convolution or reduce_window) with baseDilation > 1 and
-// stride == 1 produces more local output elements than dimEx.sOut:
-//   offsetOut = dilatedOffset % baseDilation
-Value computeWindowPostOpSliceOffset(Location loc, Value scalarPartitionId,
-                                     DimensionShardingAttr dimSharding,
-                                     MeshAttr mesh,
-                                     const DimExchangeInfo& dimEx, int64_t sIn,
-                                     int64_t padLow, int64_t baseDilation,
-                                     ResolutionState& state) {
-  SDY_CHECK_GE(baseDilation, 2);
-  IRRewriter& rewriter = state.rewriter;
-  int64_t sOut = dimEx.sOut;
-  int64_t footprint = dimEx.sFootprint;
-  int64_t diffSize = sOut - sIn * baseDilation;
-  int64_t baseOffsetInPaddedConcat =
-      -padLow + dimEx.getBaseOffsetInConcat(footprint, sIn) * baseDilation;
+struct WindowPostOpSliceTarget {
+  int64_t outDim;
+  DimensionShardingAttr dimSharding;
+  int64_t shardCount;
+  int64_t diffSize;
+  int64_t baseOffset;
+  int64_t baseDilation;
 
-  Value idInPartitionGroup = convertPartitionIdToIdInGroup(
-      loc, scalarPartitionId, mesh, dimSharding, rewriter);
-  DeviceOffsetInfo offsetInfo = getDeviceOffsetInfo(
-      loc, idInPartitionGroup, diffSize, baseOffsetInPaddedConcat, baseDilation,
-      state, /*needUndilated=*/false);
-  Value baseDilationVal = createScalarIntConstant(loc, rewriter.getI32Type(),
-                                                  baseDilation, rewriter);
-  return stablehlo::RemOp::create(rewriter, loc, offsetInfo.dilatedOffset,
-                                  baseDilationVal);
+  static WindowPostOpSliceTarget fromDimExchange(
+      int64_t outDim, DimensionShardingAttr dimSharding, MeshAttr mesh,
+      const DimExchangeInfo& dimEx, int64_t sIn, int64_t padLow,
+      int64_t baseDilation) {
+    return {outDim,
+            dimSharding,
+            dimSharding.getShardedSize(mesh),
+            dimEx.sOut - sIn * baseDilation,
+            -padLow +
+                dimEx.getBaseOffsetInConcat(dimEx.sFootprint, sIn) *
+                    baseDilation,
+            baseDilation};
+  }
+};
+
+// Computes the dynamic slice offsets along windowed op output dimensions
+// when baseDilation > 1 and stride == 1 produces more local output elements
+// than dimEx.sOut:
+//   offsetOut = dilatedOffset % baseDilation
+SmallVector<Value> computeWindowPostOpSliceOffsets(
+    Location loc, int64_t rank, ArrayRef<WindowPostOpSliceTarget> sliceDims,
+    MeshAttr mesh, ResolutionState& state) {
+  IRRewriter& rewriter = state.rewriter;
+  bool useI64 = llvm::any_of(sliceDims, [](const WindowPostOpSliceTarget& t) {
+    return deviceOffsetRequires64Bit(t.shardCount, t.diffSize, t.baseOffset,
+                                     t.baseDilation,
+                                     /*usesBaseDilationConstant=*/true);
+  });
+  Type offsetElemTy = getIndexOrOffsetType(rewriter, useI64);
+  Value zeroConst = createScalarIntConstant(loc, offsetElemTy, 0, rewriter);
+  SmallVector<Value> dynamicSliceOffsets(rank, zeroConst);
+  Value scalarPartitionId = createDeviceId(loc, state);
+  for (const WindowPostOpSliceTarget& target : sliceDims) {
+    SDY_CHECK_GE(target.baseDilation, 2);
+    Value idInPartitionGroup = convertPartitionIdToIdInGroup(
+        loc, scalarPartitionId, mesh, target.dimSharding, rewriter,
+        offsetElemTy);
+    DeviceOffsetInfo offsetInfo = getDeviceOffsetInfo(
+        loc, idInPartitionGroup, target.shardCount, target.diffSize,
+        target.baseOffset, target.baseDilation, state,
+        /*needUndilated=*/false, /*clampToZero=*/true, offsetElemTy);
+    Value baseDilationVal = createScalarIntConstant(
+        loc, offsetElemTy, target.baseDilation, rewriter);
+    dynamicSliceOffsets[target.outDim] = stablehlo::RemOp::create(
+        rewriter, loc, offsetInfo.dilatedOffset, baseDilationVal);
+  }
+  return dynamicSliceOffsets;
 }
 
 // Computes left/right hops, exact halo boundary slice sizes, edge padding, and
@@ -2017,22 +2066,29 @@ Value selectRotatedWithRightPadding(Location loc, Value rotated0,
   auto localType = cast<RankedTensorType>(rotated0.getType());
   ArrayRef<int64_t> localShape = localType.getShape();
   int64_t shardSize = localShape[dim];
+  int64_t shardCount = dimSharding.getShardedSize(mesh);
+  int64_t maxShardOffset = (shardCount - 1) * shardSize;
+  bool useI64 = requires64BitOffset(
+      {shardSize, amount, maxShardOffset, amount - maxShardOffset});
+  Type indexElemTy = getIndexOrOffsetType(rewriter, useI64);
 
   Value idInPartitionGroup = convertPartitionIdToIdInGroup(
-      loc, createDeviceId(loc, state), mesh, dimSharding, rewriter);
-  Type i32Ty = rewriter.getI32Type();
+      loc, createDeviceId(loc, state), mesh, dimSharding, rewriter,
+      indexElemTy);
   Value shardSizeConst =
-      createScalarIntConstant(loc, i32Ty, shardSize, rewriter);
+      createScalarIntConstant(loc, indexElemTy, shardSize, rewriter);
   Value shardOffset = stablehlo::MulOp::create(
       rewriter, loc, idInPartitionGroup, shardSizeConst);
-  Value amountConst = createScalarIntConstant(loc, i32Ty, amount, rewriter);
+  Value amountConst =
+      createScalarIntConstant(loc, indexElemTy, amount, rewriter);
   Value boundary =
       stablehlo::SubtractOp::create(rewriter, loc, amountConst, shardOffset);
-  auto localI32Type = RankedTensorType::get(localShape, i32Ty);
+  auto localIndexType = RankedTensorType::get(localShape, indexElemTy);
   Value bcastBoundary = stablehlo::BroadcastInDimOp::create(
-      rewriter, loc, localI32Type, boundary, rewriter.getDenseI64ArrayAttr({}));
+      rewriter, loc, localIndexType, boundary,
+      rewriter.getDenseI64ArrayAttr({}));
   setSharding(bcastBoundary, localSharding);
-  Value iota = stablehlo::IotaOp::create(rewriter, loc, localI32Type,
+  Value iota = stablehlo::IotaOp::create(rewriter, loc, localIndexType,
                                          rewriter.getI64IntegerAttr(dim));
   setSharding(iota, localSharding);
   Value pred = stablehlo::CompareOp::create(rewriter, loc, iota, bcastBoundary,
@@ -2958,11 +3014,6 @@ Value localConvolution(Location loc, stablehlo::ConvolutionOp convolutionOp,
     return convResult;
   }
 
-  Value zeroConst =
-      createScalarIntConstant(loc, rewriter.getI32Type(), 0, rewriter);
-  SmallVector<Value> dynamicSliceOffsets(resultTy.getRank(), zeroConst);
-  Value scalarPartitionId = createDeviceId(loc, state);
-
   int64_t lhsRank = cast<RankedTensorType>(shiftedOperand.getType()).getRank();
   SmallVector<int64_t> lhsDimToDimExchangeIdx(lhsRank, -1);
   int64_t idx = -1;
@@ -2972,6 +3023,7 @@ Value localConvolution(Location loc, stablehlo::ConvolutionOp convolutionOp,
     }
   }
 
+  SmallVector<WindowPostOpSliceTarget> sliceDims;
   for (auto [i, lhsDim] :
        llvm::enumerate(dimNums.getInputSpatialDimensions())) {
     int64_t outDim = dimNums.getOutputSpatialDimensions()[i];
@@ -2980,15 +3032,16 @@ Value localConvolution(Location loc, stablehlo::ConvolutionOp convolutionOp,
     }
     int64_t dimExchangeIdx = lhsDimToDimExchangeIdx[lhsDim];
     SDY_CHECK_GE(dimExchangeIdx, 0);
-    const DimExchangeInfo& dimEx = info.dimExchanges[dimExchangeIdx];
-    int64_t shardCount =
-        inSharding.getDimShardings()[lhsDim].getShardedSize(mesh);
+    DimensionShardingAttr dimSharding = inSharding.getDimShardings()[lhsDim];
+    int64_t shardCount = dimSharding.getShardedSize(mesh);
     int64_t sIn = info.divisibleInputShape[lhsDim] / shardCount;
-    dynamicSliceOffsets[outDim] = computeWindowPostOpSliceOffset(
-        loc, scalarPartitionId, inSharding.getDimShardings()[lhsDim], mesh,
-        dimEx, sIn, convInfo.effectivePadLows[lhsDim], baseDilations[lhsDim],
-        state);
+    sliceDims.push_back(WindowPostOpSliceTarget::fromDimExchange(
+        outDim, dimSharding, mesh, info.dimExchanges[dimExchangeIdx], sIn,
+        convInfo.effectivePadLows[lhsDim], baseDilations[lhsDim]));
   }
+
+  SmallVector<Value> dynamicSliceOffsets = computeWindowPostOpSliceOffsets(
+      loc, resultTy.getRank(), sliceDims, mesh, state);
 
   auto sliceOp = stablehlo::DynamicSliceOp::create(
       rewriter, loc, resultTy.clone(localOutputShape), convResult,
@@ -3441,16 +3494,12 @@ SmallVector<Value> localReduceWindow(
     return llvm::to_vector(sliceResults);
   }
 
-  Value zeroConst =
-      createScalarIntConstant(loc, rewriter.getI32Type(), 0, rewriter);
-  SmallVector<Value> dynamicSliceOffsets(rank, zeroConst);
   SmallVector<int64_t> sliceSizes(rank, 0);
-
-  Value scalarPartitionId = createDeviceId(loc, state);
-
+  SmallVector<WindowPostOpSliceTarget> sliceDims;
   int64_t dimExchangeIdx = -1;
   for (int64_t i = 0; i < rank; ++i) {
-    int64_t shardCount = inSharding.getDimShardings()[i].getShardedSize(mesh);
+    DimensionShardingAttr dimSharding = inSharding.getDimShardings()[i];
+    int64_t shardCount = dimSharding.getShardedSize(mesh);
     if (shardCount <= 1) {
       sliceSizes[i] = resultType.getDimSize(i);
       continue;
@@ -3465,11 +3514,13 @@ SmallVector<Value> localReduceWindow(
     }
 
     int64_t baseDilation = getDimProperty(rwOp.getBaseDilations(), i);
-    dynamicSliceOffsets[i] = computeWindowPostOpSliceOffset(
-        loc, scalarPartitionId, inSharding.getDimShardings()[i], mesh,
-        info.dimExchanges[dimExchangeIdx], sIn, rwInfo.effectivePadLows[i],
-        baseDilation, state);
+    sliceDims.push_back(WindowPostOpSliceTarget::fromDimExchange(
+        i, dimSharding, mesh, info.dimExchanges[dimExchangeIdx], sIn,
+        rwInfo.effectivePadLows[i], baseDilation));
   }
+
+  SmallVector<Value> dynamicSliceOffsets =
+      computeWindowPostOpSliceOffsets(loc, rank, sliceDims, mesh, state);
 
   SmallVector<Value> finalSliceResults;
   finalSliceResults.reserve(newRwOp.getNumResults());
