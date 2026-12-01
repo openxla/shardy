@@ -105,6 +105,15 @@ struct PropagationOptions {
   // false, the output of stablehlo.rng_bit_generator is replicated and
   // sliced per device.
   bool rngBitGeneratorUnsafe = true;
+
+  // Whether to verify single-mesh consistency after inserting explicit reshards
+  // under full explicit resharding (enableInsertExplicitCollectives or
+  // partitionerStage).
+#ifndef NDEBUG
+  bool verifySingleMeshConsistency = true;
+#else
+  bool verifySingleMeshConsistency = false;
+#endif
 };
 
 }  // namespace sdy

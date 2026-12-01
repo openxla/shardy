@@ -154,6 +154,17 @@ struct ExportOptions : public PassPipelineOptions<ExportOptions> {
       llvm::cl::desc(
           "Whether to mark partial reduction results with unreduced axes."),
       llvm::cl::init(false)};
+
+  Option<bool> verifySingleMeshConsistency{
+      *this, "verify-single-mesh-consistency",
+      llvm::cl::desc("Verify single-mesh consistency after inserting "
+                     "explicit reshards under full explicit resharding."),
+#ifndef NDEBUG
+      llvm::cl::init(true)
+#else
+      llvm::cl::init(false)
+#endif
+  };
 };
 
 // Adds a sequence of export passes needed as a post-processing step for SDY

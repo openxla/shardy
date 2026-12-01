@@ -59,6 +59,7 @@ void populateExportOptions(ExportOptions& options,
   options.markPartialResultWithUnreducedAxes =
       propOptions.markPartialResultWithUnreducedAxes;
   options.rngBitGeneratorUnsafe = propOptions.rngBitGeneratorUnsafe;
+  options.verifySingleMeshConsistency = propOptions.verifySingleMeshConsistency;
 }
 
 }  // namespace

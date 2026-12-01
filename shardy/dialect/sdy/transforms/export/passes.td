@@ -180,6 +180,22 @@ def VerifyUnreducedAxesPass : Pass<"sdy-verify-unreduced-axes", "func::FuncOp"> 
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
 
+def VerifySingleMeshConsistencyPass
+    : Pass<"sdy-verify-single-mesh-consistency", "ModuleOp"> {
+  let summary = "Verifies single-mesh consistency after explicit reshard insertion.";
+  let description = [{
+    Verifies that after `sdy-insert-explicit-reshards` with
+    `enable-full-version=true`, every regular operation and Shardy collective
+    uses a single consistent mesh across its ranked-tensor operands and results,
+    boundary operations (`func.call`, `func.return`, and
+    `ShardableDataFlowOpInterface`) agree on the mesh per slot/edge, and
+    cross-mesh `sdy.reshard` ops only represent allowed
+    replicated/single-device transitions or same-axes device-order permutes
+    with matching unreduced axes.
+  }];
+  let dependentDialects = ["mlir::sdy::SdyDialect"];
+}
+
 def ReshardToCollectivesPass : Pass<"sdy-reshard-to-collectives", "func::FuncOp"> {
   let summary = "Converts ReshardOp into various Shardy collective ops.";
   let description = [{

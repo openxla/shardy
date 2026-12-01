@@ -49,6 +49,9 @@ void runShardyPartitioner(OpPassManager& pm, int& dumpIndex,
       options.enablePerInstructionPartitioning, options.partitionerStage);
   passOptions.shardyGeneratesDeviceCode = shardyGeneratesDeviceCode;
   pm.addNestedPass<func::FuncOp>(createInsertExplicitReshardsPass(passOptions));
+  if (passOptions.enableFullVersion && options.verifySingleMeshConsistency) {
+    pm.addPass(createVerifySingleMeshConsistencyPass());
+  }
 
   if (options.enablePerInstructionPartitioning) {
     SDY_CHECK(options.partitionerStage ==

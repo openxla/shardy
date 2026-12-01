@@ -58,6 +58,7 @@ cc_library(
         "sink_func_data_flow_edges.cc",
         "unflatten_call_graph.cc",
         "update_non_divisible_input_output_shardings.cc",
+        "verify_single_mesh_consistency.cc",
         "verify_unreduced_axes.cc",
     ],
     hdrs = [
@@ -178,5 +179,21 @@ cc_test(
         "@llvm-project//mlir:Parser",
         "@llvm-project//mlir:Support",
         "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+cc_test(
+    name = "export_pipeline_test",
+    srcs = ["export_pipeline_test.cc"],
+    deps = [
+        ":passes",
+        "//shardy/dialect/sdy/ir:testing_utils",
+        "//shardy/dialect/sdy/transforms/common:partitioner_stage",
+        "//shardy/dialect/sdy/transforms/common:propagation_options",
+        "//shardy/dialect/sdy/transforms/propagation:passes",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Pass",
     ],
 )

@@ -1,0 +1,136 @@
+/* Copyright 2026 The Shardy Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <string>
+
+#include "llvm/Support/raw_ostream.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Pass/PassManager.h"
+#include "shardy/dialect/sdy/ir/testing_utils.h"
+#include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
+#include "shardy/dialect/sdy/transforms/common/propagation_options.h"
+#include "shardy/dialect/sdy/transforms/export/passes.h"
+#include "shardy/dialect/sdy/transforms/propagation/passes.h"
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+namespace mlir {
+namespace sdy {
+namespace {
+
+using ::testing::HasSubstr;
+using ::testing::Not;
+
+constexpr const char* kVerifySingleMeshPassName =
+    "sdy-verify-single-mesh-consistency";
+
+std::string getTextualPipeline(const PassManager& pm) {
+  std::string pipeline;
+  llvm::raw_string_ostream os(pipeline);
+  pm.printAsTextualPipeline(os);
+  return pipeline;
+}
+
+class ExportPipelineTest : public ShardyTestBase {};
+
+TEST_F(ExportPipelineTest, VerifySingleMeshConsistencyDefaultMatchesBuild) {
+  ExportOptions exportOptions;
+  PropagationOptions propagationOptions;
+#ifndef NDEBUG
+  EXPECT_TRUE(exportOptions.verifySingleMeshConsistency);
+  EXPECT_TRUE(propagationOptions.verifySingleMeshConsistency);
+#else
+  EXPECT_FALSE(exportOptions.verifySingleMeshConsistency);
+  EXPECT_FALSE(propagationOptions.verifySingleMeshConsistency);
+#endif
+}
+
+TEST_F(ExportPipelineTest, ExportPipelineVerifySingleMeshConsistencyGating) {
+  {
+    PassManager pm(&context, ModuleOp::getOperationName());
+    ExportOptions options;
+    options.enableInsertExplicitCollectives = true;
+    options.verifySingleMeshConsistency = true;
+    addExportPipeline(pm, options);
+    EXPECT_THAT(getTextualPipeline(pm), HasSubstr(kVerifySingleMeshPassName));
+  }
+
+  {
+    PassManager pm(&context, ModuleOp::getOperationName());
+    ExportOptions options;
+    options.partitionerStage = PartitionerStage::kReshardToCollectives;
+    options.verifySingleMeshConsistency = true;
+    addExportPipeline(pm, options);
+    EXPECT_THAT(getTextualPipeline(pm), HasSubstr(kVerifySingleMeshPassName));
+  }
+
+  {
+    PassManager pm(&context, ModuleOp::getOperationName());
+    ExportOptions options;
+    options.enableInsertExplicitCollectives = true;
+    options.verifySingleMeshConsistency = false;
+    addExportPipeline(pm, options);
+    EXPECT_THAT(getTextualPipeline(pm),
+                Not(HasSubstr(kVerifySingleMeshPassName)));
+  }
+
+  {
+    PassManager pm(&context, ModuleOp::getOperationName());
+    ExportOptions options;
+    options.enableInsertExplicitCollectives = false;
+    options.partitionerStage = PartitionerStage::kUnspecified;
+    options.verifySingleMeshConsistency = true;
+    addExportPipeline(pm, options);
+    EXPECT_THAT(getTextualPipeline(pm),
+                Not(HasSubstr(kVerifySingleMeshPassName)));
+  }
+
+  {
+    PassManager pm(&context, ModuleOp::getOperationName());
+    ExportOptions options;
+    options.avoidExportForPartitioning = true;
+    options.enableInsertExplicitCollectives = true;
+    options.verifySingleMeshConsistency = true;
+    addExportPipeline(pm, options);
+    EXPECT_THAT(getTextualPipeline(pm),
+                Not(HasSubstr(kVerifySingleMeshPassName)));
+  }
+}
+
+TEST_F(ExportPipelineTest,
+       PropagationPipelineForwardsVerifySingleMeshConsistency) {
+  {
+    PassManager pm(&context, ModuleOp::getOperationName());
+    PropagationOptions options;
+    options.enableInsertExplicitCollectives = true;
+    options.verifySingleMeshConsistency = true;
+    addPropagationPipeline(pm, options);
+    EXPECT_THAT(getTextualPipeline(pm), HasSubstr(kVerifySingleMeshPassName));
+  }
+
+  {
+    PassManager pm(&context, ModuleOp::getOperationName());
+    PropagationOptions options;
+    options.enableInsertExplicitCollectives = true;
+    options.verifySingleMeshConsistency = false;
+    addPropagationPipeline(pm, options);
+    EXPECT_THAT(getTextualPipeline(pm),
+                Not(HasSubstr(kVerifySingleMeshPassName)));
+  }
+}
+
+}  // namespace
+}  // namespace sdy
+}  // namespace mlir
