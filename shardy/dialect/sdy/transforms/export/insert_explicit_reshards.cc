@@ -714,17 +714,19 @@ bool needsPrePivot(TensorShardingAttr sharding, MeshOp targetMeshOp,
 
 // Pre-pivots incompatible foreign-mesh (or inline/single-device/empty-mesh)
 // operands and results onto 'Replicated(targetMeshOp)' so 'ShardingProjection'
-// and 'processOp' only see compatible meshes.
+// and 'processOp' only see compatible meshes. Updates 'inShardings' and
+// 'outShardings' in place for pivoted tensors.
 void prePivotForeignMeshes(Operation* op, MeshOp targetMeshOp,
-                           const SymbolTable& symbolTable,
-                           IRRewriter& rewriter) {
+                           const SymbolTable& symbolTable, IRRewriter& rewriter,
+                           MutableArrayRef<TensorShardingAttr> inShardings,
+                           MutableArrayRef<TensorShardingAttr> outShardings) {
   rewriter.setInsertionPoint(op);
-  for (OpOperand& opOperand : op->getOpOperands()) {
-    Value operand = opOperand.get();
-    TensorShardingAttr operandSharding = getSharding(operand);
-    if (!needsPrePivot(operandSharding, targetMeshOp, symbolTable)) {
+  for (auto [opOperand, inSharding] :
+       llvm::zip_equal(op->getOpOperands(), inShardings)) {
+    if (!needsPrePivot(inSharding, targetMeshOp, symbolTable)) {
       continue;
     }
+    Value operand = opOperand.get();
     auto rankedType = dyn_cast<RankedTensorType>(operand.getType());
     if (!rankedType) {
       continue;
@@ -733,20 +735,22 @@ void prePivotForeignMeshes(Operation* op, MeshOp targetMeshOp,
         TensorShardingAttr::getFullyReplicated(
             rewriter.getContext(), rankedType.getRank(), targetMeshOp.getName(),
             /*isClosed=*/true);
-    operandSharding = insertAllReduceIfUnreducedToReplicated(
-        opOperand, operandSharding, replTargetSharding, symbolTable, rewriter);
+    TensorShardingAttr updatedSharding = insertAllReduceIfUnreducedToReplicated(
+        opOperand, inSharding, replTargetSharding, symbolTable, rewriter);
     Value pivoted = insertReshardWithSingleDevicePivot(
-        opOperand.get(), operandSharding, replTargetSharding,
+        opOperand.get(), updatedSharding, replTargetSharding,
         op->getParentOfType<ModuleOp>(), symbolTable, rewriter,
         /*enableFullVersion=*/true);
     opOperand.set(pivoted);
+    inSharding = replTargetSharding;
   }
 
-  for (OpResult res : llvm::reverse(op->getResults())) {
-    TensorShardingAttr origOutSharding = getSharding(res);
+  for (int i = static_cast<int>(op->getNumResults()) - 1; i >= 0; --i) {
+    TensorShardingAttr origOutSharding = outShardings[i];
     if (!needsPrePivot(origOutSharding, targetMeshOp, symbolTable)) {
       continue;
     }
+    OpResult res = op->getResult(i);
     auto rankedType = dyn_cast<RankedTensorType>(res.getType());
     if (!rankedType) {
       continue;
@@ -778,48 +782,49 @@ void prePivotForeignMeshes(Operation* op, MeshOp targetMeshOp,
       }
     }
     setSharding(res, replTargetSharding);
+    outShardings[i] = replTargetSharding;
   }
 }
 
 // All-reduces operand unreduced axes before 'op' when they are not preserved
-// by a compatible result sharding. Returns true if operands were force-reduced
-// (due to mismatched result meshes/unreduced axes or foreign-mesh unreduced
-// operands) and at least one operand actually had an all-reduce inserted.
+// by a compatible result sharding, updating 'inShardings' in place. Returns
+// true if operands were force-reduced (due to mismatched result meshes or
+// unreduced axes, or foreign-mesh unreduced operands) and at least one operand
+// actually had an all-reduce inserted.
 bool insertAllReduceOnOpIfUnreducedToReplicated(
-    Operation* op, IRRewriter& rewriter, const SymbolTable& symbolTable,
-    const bool enableFullVersion = false) {
-  if (op->getResults().empty()) {
-    auto operandHasUnreducedAxes = [&](OpOperand& operand) {
-      TensorShardingAttr sharding = getSharding(operand.get());
+    Operation* op, MutableArrayRef<TensorShardingAttr> inShardings,
+    ArrayRef<TensorShardingAttr> outShardings, IRRewriter& rewriter,
+    const SymbolTable& symbolTable, const bool enableFullVersion = false) {
+  if (outShardings.empty()) {
+    auto operandHasUnreducedAxes = [&](TensorShardingAttr sharding) {
       return sharding && !sharding.getUnreducedAxes().empty();
     };
-    SDY_CHECK(!llvm::any_of(op->getOpOperands(), operandHasUnreducedAxes))
+    SDY_CHECK(!llvm::any_of(inShardings, operandHasUnreducedAxes))
         << "Some operands have unreduced axes but the operation has no "
            "results. ";
     return false;
   }
 
-  TensorShardingAttr firstResultSharding = getSharding(op->getResult(0));
+  TensorShardingAttr firstResultSharding = outShardings[0];
   ArrayRef<AxisRefAttr> firstResultUnreducedAxes =
       getUnreducedAxes(firstResultSharding);
-  bool allResultsMatchFirst = llvm::all_of(op->getResults(), [&](OpResult res) {
-    TensorShardingAttr resSharding = getSharding(res);
-    return !hasDifferentMesh(firstResultSharding, resSharding) &&
-           firstResultUnreducedAxes == getUnreducedAxes(resSharding);
-  });
+  bool allResultsMatchFirst =
+      llvm::all_of(outShardings, [&](TensorShardingAttr resSharding) {
+        return !hasDifferentMesh(firstResultSharding, resSharding) &&
+               firstResultUnreducedAxes == getUnreducedAxes(resSharding);
+      });
   bool forceReduceAllOperands = false;
   if (enableFullVersion) {
-    auto isForeignUnreducedOperand = [&](OpOperand& operand) {
-      TensorShardingAttr inSharding = getSharding(operand.get());
+    auto isForeignUnreducedOperand = [&](TensorShardingAttr inSharding) {
       return inSharding && !inSharding.getUnreducedAxes().empty() &&
              hasDifferentMesh(inSharding, firstResultSharding);
     };
     forceReduceAllOperands =
         !allResultsMatchFirst ||
-        llvm::any_of(op->getOpOperands(), isForeignUnreducedOperand);
+        llvm::any_of(inShardings, isForeignUnreducedOperand);
   } else {
-    for (OpResult result : op->getResults().drop_front()) {
-      SDY_CHECK(firstResultUnreducedAxes == getUnreducedAxes(result))
+    for (TensorShardingAttr resSharding : outShardings.drop_front()) {
+      SDY_CHECK(firstResultUnreducedAxes == getUnreducedAxes(resSharding))
           << "Unreduced axes mismatch between results for multi-result op.";
     }
   }
@@ -832,14 +837,18 @@ bool insertAllReduceOnOpIfUnreducedToReplicated(
   // partial while another operand or result was already reduced.
   bool anyOperandForceReduced = false;
   rewriter.setInsertionPoint(op);
-  for (OpOperand& operand : op->getOpOperands()) {
-    if (TensorShardingAttr inSharding = getSharding(operand.get())) {
+  for (auto [operand, inSharding] :
+       llvm::zip_equal(op->getOpOperands(), inShardings)) {
+    if (inSharding) {
       TensorShardingAttr targetSharding =
           forceReduceAllOperands ? TensorShardingAttr() : firstResultSharding;
       TensorShardingAttr newSharding = insertAllReduceIfUnreducedToReplicated(
           operand, inSharding, targetSharding, symbolTable, rewriter);
-      if (forceReduceAllOperands && newSharding != inSharding) {
-        anyOperandForceReduced = true;
+      if (newSharding != inSharding) {
+        if (forceReduceAllOperands) {
+          anyOperandForceReduced = true;
+        }
+        inSharding = newSharding;
       }
     }
   }
@@ -963,6 +972,7 @@ void redistributeAxes(TensorFactorShardings& tfs, TensorMappingAttr mapping,
 
 AxesPerFactor processReshapeWithOverflowAxes(
     stablehlo::ReshapeOp op, ShardingProjection& shardingProjection,
+    ArrayRef<TensorShardingAttr> inShardings,
     ArrayRef<TensorShardingAttr> outShardings, IRRewriter& rewriter,
     const SymbolTable& symbolTable, OpShardingRuleAttr shardingRule,
     MeshOp meshOp, const bool enableFullVersion) {
@@ -1038,15 +1048,15 @@ AxesPerFactor processReshapeWithOverflowAxes(
   // Calculate update bits and use it to insert reshards.
   UpdateTensorShardings finalUpdate(shardingRule.getNumOperands(),
                                     shardingRule.getNumResults());
-  if (!isEquivalent(getSharding(op.getOperand()), newInSharding)) {
+  if (!isEquivalent(inShardings[0], newInSharding)) {
     finalUpdate.updateOperands.set(0);
   }
   if (!isEquivalent(resSharding, outShardings[0])) {
     finalUpdate.updateResults.set(0);
   }
-  insertExplicitReshards(op, getShardings(op->getOperands()), outShardings,
-                         shardingProjection, finalUpdate, rewriter,
-                         shardingRule, symbolTable, meshOp, enableFullVersion);
+  insertExplicitReshards(op, inShardings, outShardings, shardingProjection,
+                         finalUpdate, rewriter, shardingRule, symbolTable,
+                         meshOp, enableFullVersion);
   // The contract of processOp requires returning AxesPerFactor representing the
   // operation's sharding.
   return commonAxes;
@@ -1095,8 +1105,8 @@ AxesPerFactor processOp(Operation* op, ShardingProjection& shardingProjection,
               shardingRule.getNumFactors());
         }
         return processReshapeWithOverflowAxes(
-            reshapeOp, shardingProjection, outShardings, rewriter, symbolTable,
-            shardingRule, meshOp, enableFullVersion);
+            reshapeOp, shardingProjection, inShardings, outShardings, rewriter,
+            symbolTable, shardingRule, meshOp, enableFullVersion);
       }
     }
 
@@ -1159,8 +1169,8 @@ FailureOr<StringRef> getSingleDeviceMeshInfo(
 // Returns the source sharding for an operand of a single-device operation, or
 // global fully-replicated sharding if missing.
 TensorShardingAttr getSourceShardingForSingleDeviceOperand(
-    Value operand, MeshOp globalMeshOp, RankedTensorType rankedType) {
-  TensorShardingAttr operandSharding = getSharding(operand);
+    TensorShardingAttr operandSharding, MeshOp globalMeshOp,
+    RankedTensorType rankedType) {
   if (!operandSharding) {
     return getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
   }
@@ -1168,41 +1178,35 @@ TensorShardingAttr getSourceShardingForSingleDeviceOperand(
 }
 
 // Broadcasts any single-device operands of a non-single-device operation onto
-// a replicated sharding on the global multi-device mesh. Returns true if any
-// operand was broadcast.
-bool broadcastSingleDeviceOperands(Operation* op,
-                                   ArrayRef<TensorShardingAttr> inShardings,
-                                   const SymbolTable& symbolTable,
-                                   IRRewriter& rewriter) {
+// a replicated sharding on the global multi-device mesh, updating 'inShardings'
+// in place.
+void broadcastSingleDeviceOperands(
+    Operation* op, MutableArrayRef<TensorShardingAttr> inShardings,
+    const SymbolTable& symbolTable, IRRewriter& rewriter) {
   if (isa<ReshardOp>(op) ||
       llvm::none_of(inShardings, [&](TensorShardingAttr sharding) {
         return isSingleDeviceSharding(sharding, symbolTable);
       })) {
-    return false;
+    return;
   }
   MeshOp globalMeshOp = getGlobalMeshOp(op->getParentOfType<ModuleOp>());
   if (!globalMeshOp) {
-    return false;
+    return;
   }
   rewriter.setInsertionPoint(op);
-  bool inserted = false;
-  for (OpOperand& opOperand : op->getOpOperands()) {
+  for (auto [opOperand, inSharding] :
+       llvm::zip_equal(op->getOpOperands(), inShardings)) {
     Value operand = opOperand.get();
     auto rankedType = dyn_cast<RankedTensorType>(operand.getType());
-    if (!rankedType) {
-      continue;
-    }
-    TensorShardingAttr operandSharding = getSharding(operand);
-    if (!isSingleDeviceSharding(operandSharding, symbolTable)) {
+    if (!rankedType || !isSingleDeviceSharding(inSharding, symbolTable)) {
       continue;
     }
     TensorShardingAttr replTarget =
         getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
     opOperand.set(
         ReshardOp::create(rewriter, operand.getLoc(), operand, replTarget));
-    inserted = true;
+    inSharding = replTarget;
   }
-  return inserted;
 }
 
 // Normalizes fully-replicated foreign-mesh operands and results of custom or
@@ -1221,10 +1225,10 @@ void normalizeCustomOpReplicatedMeshes(
     return;
   }
   rewriter.setInsertionPoint(op);
-  for (OpOperand& opOperand : op->getOpOperands()) {
+  for (auto [opOperand, operandSharding] :
+       llvm::zip_equal(op->getOpOperands(), inShardings)) {
     Value operand = opOperand.get();
     auto rankedType = dyn_cast<RankedTensorType>(operand.getType());
-    TensorShardingAttr operandSharding = getSharding(operand);
     if (!rankedType || !operandSharding ||
         !hasDifferentMesh(operandSharding, *targetMeshOp) ||
         !isFullyReplicatedWithoutUnreducedAxes(operandSharding)) {
@@ -1239,7 +1243,7 @@ void normalizeCustomOpReplicatedMeshes(
   rewriter.setInsertionPointAfter(op);
   for (OpResult res : llvm::reverse(op->getResults())) {
     auto rankedType = dyn_cast<RankedTensorType>(res.getType());
-    TensorShardingAttr origOutSharding = getSharding(res);
+    TensorShardingAttr origOutSharding = outShardings[res.getResultNumber()];
     if (!rankedType || !origOutSharding ||
         !hasDifferentMesh(origOutSharding, *targetMeshOp) ||
         !isFullyReplicatedWithoutUnreducedAxes(origOutSharding)) {
@@ -1259,13 +1263,15 @@ void normalizeCustomOpReplicatedMeshes(
 // operation to the single-device sharding, except for tokens, which can only
 // have global replicated sharding.
 void insertSingleDeviceOperandReshards(Operation* op,
+                                       ArrayRef<TensorShardingAttr> inShardings,
                                        TensorShardingAttr singleDevSharding,
                                        const SymbolTable& symbolTable,
                                        MeshOp globalMeshOp,
                                        IRRewriter& rewriter,
                                        const bool enableFullVersion) {
   rewriter.setInsertionPoint(op);
-  for (OpOperand& opOperand : op->getOpOperands()) {
+  for (auto [opOperand, inSharding] :
+       llvm::zip_equal(op->getOpOperands(), inShardings)) {
     Value operand = opOperand.get();
     auto rankedType = dyn_cast<RankedTensorType>(operand.getType());
     if (!rankedType) {
@@ -1273,7 +1279,7 @@ void insertSingleDeviceOperandReshards(Operation* op,
     }
 
     TensorShardingAttr operandSharding =
-        getSourceShardingForSingleDeviceOperand(operand, globalMeshOp,
+        getSourceShardingForSingleDeviceOperand(inSharding, globalMeshOp,
                                                 rankedType);
 
     MeshOp singleDevMeshOp =
@@ -1492,9 +1498,9 @@ void updateSingleDeviceOpResultShardings(Operation* op,
 //    shardings (or global replicated).
 // 3. Updates result sharding attributes on the operation itself.
 LogicalResult processSingleDeviceOperation(
-    Operation* op, ArrayRef<TensorShardingAttr> outShardings,
-    const SymbolTable& symbolTable, IRRewriter& rewriter,
-    bool enableFullVersion) {
+    Operation* op, ArrayRef<TensorShardingAttr> inShardings,
+    ArrayRef<TensorShardingAttr> outShardings, const SymbolTable& symbolTable,
+    IRRewriter& rewriter, bool enableFullVersion) {
   FailureOr<StringRef> singleDeviceMeshName =
       getSingleDeviceMeshInfo(op, outShardings, symbolTable);
   if (failed(singleDeviceMeshName)) {
@@ -1510,8 +1516,9 @@ LogicalResult processSingleDeviceOperation(
       rewriter.getContext(), /*rank=*/0, *singleDeviceMeshName,
       /*isClosed=*/true);
 
-  insertSingleDeviceOperandReshards(op, singleDevSharding, symbolTable,
-                                    globalMeshOp, rewriter, enableFullVersion);
+  insertSingleDeviceOperandReshards(op, inShardings, singleDevSharding,
+                                    symbolTable, globalMeshOp, rewriter,
+                                    enableFullVersion);
 
   insertSingleDeviceResultReshards(op, outShardings, singleDevSharding,
                                    symbolTable, globalMeshOp, rewriter,
@@ -1647,11 +1654,10 @@ struct InsertExplicitReshardsPass
               !isFullyReplicatedWithoutUnreducedAxes(outSharding)) {
             if (inSharding && !inSharding.getUnreducedAxes().empty()) {
               rewriter.setInsertionPoint(reshardOp);
-              insertAllReduceIfUnreducedToReplicated(
+              inSharding = insertAllReduceIfUnreducedToReplicated(
                   reshardOp->getOpOperand(0), inSharding, TensorShardingAttr(),
                   symbolTable, rewriter);
             }
-            inSharding = getSharding(reshardOp.getInput());
             rewriter.setInsertionPoint(reshardOp);
             Value pivot =
                 insertCrossMeshReshardPivot(reshardOp.getInput(), inSharding,
@@ -1707,18 +1713,20 @@ struct InsertExplicitReshardsPass
         return;
       }
 
-      const bool operandsForceReduced =
-          insertAllReduceOnOpIfUnreducedToReplicated(op, rewriter, symbolTable,
-                                                     enableFullVersion);
-
       SmallVector<TensorShardingAttr> inShardings =
           getShardings(op->getOperands());
       SmallVector<TensorShardingAttr> outShardings =
           getShardings(op->getResults());
 
+      const bool operandsForceReduced =
+          insertAllReduceOnOpIfUnreducedToReplicated(
+              op, inShardings, outShardings, rewriter, symbolTable,
+              enableFullVersion);
+
       if (isSingleDeviceOperation(outShardings, symbolTable)) {
-        if (failed(processSingleDeviceOperation(op, outShardings, symbolTable,
-                                                rewriter, enableFullVersion))) {
+        if (failed(processSingleDeviceOperation(op, inShardings, outShardings,
+                                                symbolTable, rewriter,
+                                                enableFullVersion))) {
           return signalPassFailure();
         }
         return;
@@ -1732,10 +1740,7 @@ struct InsertExplicitReshardsPass
       // TODO(b/434668939): Enable explicit reshards on custom sharding rules.
       if (!shardingRule || shardingRule.isCustom()) {
         if (enableFullVersion) {
-          if (broadcastSingleDeviceOperands(op, inShardings, symbolTable,
-                                            rewriter)) {
-            inShardings = getShardings(op->getOperands());
-          }
+          broadcastSingleDeviceOperands(op, inShardings, symbolTable, rewriter);
           normalizeCustomOpReplicatedMeshes(op, inShardings, outShardings,
                                             symbolTable, rewriter);
           if (operandsForceReduced) {
@@ -1762,9 +1767,8 @@ struct InsertExplicitReshardsPass
       }
 
       if (enableFullVersion) {
-        prePivotForeignMeshes(op, *meshOp, symbolTable, rewriter);
-        inShardings = getShardings(op->getOperands());
-        outShardings = getShardings(op->getResults());
+        prePivotForeignMeshes(op, *meshOp, symbolTable, rewriter, inShardings,
+                              outShardings);
       }
 
       ShardingProjection shardingProjection = ShardingProjection::build(
