@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <list>
 #include <optional>
+#include <utility>
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -99,6 +100,27 @@ bool isCommunicationFreeSliceDim(int64_t dimIdx, stablehlo::SliceOp sliceOp,
 // shard.
 bool isCommunicationFreePadDim(int64_t dimIdx, stablehlo::PadOp padOp,
                                TensorShardingAttr sharding, MeshAttr mesh);
+
+// Returns the dilated dimension size after inserting interior padding elements
+// between each pair of adjacent elements, handling size <= 1 safely.
+inline int64_t getDilatedDimSize(int64_t size, int64_t interior) {
+  return size <= 1 ? size : size + (size - 1) * interior;
+}
+
+// Returns the inclusive undilated input index range [start, limit] covering
+// the dilated interval [dilatedStart, dilatedStart + dilatedWidth - 1] under
+// baseDilation (>= 1). Returns an empty range (start > limit) when
+// dilatedWidth <= 0 or no undilated element falls inside the interval.
+inline std::pair<int64_t, int64_t> getUndilatedInputRange(
+    int64_t dilatedStart, int64_t dilatedWidth, int64_t baseDilation) {
+  int64_t start = llvm::divideCeilSigned(dilatedStart, baseDilation);
+  if (dilatedWidth <= 0) {
+    return {start, start - 1};
+  }
+  int64_t limit =
+      llvm::divideFloorSigned(dilatedStart + dilatedWidth - 1, baseDilation);
+  return {start, limit};
+}
 
 // Returns true if `dusOp` can be executed on `dimIdx` without cross-shard
 // communication (i.e. the update slice fits within a single shard).
