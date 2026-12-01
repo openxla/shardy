@@ -255,7 +255,15 @@ default of `enableHaloExchange` is true.
 
 ### `-sdy-resolve-single-device-sharding`
 
-_Lowers single-device operations into stablehlo.if guarded by target device ID._
+_Lowers single-device operations and promotes single-device boundary slots._
+
+Lowers single-device operations into conditional execution guarded by the
+target device ID, and promotes remaining single-device shardings on
+dataflow and call boundary operations (non-sdy ShardableDataFlowOpInterface
+ops such as stablehlo.while, stablehlo.if, stablehlo.case, and
+stablehlo.optimization_barrier, as well as func.call) to global replicated
+shardings while erasing or rewriting leftover single-device boundary
+reshards.
 
 #### Options
 
@@ -312,6 +320,19 @@ divisible/shardable to avoid requiring padding their tensors. Propagation
 may make inputs/outputs have non-divisible shardings, so this pass updates
 them to the largest dimension sharding prefix of the original sharding that
 is evenly sharded.
+
+### `-sdy-verify-single-mesh-consistency`
+
+_Verifies single-mesh consistency after explicit reshard insertion._
+
+Verifies that after `sdy-insert-explicit-reshards` with
+`enable-full-version=true`, every regular operation and Shardy collective
+uses a single consistent mesh across its ranked-tensor operands and results,
+boundary operations (`func.call`, `func.return`, and
+`ShardableDataFlowOpInterface`) agree on the mesh per slot/edge, and
+cross-mesh `sdy.reshard` ops only represent allowed
+replicated/single-device transitions or same-axes device-order permutes
+with matching unreduced axes.
 
 ### `-sdy-verify-unreduced-axes`
 
