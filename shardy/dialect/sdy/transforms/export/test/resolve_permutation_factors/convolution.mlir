@@ -1041,7 +1041,7 @@ func.func @convolution_spatial_sharded_large_dim_all_gather(
 }
 
 // Large sharded spatial convolution with lhs_dilate=3 exercising 64-bit
-// offsets in getDeviceOffsetInfo (pre-op slice), while modular post-op slice
+// offsets in computeHaloSliceOffset (pre-op slice), while modular post-op slice
 // offsets simplify to 1 - id in i32.
 // CHECK-LABEL: func @convolution_lhs_dilation_large_dim_i64_offsets
 func.func @convolution_lhs_dilation_large_dim_i64_offsets(
@@ -1170,13 +1170,11 @@ func.func @convolution_lhs_dilation_trim_segments(
   // HALO-NEXT:   %[[C_DIV:.*]] = stablehlo.constant dense<2> : tensor<ui32>
   // HALO-NEXT:   %[[DIV:.*]] = stablehlo.divide %[[PID]], %[[C_DIV]] : tensor<ui32>
   // HALO-NEXT:   %[[CONV:.*]] = stablehlo.convert %[[DIV]] : (tensor<ui32>) -> tensor<i32>
-  // HALO-NEXT:   %[[C_MUL:.*]] = stablehlo.constant dense<-2> : tensor<i32>
-  // HALO-NEXT:   %[[C_ADD:.*]] = stablehlo.constant dense<6> : tensor<i32>
+  // HALO-NEXT:   %[[C_MUL:.*]] = stablehlo.constant dense<-1> : tensor<i32>
+  // HALO-NEXT:   %[[C_ADD:.*]] = stablehlo.constant dense<3> : tensor<i32>
   // HALO-NEXT:   %[[MUL:.*]] = stablehlo.multiply %[[CONV]], %[[C_MUL]] : tensor<i32>
-  // HALO-NEXT:   %[[ADD:.*]] = stablehlo.add %[[MUL]], %[[C_ADD]] : tensor<i32>
+  // HALO-NEXT:   %[[OFF_IN:.*]] = stablehlo.add %[[MUL]], %[[C_ADD]] : tensor<i32>
   // HALO-NEXT:   %[[C_ZERO:.*]] = stablehlo.constant dense<0> : tensor<i32>
-  // HALO-NEXT:   %[[C_DIL:.*]] = stablehlo.constant dense<2> : tensor<i32>
-  // HALO-NEXT:   %[[OFF_IN:.*]] = stablehlo.divide %[[ADD]], %[[C_DIL]] : tensor<i32>
   // HALO-NEXT:   %[[SLICE:.*]] = stablehlo.dynamic_slice %[[CONCAT]], %[[C_ZERO]], %[[OFF_IN]], %[[C_ZERO]], sizes = [1, 3, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}, {}]>]>} : (tensor<1x6x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x3x1xf32>
   // HALO-NEXT:   %[[LOCAL_CONV:.*]] = stablehlo.convolution(%[[SLICE]], %[[MC_RHS]])
   // HALO-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [2], pad = [[0, 1]], lhs_dilate = [2]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}, {}]>]>} : (tensor<1x3x1xf32>, tensor<2x1x1xf32>) -> tensor<1x3x1xf32>

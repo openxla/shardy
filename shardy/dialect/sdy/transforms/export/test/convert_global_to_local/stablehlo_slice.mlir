@@ -449,3 +449,266 @@ func.func @mismatched_mesh_slice(
   %0 = stablehlo.slice %arg0 [0:32, 0:16] {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_4, [{"x"}, {"y"}]>]>} : (tensor<32x16xf32>) -> tensor<32x16xf32>
   return %0 : tensor<32x16xf32>
 }
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+sdy.mesh @mesh_1_2 = <["x"=1, "y"=2]>
+sdy.mesh @mesh_3 = <["x"=3]>
+
+// Single-element communication-free slice [1:2] expanded to [1:5] by
+// pad-for-divisibility lowers to a uniform static local slice [1:2].
+// CHECK-LABEL: func @communication_free_slice_nonzero_start_to_1
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+// CHECK-SAME: -> (tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+func.func @communication_free_slice_nonzero_start_to_1(
+    %arg0: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+    -> (tensor<4x16xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>}) {
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.slice %[[ARG0]] [1:2, 0:8] : (tensor<4x8xf32>) -> tensor<1x8xf32>
+  %0 = stablehlo.slice %arg0 [1:5, 0:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>) -> tensor<4x16xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x8xf32>
+  return %0 : tensor<4x16xf32>
+}
+
+// Uniform communication-free strided slice [1:8:2] on tensor<8x16xi32> sharded
+// on "x"=4 (sIn=2, sOut=1, stride=2) lowers to a static local slice [1:2].
+// CHECK-LABEL: func @communication_free_slice_strided_uniform
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2x8xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+// CHECK-SAME: -> (tensor<1x8xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+func.func @communication_free_slice_strided_uniform(
+    %arg0: tensor<8x16xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+    -> (tensor<4x16xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>}) {
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.slice %[[ARG0]] [1:2, 0:8] : (tensor<2x8xi32>) -> tensor<1x8xi32>
+  %0 = stablehlo.slice %arg0 [1:8:2, 0:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {"y"}]>]>} : (tensor<8x16xi32>) -> tensor<4x16xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x8xi32>
+  return %0 : tensor<4x16xi32>
+}
+
+// Uniform communication-free strided slice [1:8:2] on tensor<8xi32> sharded on
+// "y"=2 (sIn=4, sOut=2, stride=2, delta=0) clamps local limit to sIn=4.
+// CHECK-LABEL: func @communication_free_slice_strided_uniform_multi_elem
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>})
+// CHECK-SAME: -> (tensor<2xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>})
+func.func @communication_free_slice_strided_uniform_multi_elem(
+    %arg0: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>})
+    -> (tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>}) {
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.slice %[[ARG0]] [1:4:2] : (tensor<4xi32>) -> tensor<2xi32>
+  %0 = stablehlo.slice %arg0 [1:8:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}]>]>} : (tensor<8xi32>) -> tensor<4xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<2xi32>
+  return %0 : tensor<4xi32>
+}
+
+// Non-uniform communication-free slice [1:7, 0:4] on tensor<8x4xi32> sharded on
+// "y"=2 lowers directly to per-device dynamic_slice without a trailing slice.
+// CHECK-LABEL: func @communication_free_slice_non_uniform
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+// CHECK-SAME: -> (tensor<3x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+func.func @communication_free_slice_non_uniform(
+    %arg0: tensor<8x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+    -> (tensor<6x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[1, 0]> : tensor<2xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<2xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[OFF]], %[[C0]], sizes = [3, 4] : (tensor<4x4xi32>, tensor<i32>, tensor<i32>) -> tensor<3x4xi32>
+  %0 = stablehlo.slice %arg0 [1:7, 0:4] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}, {}]>]>} : (tensor<8x4xi32>) -> tensor<6x4xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<3x4xi32>
+  return %0 : tensor<6x4xi32>
+}
+
+// Non-uniform strided communication-free slice [0:10:3, 1:3] on tensor<10x4xi32>
+// lowers to per-device dynamic_slice followed by strided/unsharded static slice.
+// CHECK-LABEL: func @communication_free_slice_non_uniform_strided
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<5x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+// CHECK-SAME: -> (tensor<2x2xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+func.func @communication_free_slice_non_uniform_strided(
+    %arg0: tensor<10x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+    -> (tensor<4x2xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[0, 1]> : tensor<2xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<2xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[DYN:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[OFF]], %[[C0]], sizes = [4, 4] : (tensor<5x4xi32>, tensor<i32>, tensor<i32>) -> tensor<4x4xi32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.slice %[[DYN]] [0:4:3, 1:3] : (tensor<4x4xi32>) -> tensor<2x2xi32>
+  %0 = stablehlo.slice %arg0 [0:10:3, 1:3] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}, {}]>]>} : (tensor<10x4xi32>) -> tensor<4x2xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<2x2xi32>
+  return %0 : tensor<4x2xi32>
+}
+
+// Empty communication-free slice with arbitrary start/stride lowers to [0:0].
+// CHECK-LABEL: func @communication_free_slice_empty
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+// CHECK-SAME: -> (tensor<0x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+func.func @communication_free_slice_empty(
+    %arg0: tensor<8x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+    -> (tensor<0x4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>}) {
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.slice %[[ARG0]] [0:0, 0:4] : (tensor<4x4xi32>) -> tensor<0x4xi32>
+  %0 = stablehlo.slice %arg0 [5:5:2, 0:4] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}, {}]>]>} : (tensor<8x4xi32>) -> tensor<0x4xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<0x4xi32>
+  return %0 : tensor<0x4xi32>
+}
+
+// Communication-free slice [2:6] padded to [2:8] on tensor<12xi32> across 3
+// shards (sIn=4, sOut=2, delta=-2): minLastActiveShard = 1 has offset 0 >= 0,
+// while trailing inactive shard 2 clamps local offset -2 to 0.
+// CHECK-LABEL: func @communication_free_slice_clamped_inactive_shard
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_3, [{"x"}]>})
+// CHECK-SAME: -> (tensor<2xi32> {sdy.sharding = #sdy.sharding<@mesh_3, [{"x"}]>})
+func.func @communication_free_slice_clamped_inactive_shard(
+    %arg0: tensor<12xi32> {sdy.sharding = #sdy.sharding<@mesh_3, [{"x"}]>})
+    -> (tensor<6xi32> {sdy.sharding = #sdy.sharding<@mesh_3, [{"x"}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[2, 0, 0]> : tensor<3xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<3xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[OFF]], sizes = [2] : (tensor<4xi32>, tensor<i32>) -> tensor<2xi32>
+  %0 = stablehlo.slice %arg0 [2:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_3, [{"x"}]>]>} : (tensor<12xi32>) -> tensor<6xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<2xi32>
+  return %0 : tensor<6xi32>
+}
+
+// Non-uniform sharded dim alongside a dynamic unsharded dim with unit stride
+// folds the unsharded slice directly into dynamic_slice without a trailing slice.
+// CHECK-LABEL: func @communication_free_slice_non_uniform_dynamic_unsharded_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x?xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+// CHECK-SAME: -> (tensor<3x3xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+func.func @communication_free_slice_non_uniform_dynamic_unsharded_dim(
+    %arg0: tensor<8x?xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+    -> (tensor<6x3xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[1, 0]> : tensor<2xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<2xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[OFF]], %[[C2]], sizes = [3, 3] : (tensor<4x?xi32>, tensor<i32>, tensor<i32>) -> tensor<3x3xi32>
+  %0 = stablehlo.slice %arg0 [1:7, 2:5] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}, {}]>]>} : (tensor<8x?xi32>) -> tensor<6x3xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<3x3xi32>
+  return %0 : tensor<6x3xi32>
+}
+
+// Non-uniform sharded dim alongside a strided dynamic unsharded dim extracts
+// the static footprint with dynamic_slice and applies stride in a static slice.
+// CHECK-LABEL: func @communication_free_slice_non_uniform_strided_dynamic_unsharded_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x?xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+// CHECK-SAME: -> (tensor<3x3xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+func.func @communication_free_slice_non_uniform_strided_dynamic_unsharded_dim(
+    %arg0: tensor<8x?xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+    -> (tensor<6x3xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[1, 0]> : tensor<2xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<2xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT: %[[DYN:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[OFF]], %[[C2]], sizes = [3, 5] : (tensor<4x?xi32>, tensor<i32>, tensor<i32>) -> tensor<3x5xi32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.slice %[[DYN]] [0:3, 0:5:2] : (tensor<3x5xi32>) -> tensor<3x3xi32>
+  %0 = stablehlo.slice %arg0 [1:7, 2:8:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}, {}]>]>} : (tensor<8x?xi32>) -> tensor<6x3xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<3x3xi32>
+  return %0 : tensor<6x3xi32>
+}
+
+// Non-uniform sharded dim alongside an empty dynamic unsharded dim uses size 0
+// and offset 0 in dynamic_slice without emitting a trailing static slice.
+// CHECK-LABEL: func @communication_free_slice_non_uniform_empty_dynamic_unsharded_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x?xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+// CHECK-SAME: -> (tensor<3x0xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+func.func @communication_free_slice_non_uniform_empty_dynamic_unsharded_dim(
+    %arg0: tensor<8x?xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>})
+    -> (tensor<6x0xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}, {}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[1, 0]> : tensor<2xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<2xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[OFF]], %[[C0]], sizes = [3, 0] : (tensor<4x?xi32>, tensor<i32>, tensor<i32>) -> tensor<3x0xi32>
+  %0 = stablehlo.slice %arg0 [1:7, 5:5:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}, {}]>]>} : (tensor<8x?xi32>) -> tensor<6x0xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<3x0xi32>
+  return %0 : tensor<6x0xi32>
+}
+
+// Non-uniform communication-free slice on dim 1 over multi-axis sharding
+// {"y", "x"} on @mesh_4_2 verifies non-zero dim indexing and device-to-shard
+// lookup order (shardIndex = y * 4 + x -> [0, 4, 1, 5, 2, 6, 3, 7]).
+// CHECK-LABEL: func @communication_free_slice_non_uniform_dim1_multi_axis
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x8xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"y", "x"}]>})
+// CHECK-SAME: -> (tensor<4x1xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"y", "x"}]>})
+func.func @communication_free_slice_non_uniform_dim1_multi_axis(
+    %arg0: tensor<4x64xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"y", "x"}]>})
+    -> (tensor<4x8xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"y", "x"}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[0, 4, 1, 5, 2, 6, 3, 7]> : tensor<8xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<8xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[C0]], %[[OFF]], sizes = [4, 1] : (tensor<4x8xi32>, tensor<i32>, tensor<i32>) -> tensor<4x1xi32>
+  %0 = stablehlo.slice %arg0 [0:4, 0:64:9] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {"y", "x"}]>]>} : (tensor<4x64xi32>) -> tensor<4x8xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<4x1xi32>
+  return %0 : tensor<4x8xi32>
+}
+
+// Empty sharded dim 0 alongside a non-uniform sharded dim 1 folds size 0
+// directly into dynamic_slice without emitting a trailing static slice.
+// CHECK-LABEL: func @communication_free_slice_non_uniform_and_empty_sharded_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x4xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"y"}, {"x"}]>})
+// CHECK-SAME: -> (tensor<0x1xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"y"}, {"x"}]>})
+func.func @communication_free_slice_non_uniform_and_empty_sharded_dim(
+    %arg0: tensor<8x16xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"y"}, {"x"}]>})
+    -> (tensor<0x4xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"y"}, {"x"}]>}) {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[0, 0, 1, 1, 2, 2, 3, 3]> : tensor<8xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<8xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[C0]], %[[OFF]], sizes = [0, 1] : (tensor<4x4xi32>, tensor<i32>, tensor<i32>) -> tensor<0x1xi32>
+  %0 = stablehlo.slice %arg0 [5:5:2, 0:16:5] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"y"}, {"x"}]>]>} : (tensor<8x16xi32>) -> tensor<0x4xi32>
+  // CHECK-NEXT: return %[[RES]] : tensor<0x1xi32>
+  return %0 : tensor<0x4xi32>
+}
+
+// -----
+
+sdy.mesh @mesh_3 = <["x"=3]>
+
+// Negative test: slice [1:10] on tensor<12xi32> across 3 shards (sIn=4, sOut=3,
+// delta=-1) has minLastActiveShard = 2 with localStart = 1 + 2*(-1) = -1 < 0,
+// which requires cross-device communication.
+func.func @slice_negative_delta_crosses_active_shard(
+    %arg0: tensor<12xi32> {sdy.sharding = #sdy.sharding<@mesh_3, [{"x"}]>})
+    -> (tensor<9xi32> {sdy.sharding = #sdy.sharding<@mesh_3, [{"x"}]>}) {
+  // expected-error @+2 {{'stablehlo.slice' op dimension 0 is sharded but the slice is not a full slice and requires device communication.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [1:10] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_3, [{"x"}]>]>} : (tensor<12xi32>) -> tensor<9xi32>
+  return %0 : tensor<9xi32>
+}
+
+// -----
+
+sdy.mesh @mesh_1_2 = <["x"=1, "y"=2]>
+
+// Negative test: slice [3:7] on tensor<8xi32> across 2 shards (sIn=4, sOut=2)
+// exceeds shard 0's local bound (globalStart + localFootprint = 5 > 4) and
+// requires cross-device communication.
+func.func @slice_shard0_footprint_exceeds_local_dim(
+    %arg0: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>})
+    -> (tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>}) {
+  // expected-error @+2 {{'stablehlo.slice' op dimension 0 is sharded but the slice is not a full slice and requires device communication.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [3:7] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}]>]>} : (tensor<8xi32>) -> tensor<4xi32>
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+sdy.mesh @mesh_1_2 = <["x"=1, "y"=2]>
+
+// Negative test: a sharded dimension with dynamic input size cannot be sliced
+// locally.
+func.func @slice_sharded_dynamic_dim(
+    %arg0: tensor<?xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>})
+    -> (tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_1_2, [{"y"}]>}) {
+  // expected-error @+2 {{'stablehlo.slice' op dimension 0 is sharded with dynamic size and cannot be sliced locally.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [0:4] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_1_2, [{"y"}]>]>} : (tensor<?xi32>) -> tensor<4xi32>
+  return %0 : tensor<4xi32>
+}

@@ -85,13 +85,14 @@ TensorShardingAttr updateSharding(TensorShardingAttr sharding,
 
 // Returns true if the slice operation on the given dimension is
 // "communication-free". A slice is communication-free if it is not sharded, or
-// if it is sharded but the slice starts at index 0, has a stride of 1, and
-// either the result dimension size is 1 or the reduction in size does not cross
-// any sharding boundaries.
+// if every active shard's output elements only read input elements already
+// local to that shard (and any divisibility-padded global slice limit stays
+// within the padded operand dimension).
 //
-// This routine assumes both the operand and result have the same sharding. In
-// such cases, even if the shard is not divisible, we can simply pad the operand
-// then perform a slice op on each device.
+// This contract is evaluated on the pre-padding op and is not invariant across
+// sdy-pad-for-divisibility, which may normalize stride when origOut == 1 or
+// pad origIn < paddedIn and expand origOut < paddedOut. This routine assumes
+// both the operand and result have the same sharding.
 bool isCommunicationFreeSliceDim(int64_t dimIdx, stablehlo::SliceOp sliceOp,
                                  TensorShardingAttr sharding, MeshAttr mesh);
 

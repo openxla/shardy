@@ -682,6 +682,10 @@ TEST_F(ExportUtilsTest, IsCommunicationFreeSliceDimOutSizeOne) {
           %0 = stablehlo.slice %arg0 [0:1:2] : (tensor<512xf32>) -> tensor<1xf32>
           return %0 : tensor<1xf32>
         }
+        func.func @slice_remote_shard(%arg0: tensor<512xf32>) -> tensor<1xf32> {
+          %0 = stablehlo.slice %arg0 [256:257] : (tensor<512xf32>) -> tensor<1xf32>
+          return %0 : tensor<1xf32>
+        }
       )mlir",
       &context);
   ASSERT_TRUE(module);
@@ -701,15 +705,127 @@ TEST_F(ExportUtilsTest, IsCommunicationFreeSliceDimOutSizeOne) {
       cast<func::FuncOp>(module->lookupSymbol("slice_nonzero_start"));
   auto sliceOpNonzeroStart =
       *funcOpNonzeroStart.getOps<stablehlo::SliceOp>().begin();
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       isCommunicationFreeSliceDim(0, sliceOpNonzeroStart, sharding, mesh));
 
   auto funcOpNonunitStride =
       cast<func::FuncOp>(module->lookupSymbol("slice_nonunit_stride"));
   auto sliceOpNonunitStride =
       *funcOpNonunitStride.getOps<stablehlo::SliceOp>().begin();
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       isCommunicationFreeSliceDim(0, sliceOpNonunitStride, sharding, mesh));
+
+  auto funcOpRemote =
+      cast<func::FuncOp>(module->lookupSymbol("slice_remote_shard"));
+  auto sliceOpRemote = *funcOpRemote.getOps<stablehlo::SliceOp>().begin();
+  EXPECT_FALSE(isCommunicationFreeSliceDim(0, sliceOpRemote, sharding, mesh));
+}
+
+TEST_F(ExportUtilsTest, IsCommunicationFreeSliceDimGeneralized) {
+  OwningOpRef<ModuleOp> module = mlir::parseSourceString<ModuleOp>(
+      R"mlir(
+        func.func @strided_indivisible(%arg0: tensor<8xi32>) -> tensor<3xi32> {
+          %0 = stablehlo.slice %arg0 [1:7:2] : (tensor<8xi32>) -> tensor<3xi32>
+          return %0 : tensor<3xi32>
+        }
+        func.func @strided_uniform(%arg0: tensor<8xi32>) -> tensor<4xi32> {
+          %0 = stablehlo.slice %arg0 [0:8:2] : (tensor<8xi32>) -> tensor<4xi32>
+          return %0 : tensor<4xi32>
+        }
+        func.func @non_uniform_neg_delta(%arg0: tensor<8xi32>) -> tensor<6xi32> {
+          %0 = stablehlo.slice %arg0 [1:7] : (tensor<8xi32>) -> tensor<6xi32>
+          return %0 : tensor<6xi32>
+        }
+        func.func @non_uniform_pos_delta(%arg0: tensor<10xi32>) -> tensor<4xi32> {
+          %0 = stablehlo.slice %arg0 [0:10:3] : (tensor<10xi32>) -> tensor<4xi32>
+          return %0 : tensor<4xi32>
+        }
+        func.func @empty_slice(%arg0: tensor<8xi32>) -> tensor<0xi32> {
+          %0 = stablehlo.slice %arg0 [5:5:2] : (tensor<8xi32>) -> tensor<0xi32>
+          return %0 : tensor<0xi32>
+        }
+        func.func @crosses_shard(%arg0: tensor<8xi32>) -> tensor<4xi32> {
+          %0 = stablehlo.slice %arg0 [1:5] : (tensor<8xi32>) -> tensor<4xi32>
+          return %0 : tensor<4xi32>
+        }
+        func.func @indivisible_limit_oob(%arg0: tensor<12xi32>) -> tensor<2xi32> {
+          %0 = stablehlo.slice %arg0 [1:6:4] : (tensor<12xi32>) -> tensor<2xi32>
+          return %0 : tensor<2xi32>
+        }
+        func.func @single_elem_large_stride(%arg0: tensor<8xi32>) -> tensor<1xi32> {
+          %0 = stablehlo.slice %arg0 [1:2:3] : (tensor<8xi32>) -> tensor<1xi32>
+          return %0 : tensor<1xi32>
+        }
+        func.func @zero_in_dim(%arg0: tensor<0xi32>) -> tensor<0xi32> {
+          %0 = stablehlo.slice %arg0 [0:0] : (tensor<0xi32>) -> tensor<0xi32>
+          return %0 : tensor<0xi32>
+        }
+        func.func @indivisible_in_and_out(%arg0: tensor<15xi32>) -> tensor<3xi32> {
+          %0 = stablehlo.slice %arg0 [0:12:4] : (tensor<15xi32>) -> tensor<3xi32>
+          return %0 : tensor<3xi32>
+        }
+        func.func @indivisible_stride_overflow(%arg0: tensor<8000000000000000000xi32>) -> tensor<2xi32> {
+          %0 = stablehlo.slice %arg0 [0:2000000000000000000:1999999999999999999] : (tensor<8000000000000000000xi32>) -> tensor<2xi32>
+          return %0 : tensor<2xi32>
+        }
+        func.func @padded_dim_overflow(%arg0: tensor<9223372036854775807xi32>) -> tensor<9223372036854775807xi32> {
+          %0 = stablehlo.slice %arg0 [0:9223372036854775807] : (tensor<9223372036854775807xi32>) -> tensor<9223372036854775807xi32>
+          return %0 : tensor<9223372036854775807xi32>
+        }
+        func.func @dynamic_input(%arg0: tensor<?xi32>) -> tensor<4xi32> {
+          %0 = stablehlo.slice %arg0 [0:4] : (tensor<?xi32>) -> tensor<4xi32>
+          return %0 : tensor<4xi32>
+        }
+        func.func @non_uniform_inactive_shard(%arg0: tensor<12xi32>) -> tensor<4xi32> {
+          %0 = stablehlo.slice %arg0 [2:6] : (tensor<12xi32>) -> tensor<4xi32>
+          return %0 : tensor<4xi32>
+        }
+        func.func @partial_last_shard_penultimate_oob(%arg0: tensor<9xi32>) -> tensor<5xi32> {
+          %0 = stablehlo.slice %arg0 [0:9:2] : (tensor<9xi32>) -> tensor<5xi32>
+          return %0 : tensor<5xi32>
+        }
+        func.func @large_shard_count(%arg0: tensor<1048576xi32>) -> tensor<524288xi32> {
+          %0 = stablehlo.slice %arg0 [0:1048576:2] : (tensor<1048576xi32>) -> tensor<524288xi32>
+          return %0 : tensor<524288xi32>
+        }
+      )mlir",
+      &context);
+  ASSERT_TRUE(module);
+
+  auto makeSharding = [&](int64_t size) {
+    MeshAttr mesh =
+        MeshAttr::get(&context, {MeshAxisAttr::get(&context, "x", size)});
+    TensorShardingAttr sharding = TensorShardingAttr::get(
+        &context, mesh,
+        {DimensionShardingAttr::get(&context, {AxisRefAttr::get(&context, "x")},
+                                    /*isClosed=*/true)},
+        /*replicatedAxes=*/{}, /*unreducedAxes=*/{});
+    return std::pair{sharding, mesh};
+  };
+
+  auto check = [&](StringRef name, int64_t shards) {
+    auto [sharding, mesh] = makeSharding(shards);
+    auto funcOp = cast<func::FuncOp>(module->lookupSymbol(name));
+    auto sliceOp = *funcOp.getOps<stablehlo::SliceOp>().begin();
+    return isCommunicationFreeSliceDim(0, sliceOp, sharding, mesh);
+  };
+
+  EXPECT_TRUE(check("strided_indivisible", 4));
+  EXPECT_TRUE(check("strided_uniform", 4));
+  EXPECT_TRUE(check("non_uniform_neg_delta", 2));
+  EXPECT_TRUE(check("non_uniform_pos_delta", 2));
+  EXPECT_TRUE(check("empty_slice", 4));
+  EXPECT_FALSE(check("crosses_shard", 2));
+  EXPECT_FALSE(check("indivisible_limit_oob", 4));
+  EXPECT_TRUE(check("single_elem_large_stride", 4));
+  EXPECT_TRUE(check("zero_in_dim", 2));
+  EXPECT_TRUE(check("indivisible_in_and_out", 4));
+  EXPECT_FALSE(check("indivisible_stride_overflow", 8));
+  EXPECT_FALSE(check("padded_dim_overflow", 2));
+  EXPECT_FALSE(check("dynamic_input", 2));
+  EXPECT_TRUE(check("non_uniform_inactive_shard", 3));
+  EXPECT_FALSE(check("partial_last_shard_penultimate_oob", 3));
+  EXPECT_TRUE(check("large_shard_count", 524288));
 }
 
 TEST_F(ExportUtilsTest, CreateScalarIntConstant) {
