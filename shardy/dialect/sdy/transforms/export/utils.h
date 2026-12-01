@@ -20,6 +20,7 @@ limitations under the License.
 #include <limits>
 #include <list>
 #include <optional>
+#include <utility>
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -99,6 +100,60 @@ bool isCommunicationFreeSliceDim(int64_t dimIdx, stablehlo::SliceOp sliceOp,
 // shard.
 bool isCommunicationFreePadDim(int64_t dimIdx, stablehlo::PadOp padOp,
                                TensorShardingAttr sharding, MeshAttr mesh);
+
+// Returns true if a sharded window dimension is communication-free, meaning
+// every shard's real output elements in [0, outDimSize) only read real input
+// elements in [0, inDimSize) already local to that shard.
+//
+// This contract is evaluated on the pre-padding op and is not invariant across
+// sdy-pad-for-divisibility, which may normalize stride to 1 when origOut == 1
+// or pad origIn < paddedIn and origOut < paddedOut.
+bool isCommunicationFreeWindowDim(int64_t shardCount, int64_t inDimSize,
+                                  int64_t outDimSize, int64_t windowDimSize,
+                                  int64_t stride, int64_t winDilation,
+                                  int64_t baseDilation, int64_t padLow);
+
+// Returns true if dimension dimIdx of rwOp is communication-free under
+// inShardings and outShardings (requiring all inputs and results to share the
+// same axes along dimIdx). inShardings may optionally include trailing
+// init-value shardings matching rwOp.getOperands(). Follows the pre-padding
+// contract of isCommunicationFreeWindowDim.
+bool isCommunicationFreeReduceWindowDim(
+    int64_t dimIdx, stablehlo::ReduceWindowOp rwOp,
+    ArrayRef<TensorShardingAttr> inShardings,
+    ArrayRef<TensorShardingAttr> outShardings, MeshAttr mesh);
+
+// Returns true if spatial dimension spatialIdx of convOp is communication-free
+// under lhsSharding, rhsSharding, and outSharding (with the kernel spatial
+// dimension unsharded and LHS/output spatial axes matching). Follows the
+// pre-padding contract of isCommunicationFreeWindowDim.
+bool isCommunicationFreeConvolutionSpatialDim(int64_t spatialIdx,
+                                              stablehlo::ConvolutionOp convOp,
+                                              TensorShardingAttr lhsSharding,
+                                              TensorShardingAttr rhsSharding,
+                                              TensorShardingAttr outSharding,
+                                              MeshAttr mesh);
+
+// Returns the dilated dimension size after inserting interior padding elements
+// between each pair of adjacent elements, handling size <= 1 safely.
+inline int64_t getDilatedDimSize(int64_t size, int64_t interior) {
+  return size <= 1 ? size : size + (size - 1) * interior;
+}
+
+// Returns the inclusive undilated input index range [start, limit] covering
+// the dilated interval [dilatedStart, dilatedStart + dilatedWidth - 1] under
+// baseDilation (>= 1). Returns an empty range (start > limit) when
+// dilatedWidth <= 0 or no undilated element falls inside the interval.
+inline std::pair<int64_t, int64_t> getUndilatedInputRange(
+    int64_t dilatedStart, int64_t dilatedWidth, int64_t baseDilation) {
+  int64_t start = llvm::divideCeilSigned(dilatedStart, baseDilation);
+  if (dilatedWidth <= 0) {
+    return {start, start - 1};
+  }
+  int64_t limit =
+      llvm::divideFloorSigned(dilatedStart + dilatedWidth - 1, baseDilation);
+  return {start, limit};
+}
 
 // Returns true if `dusOp` can be executed on `dimIdx` without cross-shard
 // communication (i.e. the update slice fits within a single shard).
@@ -324,6 +379,11 @@ inline bool canRepresentInt(Type elemType, int64_t val) {
              ? (val >= 0 && llvm::isUIntN(bitWidth, static_cast<uint64_t>(val)))
              : llvm::isIntN(bitWidth, val);
 }
+
+// Creates a 2D [numWindowDims, 2] i64 padding attribute from flattened
+// [low0, high0, low1, high1, ...] values.
+DenseIntElementsAttr makeWindowPaddingAttr(OpBuilder& builder,
+                                           ArrayRef<int64_t> padding);
 
 // Returns a 1D DenseIntElementsAttr of the given offsets.
 // If useI64 is true (or if omitted and any offset cannot fit in a 32-bit signed

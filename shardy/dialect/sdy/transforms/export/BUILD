@@ -137,6 +137,7 @@ cc_library(
         "//shardy/dialect/sdy/ir:dialect",
         "//shardy/dialect/sdy/transforms/common:partitioner_stage",
         "//shardy/dialect/sdy/transforms/common:propagation_options",
+        "//shardy/dialect/sdy/transforms/common:util",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",

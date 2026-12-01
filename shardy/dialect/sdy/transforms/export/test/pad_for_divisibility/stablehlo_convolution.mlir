@@ -506,6 +506,90 @@ func.func @padded_conv_mixed_precision_complex(%arg0: tensor<1x4x7x3xcomplex<f32
   return %conv_out : tensor<1x2x5x2xcomplex<f64>>
 }
 
+// Communication-free sharded spatial dim whose output is indivisible adjusts
+// high padding to produce the padded output shape directly.
+// CHECK-LABEL: func @padded_conv_comm_free_indivisible_spatial_output
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x6x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{}, {"x"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+func.func @padded_conv_comm_free_indivisible_spatial_output(
+    %arg0: tensor<1x6x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{}, {"x"}, {}]>},
+    %arg1: tensor<1x1x1xf32>)
+    -> tensor<1x3x1xf32> {
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[ARG0]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [2], pad = [[0, 1]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x6x1xf32>, tensor<1x1x1xf32>) -> tensor<1x4x1xf32>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{}, {"x"}, {}] %[[CONV]] out_sharding=<@mesh_2_2, [{}, {}, {}]> : tensor<1x4x1xf32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:1, 0:3, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {}, {}]>]>} : (tensor<1x4x1xf32>) -> tensor<1x3x1xf32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<1x3x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [2], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>
+    } : (tensor<1x6x1xf32>, tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+  %1 = sdy.all_gather [{}, {"x"}, {}] %0 out_sharding=<@mesh_2_2, [{}, {}, {}]> : tensor<1x3x1xf32>
+  return %1 : tensor<1x3x1xf32>
+}
+
+// Communication-free unit spatial output (origOut == 1) padded to 2 shards
+// normalizes large stride to 1 to avoid unbounded high padding.
+// CHECK-LABEL: func @padded_conv_comm_free_unit_output_large_stride
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x6x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{}, {"x"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x1x1xf32>) -> tensor<1x1x1xf32>
+func.func @padded_conv_comm_free_unit_output_large_stride(
+    %arg0: tensor<1x6x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{}, {"x"}, {}]>},
+    %arg1: tensor<1x1x1xf32>)
+    -> tensor<1x1x1xf32> {
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[ARG0]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [1], pad = [[0, -4]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x6x1xf32>, tensor<1x1x1xf32>) -> tensor<1x2x1xf32>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{}, {"x"}, {}] %[[CONV]] out_sharding=<@mesh_2_2, [{}, {}, {}]> : tensor<1x2x1xf32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:1, 0:1, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {}, {}]>]>} : (tensor<1x2x1xf32>) -> tensor<1x1x1xf32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<1x1x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [1000000], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>
+    } : (tensor<1x6x1xf32>, tensor<1x1x1xf32>) -> tensor<1x1x1xf32>
+  %1 = sdy.all_gather [{}, {"x"}, {}] %0 out_sharding=<@mesh_2_2, [{}, {}, {}]> : tensor<1x1x1xf32>
+  return %1 : tensor<1x1x1xf32>
+}
+
+// Communication-free sharded spatial dim with indivisible LHS input masks
+// padded LHS slots with zero and adjusts high padding for the padded output.
+// CHECK-LABEL: func @padded_conv_comm_free_indivisible_spatial_lhs
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{}, {"x"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+func.func @padded_conv_comm_free_indivisible_spatial_lhs(
+    %arg0: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{}, {"x"}, {}]>},
+    %arg1: tensor<1x1x1xf32>)
+    -> tensor<1x3x1xf32> {
+  // CHECK-NEXT: %[[SLICE:.*]] = stablehlo.slice %[[ARG0]] [0:1, 0:8, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x8x1xf32>) -> tensor<1x8x1xf32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-NEXT: %[[IOTA:.*]] = stablehlo.iota dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : tensor<1x8x1xi32>
+  // CHECK-NEXT: %[[C7:.*]] = stablehlo.constant dense<7> : tensor<i32>
+  // CHECK-NEXT: %[[BCAST7:.*]] = stablehlo.broadcast_in_dim %[[C7]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<i32>) -> tensor<1x8x1xi32>
+  // CHECK-NEXT: %[[CMP:.*]] = stablehlo.compare LT, %[[IOTA]], %[[BCAST7]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x8x1xi32>, tensor<1x8x1xi32>) -> tensor<1x8x1xi1>
+  // CHECK-NEXT: %[[BCAST0:.*]] = stablehlo.broadcast_in_dim %[[C0]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<f32>) -> tensor<1x8x1xf32>
+  // CHECK-NEXT: %[[SEL:.*]] = stablehlo.select %[[CMP]], %[[SLICE]], %[[BCAST0]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : tensor<1x8x1xi1>, tensor<1x8x1xf32>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[SEL]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [3], pad = [[0, 2]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x8x1xf32>, tensor<1x1x1xf32>) -> tensor<1x4x1xf32>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{}, {"x"}, {}] %[[CONV]] out_sharding=<@mesh_2_2, [{}, {}, {}]> : tensor<1x4x1xf32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:1, 0:3, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {}, {}]>]>} : (tensor<1x4x1xf32>) -> tensor<1x3x1xf32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<1x3x1xf32>
+  %in = stablehlo.slice %arg0 [0:1, 0:7, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x8x1xf32>) -> tensor<1x7x1xf32>
+  %0 = stablehlo.convolution(%in, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [3], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>
+    } : (tensor<1x7x1xf32>, tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+  %1 = sdy.all_gather [{}, {"x"}, {}] %0 out_sharding=<@mesh_2_2, [{}, {}, {}]> : tensor<1x3x1xf32>
+  return %1 : tensor<1x3x1xf32>
+}
+
 // -----
 
 sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
