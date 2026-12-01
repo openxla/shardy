@@ -13,9 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
@@ -25,6 +27,7 @@ limitations under the License.
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
@@ -35,6 +38,8 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
+#include "mlir/Support/WalkResult.h"
 #include "shardy/common/logging.h"
 #include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
@@ -65,11 +70,12 @@ std::optional<int64_t> getSingleDeviceId(TensorShardingAttr sharding,
   return deviceIds.front();
 }
 
-// Returns the single device ID for op if any of its result shardings specify
-// one. Asserts that all single device result shardings agree on the same device
-// ID and non-single-device result shardings are fully replicated or unsharded.
-std::optional<int64_t> getSingleDeviceIdForOp(Operation* op,
-                                              const SymbolTable& symbolTable) {
+// Returns the single device ID for op if any of its result shardings (or the
+// single rank-0 sharding on a zero-result func.call) specifies one. Emits an
+// op error if single-device shardings disagree on device ID or coexist with
+// non-replicated results.
+FailureOr<std::optional<int64_t>> getSingleDeviceIdForOp(
+    Operation* op, const SymbolTable& symbolTable) {
   std::optional<int64_t> targetDeviceId;
   bool hasNonReplicatedResult = false;
   for (Value result : op->getResults()) {
@@ -80,7 +86,10 @@ std::optional<int64_t> getSingleDeviceIdForOp(Operation* op,
     std::optional<int64_t> deviceId = getSingleDeviceId(sharding, symbolTable);
     if (deviceId.has_value()) {
       if (targetDeviceId.has_value()) {
-        SDY_CHECK_EQ(*targetDeviceId, *deviceId);
+        if (*targetDeviceId != *deviceId) {
+          return op->emitOpError(
+              "has conflicting single-device result shardings");
+        }
       } else {
         targetDeviceId = deviceId;
       }
@@ -89,8 +98,16 @@ std::optional<int64_t> getSingleDeviceIdForOp(Operation* op,
     }
   }
 
-  if (targetDeviceId.has_value()) {
-    SDY_CHECK(!hasNonReplicatedResult);
+  if (op->getNumResults() == 0 && isa<func::CallOp>(op)) {
+    ArrayRef<TensorShardingAttr> shardings = getShardings(op);
+    if (shardings.size() == 1) {
+      return getSingleDeviceId(shardings[0], symbolTable);
+    }
+  }
+
+  if (targetDeviceId.has_value() && hasNonReplicatedResult) {
+    return op->emitOpError(
+        "cannot lower single-device op with non-replicated result sharding");
   }
 
   return targetDeviceId;
@@ -120,12 +137,21 @@ Value createDeviceGuard(Location loc, int64_t targetDeviceId,
 // stablehlo.recv, keeps the op at the top level with its single-device
 // sharding attribute intact, and broadcasts any tensor results via
 // stablehlo.select + sdy.all_reduce.
-void resolveSingleDeviceOp(Operation* op, const SymbolTable& symbolTable,
-                           MeshOp globalMeshOp, int64_t replicaCount,
-                           int64_t partitionCount, IRRewriter& rewriter) {
-  std::optional<int64_t> targetDeviceId =
-      getSingleDeviceIdForOp(op, symbolTable);
-  SDY_CHECK(targetDeviceId.has_value());
+LogicalResult resolveSingleDeviceOp(Operation* op, int64_t targetDeviceId,
+                                    const SymbolTable& symbolTable,
+                                    MeshOp globalMeshOp, int64_t replicaCount,
+                                    int64_t partitionCount,
+                                    IRRewriter& rewriter) {
+  if (!isa<stablehlo::SendOp, stablehlo::RecvOp>(op)) {
+    for (Type type : op->getResultTypes()) {
+      if (!isa<RankedTensorType, stablehlo::TokenType>(type)) {
+        return op->emitOpError(
+                   "cannot lower single-device op with unsupported result "
+                   "type ")
+               << type;
+      }
+    }
+  }
 
   Location loc = op->getLoc();
 
@@ -154,7 +180,7 @@ void resolveSingleDeviceOp(Operation* op, const SymbolTable& symbolTable,
         continue;
       }
       if (!isTargetDevice) {
-        isTargetDevice = createDeviceGuard(loc, *targetDeviceId, replicaCount,
+        isTargetDevice = createDeviceGuard(loc, targetDeviceId, replicaCount,
                                            partitionCount, rewriter);
       }
       Value zeroConst = createZeroConstant(loc, rankedType, rewriter);
@@ -164,7 +190,7 @@ void resolveSingleDeviceOp(Operation* op, const SymbolTable& symbolTable,
   } else {
     rewriter.setInsertionPoint(op);
 
-    Value isTargetDevice = createDeviceGuard(loc, *targetDeviceId, replicaCount,
+    Value isTargetDevice = createDeviceGuard(loc, targetDeviceId, replicaCount,
                                              partitionCount, rewriter);
 
     SmallVector<Type> resultTypes(op->getResultTypes());
@@ -217,9 +243,7 @@ void resolveSingleDeviceOp(Operation* op, const SymbolTable& symbolTable,
       continue;
     }
     TensorShardingAttr replicatedSharding =
-        TensorShardingAttr::getFullyReplicated(
-            rewriter.getContext(), rankedType.getRank(), globalMeshOp.getName(),
-            /*isClosed=*/true);
+        getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
     auto allReduceOp =
         AllReduceOp::create(rewriter, loc, maskedResult, allReduceAxes,
                             ReductionOp::SUM, replicatedSharding);
@@ -247,6 +271,240 @@ void resolveSingleDeviceOp(Operation* op, const SymbolTable& symbolTable,
       rewriter.eraseOp(reshardOp);
     }
   }
+  return success();
+}
+
+// Returns true if funcOp has at least one non-single-device sharding in its
+// argument or result signature.
+bool hasNonSingleDeviceSignatureSharding(func::FuncOp funcOp,
+                                         const SymbolTable& symbolTable) {
+  auto isNonSingleDevice = [&](TensorShardingAttr sharding) {
+    return sharding && !isSingleDeviceSharding(sharding, symbolTable);
+  };
+  for (int64_t i = 0; i < funcOp.getNumArguments(); ++i) {
+    if (isNonSingleDevice(getSharding(funcOp.getArgument(i)))) {
+      return true;
+    }
+  }
+  for (int64_t i = 0; i < funcOp.getNumResults(); ++i) {
+    if (isNonSingleDevice(getFuncResultSharding(funcOp, i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true if callOp targets a defined function with at least one
+// non-single-device signature sharding. External declarations and unannotated
+// callees are excluded so single-device calls to them stay device-guarded by
+// resolveSingleDeviceOp instead of executing on every device.
+bool isBoundaryCallOp(func::CallOp callOp, const SymbolTable& symbolTable) {
+  auto callee = symbolTable.lookup<func::FuncOp>(callOp.getCallee());
+  return callee && !callee.isDeclaration() &&
+         hasNonSingleDeviceSignatureSharding(callee, symbolTable);
+}
+
+// Category 2 control-flow, call, and dataflow boundary ops propagate
+// single-device shardings per slot rather than executing the whole operation
+// on a single device (Category 1 leaf ops). Callers skip sdy dialect ops (such
+// as sdy.manual_computation) beforehand.
+bool isSingleDeviceBoundaryOp(Operation* op, const SymbolTable& symbolTable) {
+  if (auto callOp = dyn_cast<func::CallOp>(op)) {
+    return isBoundaryCallOp(callOp, symbolTable);
+  }
+  return isa<ShardableDataFlowOpInterface>(op);
+}
+
+// Computes the rank needed to attach a multi-device TensorShardingAttr to
+// type on globalMeshOp, matching verifyTensorShardingAttr:
+// - RankedTensorType -> rankedType.getRank()
+// - size-1 TupleType -> unwraps its single element (RankedTensorType or
+//   non-shaped rank 0)
+// - non-shaped, non-tuple types (such as !stablehlo.token) -> 0
+// Emits an op error on UnrankedTensorType (including inside a size-1 tuple)
+// or TupleType of size != 1.
+FailureOr<int64_t> getPromotedShardingRank(Operation* op, Type type) {
+  auto shapedType = dyn_cast<ShapedType>(type);
+  if (auto tupleType = dyn_cast<TupleType>(type)) {
+    if (tupleType.size() != 1) {
+      return op->emitOpError(
+                 "cannot promote single-device sharding on tuple of size ")
+             << tupleType.size() << " onto global mesh";
+    }
+    shapedType = dyn_cast<ShapedType>(tupleType.getType(0));
+  }
+  if (!shapedType) {
+    return 0;
+  }
+  if (!shapedType.hasRank()) {
+    return op->emitOpError(
+               "cannot promote single-device sharding on unranked tensor type ")
+           << type << " onto global mesh";
+  }
+  return shapedType.getRank();
+}
+
+// Returns updated shardings with any single-device entries promoted to closed
+// fully-replicated shardings on globalMeshOp, or std::nullopt if unchanged.
+//
+// Zero-result boundary ops (such as void func.call) may still carry a single
+// rank-0 sharding attribute (types.empty() && shardings.size() == 1), in which
+// case the promoted sharding is also rank 0.
+FailureOr<std::optional<SmallVector<TensorShardingAttr>>>
+promoteSingleDeviceShardings(Operation* op,
+                             ArrayRef<TensorShardingAttr> shardings,
+                             TypeRange types, const SymbolTable& symbolTable,
+                             MeshOp globalMeshOp) {
+  if (shardings.empty() || (shardings.size() != types.size() &&
+                            !(types.empty() && shardings.size() == 1))) {
+    return std::optional<SmallVector<TensorShardingAttr>>(std::nullopt);
+  }
+  SmallVector<TensorShardingAttr> updated = llvm::to_vector(shardings);
+  bool modified = false;
+  for (size_t i = 0; i < updated.size(); ++i) {
+    if (isSingleDeviceSharding(updated[i], symbolTable)) {
+      int64_t rank = 0;
+      if (!types.empty()) {
+        FailureOr<int64_t> promotedRank = getPromotedShardingRank(op, types[i]);
+        if (failed(promotedRank)) {
+          return failure();
+        }
+        rank = *promotedRank;
+      }
+      updated[i] = getGlobalReplicatedSharding(rank, globalMeshOp);
+      modified = true;
+    }
+  }
+  if (!modified) {
+    return std::optional<SmallVector<TensorShardingAttr>>(std::nullopt);
+  }
+  return std::optional<SmallVector<TensorShardingAttr>>(std::move(updated));
+}
+
+// Promotes single-device boundary slots on StableHLO
+// ShardableDataFlowOpInterface and defined multi-device func.call ops to
+// closed replicated shardings on globalMeshOp.
+LogicalResult promoteBoundaryOpSingleDeviceShardings(
+    Operation* op, const SymbolTable& symbolTable, MeshOp globalMeshOp) {
+  if (auto dataFlowOp = dyn_cast<ShardableDataFlowOpInterface>(op)) {
+    FailureOr<std::optional<SmallVector<TensorShardingAttr>>> argShardings =
+        promoteSingleDeviceShardings(
+            op, dataFlowOp.getBlockArgumentEdgeOwnerShardings(),
+            TypeRange(dataFlowOp.getBlockArgumentEdgeOwners()), symbolTable,
+            globalMeshOp);
+    if (failed(argShardings)) {
+      return failure();
+    }
+    if (*argShardings) {
+      dataFlowOp.setBlockArgumentEdgeOwnerShardings(**argShardings);
+    }
+    FailureOr<std::optional<SmallVector<TensorShardingAttr>>> resultShardings =
+        promoteSingleDeviceShardings(
+            op, dataFlowOp.getOpResultEdgeOwnerShardings(),
+            TypeRange(dataFlowOp.getOpResultEdgeOwners()), symbolTable,
+            globalMeshOp);
+    if (failed(resultShardings)) {
+      return failure();
+    }
+    if (*resultShardings) {
+      dataFlowOp.setOpResultEdgeOwnerShardings(**resultShardings);
+    }
+    return success();
+  }
+
+  if (auto callOp = dyn_cast<func::CallOp>(op)) {
+    FailureOr<std::optional<SmallVector<TensorShardingAttr>>> callShardings =
+        promoteSingleDeviceShardings(op, getShardings(callOp),
+                                     callOp.getResultTypes(), symbolTable,
+                                     globalMeshOp);
+    if (failed(callShardings)) {
+      return failure();
+    }
+    if (*callShardings) {
+      setShardings(callOp, **callShardings);
+    }
+  }
+  return success();
+}
+
+// Promotes remaining Category 2 boundary single-device slots to global
+// replicated and removes or rewrites leftover single-device boundary reshards.
+LogicalResult resolveBoundarySingleDeviceShardingsAndReshards(
+    func::FuncOp funcOp, const SymbolTable& symbolTable, MeshOp globalMeshOp,
+    IRRewriter& rewriter) {
+  SmallVector<Operation*> boundaryOps;
+  SmallVector<ReshardOp> reshardOps;
+  funcOp.walk([&](Operation* op) {
+    if (op->getName().getStringRef().starts_with("sdy.")) {
+      auto reshardOp = dyn_cast<ReshardOp>(op);
+      if (!reshardOp) {
+        return;
+      }
+      reshardOps.push_back(reshardOp);
+
+      // Check ranked-tensor reshards before promoting boundary ops so
+      // getSharding still reflects the original single-device state of boundary
+      // slots and upstream reshards. Non-ranked (e.g. token) reshards are
+      // skipped from pivoting in InsertExplicitReshardsPass.
+      if (isa<RankedTensorType>(reshardOp.getType())) {
+        TensorShardingAttr inSharding = getSharding(reshardOp.getInput());
+        TensorShardingAttr outSharding = reshardOp.getSharding();
+        if (isSingleDeviceSharding(outSharding, symbolTable)) {
+          // Surviving reshards into a single-device mesh must originate from
+          // an unannotated, matching single-device, or multi-device fully
+          // replicated (non-unreduced) input.
+          SDY_CHECK(!inSharding ||
+                    (isFullyReplicatedWithoutUnreducedAxes(inSharding) &&
+                     (!isSingleDeviceSharding(inSharding, symbolTable) ||
+                      inSharding.getMesh(symbolTable) ==
+                          outSharding.getMesh(symbolTable))))
+              << "Unexpected non-replicated, unreduced, or mismatched "
+                 "single-device input reshard to single-device mesh.";
+        }
+        if (isSingleDeviceSharding(inSharding, symbolTable)) {
+          // Surviving reshards out of a single-device boundary slot or reshard
+          // must target a fully replicated (non-unreduced) sharding.
+          SDY_CHECK(isFullyReplicatedWithoutUnreducedAxes(outSharding))
+              << "Unexpected non-replicated or unreduced output reshard from "
+                 "single-device value.";
+        }
+      }
+      return;
+    }
+    if (isSingleDeviceBoundaryOp(op, symbolTable)) {
+      boundaryOps.push_back(op);
+    }
+  });
+
+  for (Operation* op : boundaryOps) {
+    if (failed(promoteBoundaryOpSingleDeviceShardings(op, symbolTable,
+                                                      globalMeshOp))) {
+      return failure();
+    }
+  }
+
+  for (ReshardOp reshardOp : reshardOps) {
+    TensorShardingAttr outSharding = reshardOp.getSharding();
+    bool outIsSingleDevice = isSingleDeviceSharding(outSharding, symbolTable);
+    if (!outIsSingleDevice &&
+        !isReplicatedOnGlobalMesh(outSharding, globalMeshOp)) {
+      continue;
+    }
+    Value input = reshardOp.getInput();
+    TensorShardingAttr inSharding = getSharding(input);
+    if (isReplicatedOnGlobalMesh(inSharding, globalMeshOp)) {
+      rewriter.replaceOp(reshardOp, input);
+    } else if (outIsSingleDevice) {
+      FailureOr<int64_t> rank =
+          getPromotedShardingRank(reshardOp, reshardOp.getType());
+      if (failed(rank)) {
+        return failure();
+      }
+      reshardOp.setShardingAttr(
+          getGlobalReplicatedSharding(*rank, globalMeshOp));
+    }
+  }
+  return success();
 }
 
 struct ResolveSingleDeviceShardingPass
@@ -265,20 +523,37 @@ struct ResolveSingleDeviceShardingPass
     }
 
     SymbolTable symbolTable(moduleOp);
-    SmallVector<Operation*> singleDevOps;
-    funcOp.walk([&](Operation* op) {
-      if (op->getName().getStringRef().starts_with("sdy.")) {
-        return;
+    SmallVector<std::pair<Operation*, int64_t>> singleDevOps;
+    WalkResult walkResult = funcOp.walk([&](Operation* op) {
+      if (op->getName().getStringRef().starts_with("sdy.") ||
+          isSingleDeviceBoundaryOp(op, symbolTable)) {
+        return WalkResult::advance();
       }
-      if (getSingleDeviceIdForOp(op, symbolTable).has_value()) {
-        singleDevOps.push_back(op);
+      FailureOr<std::optional<int64_t>> targetDeviceId =
+          getSingleDeviceIdForOp(op, symbolTable);
+      if (failed(targetDeviceId)) {
+        return WalkResult::interrupt();
       }
+      if (targetDeviceId->has_value()) {
+        singleDevOps.emplace_back(op, **targetDeviceId);
+      }
+      return WalkResult::advance();
     });
+    if (walkResult.wasInterrupted()) {
+      return signalPassFailure();
+    }
 
     IRRewriter rewriter(funcOp);
-    for (Operation* op : singleDevOps) {
-      resolveSingleDeviceOp(op, symbolTable, globalMeshOp, replicaCount,
-                            partitionCount, rewriter);
+    for (auto [op, targetDeviceId] : singleDevOps) {
+      if (failed(resolveSingleDeviceOp(op, targetDeviceId, symbolTable,
+                                       globalMeshOp, replicaCount,
+                                       partitionCount, rewriter))) {
+        return signalPassFailure();
+      }
+    }
+    if (failed(resolveBoundarySingleDeviceShardingsAndReshards(
+            funcOp, symbolTable, globalMeshOp, rewriter))) {
+      return signalPassFailure();
     }
   }
 };

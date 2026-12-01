@@ -987,6 +987,53 @@ TEST_F(ExportUtilsTest, IsAllDeviceMesh) {
   EXPECT_TRUE(isAllDeviceMesh(
       MeshAttr::get(&context, {MeshAxisAttr::get(&context, "x", 2)})));
 }
+
+TEST_F(ExportUtilsTest, GlobalReplicatedShardingHelpers) {
+  auto globalMeshOp = *moduleOp.get().getOps<MeshOp>().begin();
+  MeshAttr globalMesh = globalMeshOp.getMesh();
+
+  EXPECT_FALSE(getGlobalReplicatedSharding(/*rank=*/2, nullptr));
+  TensorShardingAttr globalRepl =
+      getGlobalReplicatedSharding(/*rank=*/2, globalMeshOp);
+  ASSERT_TRUE(globalRepl);
+  EXPECT_EQ(globalRepl, TensorShardingAttr::getFullyReplicated(
+                            &context, /*rank=*/2, globalMeshOp.getName(),
+                            /*isClosed=*/true));
+
+  EXPECT_FALSE(isReplicatedOnGlobalMesh(nullptr, globalMeshOp));
+  EXPECT_FALSE(isReplicatedOnGlobalMesh(globalRepl, nullptr));
+  EXPECT_TRUE(isReplicatedOnGlobalMesh(globalRepl, globalMeshOp));
+  EXPECT_TRUE(isReplicatedOnGlobalMesh(
+      TensorShardingAttr::getFullyReplicated(&context, /*rank=*/2, globalMesh,
+                                             /*isClosed=*/true),
+      globalMeshOp));
+
+  TensorShardingAttr sharded = TensorShardingAttr::get(
+      &context, globalMeshOp.getName(),
+      {DimensionShardingAttr::get(&context, {AxisRefAttr::get(&context, "x")},
+                                  /*isClosed=*/true),
+       DimensionShardingAttr::get(&context, {}, /*isClosed=*/true)},
+      /*replicatedAxes=*/{}, /*unreducedAxes=*/{});
+  EXPECT_FALSE(isReplicatedOnGlobalMesh(sharded, globalMeshOp));
+
+  TensorShardingAttr unreduced = TensorShardingAttr::get(
+      &context, globalMeshOp.getName(),
+      {DimensionShardingAttr::get(&context, {}, /*isClosed=*/true),
+       DimensionShardingAttr::get(&context, {}, /*isClosed=*/true)},
+      /*replicatedAxes=*/{},
+      /*unreducedAxes=*/{AxisRefAttr::get(&context, "x")});
+  EXPECT_FALSE(isReplicatedOnGlobalMesh(unreduced, globalMeshOp));
+
+  MeshAttr otherMesh = MeshAttr::get(&context, /*axes=*/{}, /*deviceIds=*/{0});
+  EXPECT_FALSE(isReplicatedOnGlobalMesh(
+      TensorShardingAttr::getFullyReplicated(&context, /*rank=*/0, otherMesh,
+                                             /*isClosed=*/true),
+      globalMeshOp));
+  EXPECT_FALSE(isReplicatedOnGlobalMesh(
+      TensorShardingAttr::getFullyReplicated(&context, /*rank=*/2, "other_mesh",
+                                             /*isClosed=*/true),
+      globalMeshOp));
+}
 }  // namespace
 }  // namespace sdy
 }  // namespace mlir

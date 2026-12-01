@@ -151,7 +151,16 @@ def InsertExplicitReshardsPass : Pass<"sdy-insert-explicit-reshards", "func::Fun
 
 def ResolveSingleDeviceShardingPass
     : Pass<"sdy-resolve-single-device-sharding", "func::FuncOp"> {
-  let summary = "Lowers single-device operations into stablehlo.if guarded by target device ID.";
+  let summary = "Lowers single-device operations and promotes single-device boundary slots.";
+  let description = [{
+    Lowers single-device operations into conditional execution guarded by the
+    target device ID, and promotes remaining single-device shardings on
+    dataflow and call boundary operations (non-sdy ShardableDataFlowOpInterface
+    ops such as stablehlo.while, stablehlo.if, stablehlo.case, and
+    stablehlo.optimization_barrier, as well as func.call) to global replicated
+    shardings while erasing or rewriting leftover single-device boundary
+    reshards.
+  }];
   let dependentDialects = ["mlir::sdy::SdyDialect", "mlir::stablehlo::StablehloDialect"];
   let options = [
     Option<"replicaCount", "replica-count", "int64_t", /*default=*/"1",

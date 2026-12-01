@@ -111,18 +111,6 @@ std::optional<MeshOp> lookupAllDeviceMeshOp(TensorShardingAttr sharding,
   return std::nullopt;
 }
 
-bool isReplicatedOnGlobalMesh(TensorShardingAttr sharding,
-                              MeshOp globalMeshOp) {
-  if (!isFullyReplicatedWithoutUnreducedAxes(sharding)) {
-    return false;
-  }
-  Attribute meshOrRef = sharding.getMeshOrRef();
-  if (auto symRef = dyn_cast<FlatSymbolRefAttr>(meshOrRef)) {
-    return symRef.getValue() == globalMeshOp.getName();
-  }
-  return meshOrRef == globalMeshOp.getMesh();
-}
-
 // Inserts an explicit reshard chain from operand (with inSharding) to
 // targetSharding. Under enableFullVersion, whenever either side is
 // single-device, pivots through a closed replicated sharding on globalMeshOp
@@ -154,9 +142,8 @@ Value insertReshardWithSingleDevicePivot(Value operand,
                                        symbolTable, rewriter);
   }
 
-  TensorShardingAttr replGlobal = TensorShardingAttr::getFullyReplicated(
-      rewriter.getContext(), rankedType.getRank(), globalMeshOp.getName(),
-      /*isClosed=*/true);
+  TensorShardingAttr replGlobal =
+      getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
 
   if (inSingleDev && outSingleDev) {
     if (inSharding.getMeshOrRef() != targetSharding.getMeshOrRef()) {
@@ -1172,12 +1159,10 @@ FailureOr<StringRef> getSingleDeviceMeshInfo(
 // Returns the source sharding for an operand of a single-device operation, or
 // global fully-replicated sharding if missing.
 TensorShardingAttr getSourceShardingForSingleDeviceOperand(
-    Value operand, MeshOp globalMeshOp, RankedTensorType rankedType,
-    MLIRContext* ctx) {
+    Value operand, MeshOp globalMeshOp, RankedTensorType rankedType) {
   TensorShardingAttr operandSharding = getSharding(operand);
   if (!operandSharding) {
-    return TensorShardingAttr::getFullyReplicated(
-        ctx, rankedType.getRank(), globalMeshOp.getName(), /*isClosed=*/true);
+    return getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
   }
   return operandSharding;
 }
@@ -1211,9 +1196,8 @@ bool broadcastSingleDeviceOperands(Operation* op,
     if (!isSingleDeviceSharding(operandSharding, symbolTable)) {
       continue;
     }
-    TensorShardingAttr replTarget = TensorShardingAttr::getFullyReplicated(
-        rewriter.getContext(), rankedType.getRank(), globalMeshOp.getName(),
-        /*isClosed=*/true);
+    TensorShardingAttr replTarget =
+        getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
     opOperand.set(
         ReshardOp::create(rewriter, operand.getLoc(), operand, replTarget));
     inserted = true;
@@ -1289,8 +1273,8 @@ void insertSingleDeviceOperandReshards(Operation* op,
     }
 
     TensorShardingAttr operandSharding =
-        getSourceShardingForSingleDeviceOperand(
-            operand, globalMeshOp, rankedType, rewriter.getContext());
+        getSourceShardingForSingleDeviceOperand(operand, globalMeshOp,
+                                                rankedType);
 
     MeshOp singleDevMeshOp =
         getMeshOpOrDefault(singleDevSharding, symbolTable, nullptr);
@@ -1312,9 +1296,7 @@ void insertSingleDeviceOperandReshards(Operation* op,
       // Tiled / Single-Device A / Replicated on other mesh -> Replicated on
       // globalMeshOp -> Single-Device B
       TensorShardingAttr replicatedSharding =
-          TensorShardingAttr::getFullyReplicated(
-              rewriter.getContext(), rankedType.getRank(),
-              globalMeshOp.getName(), /*isClosed=*/true);
+          getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
       if (enableFullVersion) {
         input = insertCrossMeshReshardPivot(operand, operandSharding,
                                             replicatedSharding, symbolTable,
@@ -1337,14 +1319,12 @@ void insertSingleDeviceOperandReshards(Operation* op,
 // returns global fully-replicated sharding on globalMeshOp.
 TensorShardingAttr getTargetShardingForSingleDeviceResult(
     TensorShardingAttr origOutSharding, MeshOp globalMeshOp,
-    const SymbolTable& symbolTable, RankedTensorType rankedType,
-    MLIRContext* ctx) {
+    const SymbolTable& symbolTable, RankedTensorType rankedType) {
   if (origOutSharding &&
       !isSingleDeviceSharding(origOutSharding, symbolTable)) {
     return origOutSharding;
   }
-  return TensorShardingAttr::getFullyReplicated(
-      ctx, rankedType.getRank(), globalMeshOp.getName(), /*isClosed=*/true);
+  return getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
 }
 
 // Inserts explicit reshards to convert results of the given single-device
@@ -1365,16 +1345,13 @@ void insertSingleDeviceResultReshards(Operation* op,
     rewriter.setInsertionPointAfter(lastInsertedOp);
 
     TensorShardingAttr targetSharding = getTargetShardingForSingleDeviceResult(
-        outShardings[index], globalMeshOp, symbolTable, rankedType,
-        rewriter.getContext());
+        outShardings[index], globalMeshOp, symbolTable, rankedType);
     MeshOp targetMeshOp =
         getMeshOpOrDefault(targetSharding, symbolTable, nullptr);
     SDY_CHECK(targetMeshOp && !targetMeshOp.getMesh().isSingleDevice());
 
     TensorShardingAttr replicatedSharding =
-        TensorShardingAttr::getFullyReplicated(
-            rewriter.getContext(), rankedType.getRank(), globalMeshOp.getName(),
-            /*isClosed=*/true);
+        getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
     auto reshardRepl =
         ReshardOp::create(rewriter, op->getLoc(), res, replicatedSharding);
     if (targetSharding == replicatedSharding) {
@@ -1431,9 +1408,8 @@ void updateSingleDeviceOpResultShardings(Operation* op,
         isa<stablehlo::SendOp, stablehlo::RecvOp>(op)) {
       setSharding(res, singleDevSharding);
     } else if (isa<TokenType>(res.getType())) {
-      TensorShardingAttr tokenSharding = TensorShardingAttr::getFullyReplicated(
-          op->getContext(), /*rank=*/0, globalMeshOp.getName(),
-          /*isClosed=*/true);
+      TensorShardingAttr tokenSharding =
+          getGlobalReplicatedSharding(/*rank=*/0, globalMeshOp);
       setSharding(res, tokenSharding);
     }
   }
@@ -1550,6 +1526,7 @@ struct InsertExplicitReshardsPass
     : public impl::InsertExplicitReshardsPassBase<InsertExplicitReshardsPass> {
   using InsertExplicitReshardsPassBase::InsertExplicitReshardsPassBase;
 
+ protected:
   void runOnOperation() final {
     func::FuncOp funcOp = getOperation();
     IRRewriter rewriter(funcOp);
@@ -1569,7 +1546,8 @@ struct InsertExplicitReshardsPass
 
     for (int i = 0; i < funcOp.getNumArguments(); ++i) {
       if (failed(verifyNoSingleDeviceSharding(
-              getSharding(funcOp.getArgument(i)), "argument", i))) {
+              funcOp.getArgAttrOfType<TensorShardingAttr>(i, kShardingAttr),
+              "argument", i))) {
         return signalPassFailure();
       }
     }
@@ -1578,6 +1556,9 @@ struct InsertExplicitReshardsPass
                                               "result", i))) {
         return signalPassFailure();
       }
+    }
+    if (funcOp.isDeclaration()) {
+      return;
     }
 
     funcOp->walk([&](Operation* op) {

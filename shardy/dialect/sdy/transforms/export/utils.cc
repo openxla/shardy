@@ -326,6 +326,29 @@ MeshOp getGlobalMeshOp(ModuleOp moduleOp) {
   return nullptr;
 }
 
+TensorShardingAttr getGlobalReplicatedSharding(int64_t rank,
+                                               MeshOp globalMeshOp) {
+  if (!globalMeshOp) {
+    return TensorShardingAttr();
+  }
+  return TensorShardingAttr::getFullyReplicated(globalMeshOp.getContext(), rank,
+                                                globalMeshOp.getName(),
+                                                /*isClosed=*/true);
+}
+
+bool isReplicatedOnGlobalMesh(TensorShardingAttr sharding,
+                              MeshOp globalMeshOp) {
+  if (!sharding || !globalMeshOp ||
+      !isFullyReplicatedWithoutUnreducedAxes(sharding)) {
+    return false;
+  }
+  Attribute meshOrRef = sharding.getMeshOrRef();
+  if (auto symRef = dyn_cast<FlatSymbolRefAttr>(meshOrRef)) {
+    return symRef.getValue() == globalMeshOp.getName();
+  }
+  return meshOrRef == globalMeshOp.getMesh();
+}
+
 int64_t getShardIndex(int64_t deviceId, MeshAttr mesh,
                       ArrayRef<AxisRefAttr> axes) {
   int64_t logicalDeviceId = deviceId;

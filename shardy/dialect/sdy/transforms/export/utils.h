@@ -140,6 +140,15 @@ bool isAllDeviceMesh(MeshAttr mesh);
 // exists.
 MeshOp getGlobalMeshOp(ModuleOp moduleOp);
 
+// Returns a closed fully-replicated sharding of rank on globalMeshOp, or null
+// if globalMeshOp is null.
+TensorShardingAttr getGlobalReplicatedSharding(int64_t rank,
+                                               MeshOp globalMeshOp);
+
+// Returns true if sharding is non-null, fully replicated without unreduced
+// axes, and references or matches globalMeshOp.
+bool isReplicatedOnGlobalMesh(TensorShardingAttr sharding, MeshOp globalMeshOp);
+
 // Returns the logical index of the shard that the given device (`deviceId`)
 // resides in, along a dimension sharded by the provided `axes`.
 // This "shard index" ranges is [0, (TotalShardCount - 1)] and identifies
