@@ -77,6 +77,16 @@ class TypeConverter;
 namespace sdy {
 namespace details {
 
+// Default implementation of the getBlockArgumentEdgeOwnerSharding method of
+// ShardableDataFlowOpInterface.
+TensorShardingAttr getBlockArgumentEdgeOwnerShardingImpl(Operation* op,
+                                                         unsigned index);
+
+// Default implementation of the getOpResultEdgeOwnerSharding method of
+// ShardableDataFlowOpInterface.
+TensorShardingAttr getOpResultEdgeOwnerShardingImpl(Operation* op,
+                                                    unsigned index);
+
 // Default implementation of the `getOpResultEdgeOwnerShardings` method of
 // `ShardableDataFlowOpInterface`.
 SmallVector<TensorShardingAttr> getOpResultEdgeOwnerShardingsImpl(

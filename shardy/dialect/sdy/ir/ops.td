@@ -152,11 +152,13 @@ def Sdy_ManualComputationOp : Sdy_Op<"manual_computation",
    IsolatedFromAbove, DeclareOpInterfaceMethods<SymbolUserOpInterface>,
     DeclareOpInterfaceMethods<
        Sdy_ShardableDataFlowOpInterface,
-       /*methodOverrides=*/["getOpResultEdgeOwnerShardings",
+       /*methodOverrides=*/["getOpResultEdgeOwnerSharding",
+                            "getOpResultEdgeOwnerShardings",
                             "setOpResultEdgeOwnerShardings",
                             "transformTargetSharding",
                             "getBlockArgumentEdgeOwners",
                             "setBlockArgumentEdgeOwnerShardings",
+                            "getBlockArgumentEdgeOwnerSharding",
                             "getBlockArgumentEdgeOwnerShardings",
                             "shouldKeepEdgeOwnerShardingsDivisible"]>]> {
   let summary = "Multi-device parallelism operation with manual collectives";
@@ -504,10 +506,12 @@ def Sdy_NamedComputationOp : Sdy_Op<"named_computation",
      DeclareOpInterfaceMethods<SymbolUserOpInterface>,
      DeclareOpInterfaceMethods<
          Sdy_ShardableDataFlowOpInterface,
-         /*methodOverrides=*/["getOpResultEdgeOwnerShardings",
+         /*methodOverrides=*/["getOpResultEdgeOwnerSharding",
+                              "getOpResultEdgeOwnerShardings",
                               "setOpResultEdgeOwnerShardings",
                               "getBlockArgumentEdgeOwners",
                               "setBlockArgumentEdgeOwnerShardings",
+                              "getBlockArgumentEdgeOwnerSharding",
                               "getBlockArgumentEdgeOwnerShardings"]>]> {
   let summary = "named computation operation";
   let description = [{

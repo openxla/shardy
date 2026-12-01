@@ -31,9 +31,21 @@ namespace sdy {
 
 namespace {
 
+TensorShardingAttr getOpResultShardingAtIndex(Operation* op, unsigned index) {
+  if (TensorShardingPerValueAttr shardingPerResult = getShardingPerValue(op)) {
+    return shardingPerResult.getSharding(index);
+  }
+  return nullptr;
+}
+
 struct WhileShardableDataFlowOpInterface
     : public ShardableDataFlowOpInterface::ExternalModel<
           WhileShardableDataFlowOpInterface, stablehlo::WhileOp> {
+  TensorShardingAttr getOpResultEdgeOwnerSharding(Operation* op,
+                                                  unsigned index) const {
+    return getOpResultShardingAtIndex(op, index);
+  }
+
   ResultRange getOpResultEdgeOwners(Operation *op) const {
     return op->getResults();
   }
@@ -74,6 +86,11 @@ template <typename OpTy>
 struct RegionBranchShardableDataFlowOpInterface
     : public ShardableDataFlowOpInterface::ExternalModel<
           RegionBranchShardableDataFlowOpInterface<OpTy>, OpTy> {
+  TensorShardingAttr getOpResultEdgeOwnerSharding(Operation* op,
+                                                  unsigned index) const {
+    return getOpResultShardingAtIndex(op, index);
+  }
+
   ResultRange getOpResultEdgeOwners(Operation *op) const {
     return op->getResults();
   }
@@ -105,6 +122,11 @@ struct OptBarrierShardableDataFlowOpInterface
     : public ShardableDataFlowOpInterface::ExternalModel<
           OptBarrierShardableDataFlowOpInterface,
           stablehlo::OptimizationBarrierOp> {
+  TensorShardingAttr getOpResultEdgeOwnerSharding(Operation* op,
+                                                  unsigned index) const {
+    return getOpResultShardingAtIndex(op, index);
+  }
+
   ResultRange getOpResultEdgeOwners(Operation *op) const {
     return op->getResults();
   }

@@ -27,6 +27,7 @@ limitations under the License.
 #include <string_view>
 #include <utility>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -107,6 +108,28 @@ void SdyDialect::initialize() {
 
 namespace details {
 
+TensorShardingAttr getBlockArgumentEdgeOwnerShardingImpl(Operation* op,
+                                                         unsigned index) {
+  if (SmallVector<TensorShardingAttr> argShardings =
+          cast<ShardableDataFlowOpInterface>(op)
+              .getBlockArgumentEdgeOwnerShardings();
+      !argShardings.empty()) {
+    return argShardings[index];
+  }
+  return nullptr;
+}
+
+TensorShardingAttr getOpResultEdgeOwnerShardingImpl(Operation* op,
+                                                    unsigned index) {
+  if (SmallVector<TensorShardingAttr> resultShardings =
+          cast<ShardableDataFlowOpInterface>(op)
+              .getOpResultEdgeOwnerShardings();
+      !resultShardings.empty()) {
+    return resultShardings[index];
+  }
+  return nullptr;
+}
+
 SmallVector<TensorShardingAttr> getOpResultEdgeOwnerShardingsImpl(
     Operation* op) {
   return llvm::to_vector(getShardings(op));
@@ -166,27 +189,6 @@ Value getEdgeOwnerFromSource(OpOperand& source, RegionOpTy op) {
 //===----------------------------------------------------------------------===//
 // ShardableDataFlowOpInterface
 //===----------------------------------------------------------------------===//
-
-TensorShardingAttr
-ShardableDataFlowOpInterface::getBlockArgumentEdgeOwnerSharding(
-    unsigned index) {
-  if (SmallVector<TensorShardingAttr> argShardings =
-          getBlockArgumentEdgeOwnerShardings();
-      !argShardings.empty()) {
-    return argShardings[index];
-  }
-  return nullptr;
-}
-
-TensorShardingAttr ShardableDataFlowOpInterface::getOpResultEdgeOwnerSharding(
-    unsigned index) {
-  if (SmallVector<TensorShardingAttr> resultShardings =
-          getOpResultEdgeOwnerShardings();
-      !resultShardings.empty()) {
-    return resultShardings[index];
-  }
-  return nullptr;
-}
 
 TensorShardingAttr ShardableDataFlowOpInterface::getEdgeOwnerSharding(
     Value owner) {
@@ -1320,8 +1322,21 @@ void ManualComputationOp::setOutSharding(int64_t resultIndex,
       getOutShardings().replaceValueSharding(resultIndex, sharding));
 }
 
+TensorShardingAttr ManualComputationOp::getBlockArgumentEdgeOwnerSharding(
+    unsigned index) {
+  TensorShardingAttr sharding = getInSharding(index);
+  ArrayRef<AxisRefAttr> manualAxes = getManualAxes();
+  if (manualAxes.empty()) {
+    return sharding;
+  }
+  return eraseManualAxes(sharding, manualAxes, sharding.getMesh(*this));
+}
+
 SmallVector<TensorShardingAttr>
 ManualComputationOp::getBlockArgumentEdgeOwnerShardings() {
+  if (getManualAxes().empty()) {
+    return llvm::to_vector(getInShardings().getShardings());
+  }
   SmallVector<TensorShardingAttr> shardings;
   shardings.reserve(getInShardings().size());
   MeshAttr mesh;
@@ -1344,6 +1359,11 @@ void ManualComputationOp::setBlockArgumentEdgeOwnerShardings(
         return addFreeAxesToManualComputationSharding(
             outerSharding, newSharding, manualAxes, *this);
       }));
+}
+
+TensorShardingAttr ManualComputationOp::getOpResultEdgeOwnerSharding(
+    unsigned index) {
+  return getOutSharding(index);
 }
 
 SmallVector<TensorShardingAttr>
@@ -1552,6 +1572,15 @@ void NamedComputationOp::setOpResultEdgeOwnerShardings(
   setOutShardingsAttr(TensorShardingPerValueAttr::get(getContext(), shardings));
 }
 
+TensorShardingAttr NamedComputationOp::getBlockArgumentEdgeOwnerSharding(
+    unsigned index) {
+  if (std::optional<TensorShardingPerValueAttr> inShardings =
+          getInShardings()) {
+    return inShardings->getSharding(index);
+  }
+  return nullptr;
+}
+
 SmallVector<TensorShardingAttr>
 NamedComputationOp::getBlockArgumentEdgeOwnerShardings() {
   if (std::optional<TensorShardingPerValueAttr> inShardings =
@@ -1559,6 +1588,15 @@ NamedComputationOp::getBlockArgumentEdgeOwnerShardings() {
     return llvm::to_vector(inShardings->getShardings());
   }
   return {};
+}
+
+TensorShardingAttr NamedComputationOp::getOpResultEdgeOwnerSharding(
+    unsigned index) {
+  if (std::optional<TensorShardingPerValueAttr> outShardings =
+          getOutShardings()) {
+    return outShardings->getSharding(index);
+  }
+  return nullptr;
 }
 
 SmallVector<TensorShardingAttr>

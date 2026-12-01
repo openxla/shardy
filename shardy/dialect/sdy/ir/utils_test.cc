@@ -17,6 +17,7 @@ limitations under the License.
 #include "shardy/dialect/sdy/ir/utils.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <optional>
 #include <random>
 #include <string>
@@ -986,6 +987,161 @@ TEST_F(UtilsTest, IsFullyReplicatedWithoutUnreducedAxes) {
                                   /*isClosed=*/true)},
       /*replicatedAxes=*/{}, /*unreducedAxes=*/{});
   EXPECT_FALSE(isFullyReplicatedWithoutUnreducedAxes(sharded));
+}
+
+TEST_F(UtilsTest, SingleIndexEdgeOwnerSharding_ManualComputationOp) {
+  auto module = mlir::parseSourceString<ModuleOp>(R"mlir(
+module {
+  sdy.mesh @mesh = <["x"=2, "y"=2, "z"=2]>
+  func.func @with_manual_axes(
+      %arg0: tensor<4x4xf32>,
+      %arg1: tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>) {
+    %0:2 = sdy.manual_computation(%arg0, %arg1)
+        in_shardings=[<@mesh, [{"x", "y"}, {}], unreduced={"z"}>,
+                      <@mesh, [{"z"}, {"x"}]>]
+        out_shardings=[<@mesh, [{"x"}, {"y"}]>, <@mesh, [{}, {"x", "z"}]>]
+        manual_axes={"x"} (%a0: tensor<2x4xf32>, %a1: tensor<4x2xf32>) {
+      sdy.return %a0, %a1 : tensor<2x4xf32>, tensor<4x2xf32>
+    } : (tensor<4x4xf32>, tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+    return %0#0, %0#1 : tensor<4x4xf32>, tensor<4x4xf32>
+  }
+  func.func @empty_manual_axes(%arg0: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %0 = sdy.manual_computation(%arg0)
+        in_shardings=[<@mesh, [{"x"}, {"y"}]>]
+        out_shardings=[<@mesh, [{"y"}, {"x"}]>]
+        manual_axes={} (%a0: tensor<4x4xf32>) {
+      sdy.return %a0 : tensor<4x4xf32>
+    } : (tensor<4x4xf32>) -> tensor<4x4xf32>
+    return %0 : tensor<4x4xf32>
+  }
+}
+)mlir",
+                                                  &context);
+  ASSERT_TRUE(module);
+  auto checkManualComp = [](ManualComputationOp op) {
+    SmallVector<TensorShardingAttr> expectedIn =
+        op.getBlockArgumentEdgeOwnerShardings();
+    SmallVector<TensorShardingAttr> expectedOut =
+        op.getOpResultEdgeOwnerShardings();
+    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+      EXPECT_EQ(op.getBlockArgumentEdgeOwnerSharding(i), expectedIn[i]);
+      EXPECT_EQ(getSharding(op.getBody().getArgument(i)), expectedIn[i]);
+    }
+    for (unsigned i = 0; i < op.getNumResults(); ++i) {
+      EXPECT_EQ(op.getOpResultEdgeOwnerSharding(i), expectedOut[i]);
+      EXPECT_EQ(getSharding(op.getResult(i)), expectedOut[i]);
+    }
+  };
+
+  auto funcManual =
+      cast<func::FuncOp>(module->lookupSymbol("with_manual_axes"));
+  checkManualComp(cast<ManualComputationOp>(*funcManual.getOps().begin()));
+
+  auto funcEmpty =
+      cast<func::FuncOp>(module->lookupSymbol("empty_manual_axes"));
+  auto emptyOp = cast<ManualComputationOp>(*funcEmpty.getOps().begin());
+  checkManualComp(emptyOp);
+  EXPECT_EQ(emptyOp.getBlockArgumentEdgeOwnerSharding(0),
+            emptyOp.getInSharding(0));
+}
+
+TEST_F(UtilsTest,
+       SingleIndexEdgeOwnerSharding_NamedComputationAndStableHloOps) {
+  auto module = mlir::parseSourceString<ModuleOp>(R"mlir(
+module {
+  sdy.mesh @mesh = <["x"=2, "y"=2]>
+  func.func @test(
+      %arg0: tensor<4x4xf32>, %arg1: tensor<4x4xf32>,
+      %cond: tensor<i1>, %idx: tensor<i32>) -> (tensor<4x4xf32>, tensor<4x4xf32>) {
+    %0:2 = sdy.named_computation<"with_shardings">(%arg0, %arg1)
+        in_shardings=[<@mesh, [{"x"}, {}]>, <@mesh, [{}, {"y"}]>]
+        out_shardings=[<@mesh, [{"y"}, {}]>, <@mesh, [{}, {"x"}]>]
+        (%a0: tensor<4x4xf32>, %a1: tensor<4x4xf32>) {
+      sdy.return %a0, %a1 : tensor<4x4xf32>, tensor<4x4xf32>
+    } : (tensor<4x4xf32>, tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+    %1:2 = sdy.named_computation<"without_shardings">(%0#0, %0#1)
+        (%a0: tensor<4x4xf32>, %a1: tensor<4x4xf32>) {
+      sdy.return %a0, %a1 : tensor<4x4xf32>, tensor<4x4xf32>
+    } : (tensor<4x4xf32>, tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+    %2:2 = stablehlo.while(%w0 = %1#0, %w1 = %1#1) : tensor<4x4xf32>, tensor<4x4xf32>
+        attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>, <@mesh, [{}, {"y"}]>]>}
+        cond {
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      stablehlo.return %w0, %w1 : tensor<4x4xf32>, tensor<4x4xf32>
+    }
+    %3:2 = stablehlo.while(%w0 = %2#0, %w1 = %2#1) : tensor<4x4xf32>, tensor<4x4xf32>
+        cond {
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      stablehlo.return %w0, %w1 : tensor<4x4xf32>, tensor<4x4xf32>
+    }
+    %4:2 = "stablehlo.if"(%cond) ({
+      stablehlo.return %3#0, %3#1 : tensor<4x4xf32>, tensor<4x4xf32>
+    }, {
+      stablehlo.return %3#1, %3#0 : tensor<4x4xf32>, tensor<4x4xf32>
+    }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>, <@mesh, [{}, {"y"}]>]>}
+        : (tensor<i1>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+    %5:2 = "stablehlo.if"(%cond) ({
+      stablehlo.return %4#0, %4#1 : tensor<4x4xf32>, tensor<4x4xf32>
+    }, {
+      stablehlo.return %4#1, %4#0 : tensor<4x4xf32>, tensor<4x4xf32>
+    }) : (tensor<i1>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+    %6:2 = "stablehlo.case"(%idx) ({
+      stablehlo.return %5#0, %5#1 : tensor<4x4xf32>, tensor<4x4xf32>
+    }, {
+      stablehlo.return %5#1, %5#0 : tensor<4x4xf32>, tensor<4x4xf32>
+    }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>, <@mesh, [{}, {"x"}]>]>}
+        : (tensor<i32>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+    %7:2 = "stablehlo.case"(%idx) ({
+      stablehlo.return %6#0, %6#1 : tensor<4x4xf32>, tensor<4x4xf32>
+    }, {
+      stablehlo.return %6#1, %6#0 : tensor<4x4xf32>, tensor<4x4xf32>
+    }) : (tensor<i32>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+    %8:2 = stablehlo.optimization_barrier
+        {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>, <@mesh, [{}, {"y"}]>]>}
+        %7#0, %7#1 : tensor<4x4xf32>, tensor<4x4xf32>
+    %9:2 = stablehlo.optimization_barrier %8#0, %8#1
+        : tensor<4x4xf32>, tensor<4x4xf32>
+    return %9#0, %9#1 : tensor<4x4xf32>, tensor<4x4xf32>
+  }
+}
+)mlir",
+                                                  &context);
+  ASSERT_TRUE(module);
+  auto func = cast<func::FuncOp>(module->lookupSymbol("test"));
+  SmallVector<ShardableDataFlowOpInterface> dataFlowOps;
+  for (Operation& op : func.getBody().front().without_terminator()) {
+    dataFlowOps.push_back(cast<ShardableDataFlowOpInterface>(&op));
+  }
+  ASSERT_EQ(dataFlowOps.size(), 10);
+
+  auto checkOp = [](ShardableDataFlowOpInterface op, bool expectNullArgs,
+                    bool expectNullResults) {
+    SmallVector<TensorShardingAttr> expectedArgs =
+        op.getBlockArgumentEdgeOwnerShardings();
+    SmallVector<TensorShardingAttr> expectedResults =
+        op.getOpResultEdgeOwnerShardings();
+    for (unsigned i = 0; i < 2; ++i) {
+      if (expectNullArgs) {
+        EXPECT_EQ(op.getBlockArgumentEdgeOwnerSharding(i), nullptr);
+      } else {
+        EXPECT_EQ(op.getBlockArgumentEdgeOwnerSharding(i), expectedArgs[i]);
+      }
+      if (expectNullResults) {
+        EXPECT_EQ(op.getOpResultEdgeOwnerSharding(i), nullptr);
+      } else {
+        EXPECT_EQ(op.getOpResultEdgeOwnerSharding(i), expectedResults[i]);
+      }
+    }
+  };
+
+  for (size_t i = 0; i < dataFlowOps.size(); ++i) {
+    bool hasInShardings = i == 0;
+    bool hasOutShardings = (i % 2 == 0);
+    checkOp(dataFlowOps[i], /*expectNullArgs=*/!hasInShardings,
+            /*expectNullResults=*/!hasOutShardings);
+  }
 }
 }  // namespace
 

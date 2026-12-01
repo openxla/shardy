@@ -69,6 +69,19 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
   let cppNamespace = "::mlir::sdy";
 
   let methods = [
+    InterfaceMethod<
+      /*desc=*/[{
+        Gets the sharding of the block argument edge owner with the given index.
+      }],
+      /*retType=*/"mlir::sdy::TensorShardingAttr",
+      /*methodName=*/"getBlockArgumentEdgeOwnerSharding",
+      /*args=*/(ins "unsigned":$index),
+      /*methodBody=*/"",
+      /*defaultImplementation=*/[{
+        return mlir::sdy::details::getBlockArgumentEdgeOwnerShardingImpl(
+            $_op, index);
+      }]
+    >,
     // TODO(b/380924978): Delete this method in favor of a new method returning
     // a single sharding.
     InterfaceMethod<
@@ -90,6 +103,19 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
       /*args=*/(ins "mlir::ArrayRef<mlir::sdy::TensorShardingAttr>":$shardings),
       /*methodBody=*/[{}],
       /*defaultImplementation=*/[{return;}]
+    >,
+    InterfaceMethod<
+      /*desc=*/[{
+        Gets the sharding of the op result edge owner with the given index.
+      }],
+      /*retType=*/"mlir::sdy::TensorShardingAttr",
+      /*methodName=*/"getOpResultEdgeOwnerSharding",
+      /*args=*/(ins "unsigned":$index),
+      /*methodBody=*/"",
+      /*defaultImplementation=*/[{
+        return mlir::sdy::details::getOpResultEdgeOwnerShardingImpl(
+            $_op, index);
+      }]
     >,
     // TODO(b/380924978): Delete this method in favor of a new method returning
     // a single sharding.
@@ -199,14 +225,6 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
   ];
 
   let extraClassDeclaration = [{
-    // Gets the sharding of the block argument edge owner with the given
-    // `index`.
-    TensorShardingAttr getBlockArgumentEdgeOwnerSharding(
-        unsigned index);
-
-    // Gets the sharding of the op result edge owner with the given `index`.
-    TensorShardingAttr getOpResultEdgeOwnerSharding(unsigned index);
-
     // Gets the sharding of the given edge `owner`.
     TensorShardingAttr getEdgeOwnerSharding(Value owner);
 
