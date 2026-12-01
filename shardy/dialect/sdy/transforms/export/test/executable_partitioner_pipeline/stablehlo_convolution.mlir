@@ -328,6 +328,40 @@ func.func @parallel_convolution_comm_free_pre_op_slice(
     : (tensor<1x7x1xf32>, tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
   return %1 : tensor<1x3x1xf32>
 }
+
+// Strided unaligned lhs_dilate = 4, stride = 2 across 4 shards (wrapping
+// post-op offset with (maxDelta - delta(t)) % stride == 0).
+func.func @parallel_convolution_lhs_dilation_strided_wrapping(
+  %arg0: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {"x"}, {}]>},
+  %arg1: tensor<7x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {}, {}]>})
+  -> (tensor<1x12x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {}, {}]>}) {
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [2], pad = [[0, 0]], lhs_dilate = [4]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x8x1xf32>, tensor<7x1x1xf32>) -> tensor<1x12x1xf32>
+  return %0 : tensor<1x12x1xf32>
+}
+
+// Strided unaligned lhs_dilate = 5, stride = 2, pad = [[0, 3]] across 2 shards
+// (falling non-wrapping post-op offset with baseDilation % stride != 0).
+func.func @parallel_convolution_lhs_dilation_strided_falling(
+  %arg0: tensor<1x4x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {"x"}, {}]>},
+  %arg1: tensor<5x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>})
+  -> (tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>}) {
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [2], pad = [[0, 3]], lhs_dilate = [5]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x4x1xf32>, tensor<5x1x1xf32>) -> tensor<1x8x1xf32>
+  return %0 : tensor<1x8x1xf32>
+}
 //--- part2.mlir
 
 func.func @main() {
@@ -632,5 +666,33 @@ func.func @main() {
     -> (tensor<1x3x1xf32>, tensor<1x3x1xf32>)
   "check.expect_eq"(%res_cf_pre#0, %seq_cf_pre) : (tensor<1x3x1xf32>, tensor<1x3x1xf32>) -> ()
   "check.expect_eq"(%res_cf_pre#1, %seq_cf_pre) : (tensor<1x3x1xf32>, tensor<1x3x1xf32>) -> ()
+
+  // 18. Strided unaligned lhs_dilate = 4, stride = 2 across 4 shards (wrapping).
+  %filter_7x1x1 = stablehlo.constant dense<[[[1.0]], [[2.0]], [[3.0]], [[4.0]], [[5.0]], [[6.0]], [[7.0]]]> : tensor<7x1x1xf32>
+  %seq_sw = func.call @sequential_convolution_lhs_dilation_strided_wrapping(%input_1x8x1, %filter_7x1x1)
+    : (tensor<1x8x1xf32>, tensor<7x1x1xf32>) -> tensor<1x12x1xf32>
+  %in8_4w_0 = "stablehlo.slice"(%input_1x8x1) {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: 1, 2, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf32>) -> tensor<1x2x1xf32>
+  %in8_4w_1 = "stablehlo.slice"(%input_1x8x1) {start_indices = array<i64: 0, 2, 0>, limit_indices = array<i64: 1, 4, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf32>) -> tensor<1x2x1xf32>
+  %in8_4w_2 = "stablehlo.slice"(%input_1x8x1) {start_indices = array<i64: 0, 4, 0>, limit_indices = array<i64: 1, 6, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf32>) -> tensor<1x2x1xf32>
+  %in8_4w_3 = "stablehlo.slice"(%input_1x8x1) {start_indices = array<i64: 0, 6, 0>, limit_indices = array<i64: 1, 8, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf32>) -> tensor<1x2x1xf32>
+  %res_sw:4 = "interpreter.run_parallel"(%in8_4w_0, %filter_7x1x1, %in8_4w_1, %filter_7x1x1, %in8_4w_2, %filter_7x1x1, %in8_4w_3, %filter_7x1x1) {
+    programs = [[@parallel_convolution_lhs_dilation_strided_wrapping, @parallel_convolution_lhs_dilation_strided_wrapping, @parallel_convolution_lhs_dilation_strided_wrapping, @parallel_convolution_lhs_dilation_strided_wrapping]]
+  } : (tensor<1x2x1xf32>, tensor<7x1x1xf32>, tensor<1x2x1xf32>, tensor<7x1x1xf32>, tensor<1x2x1xf32>, tensor<7x1x1xf32>, tensor<1x2x1xf32>, tensor<7x1x1xf32>)
+    -> (tensor<1x12x1xf32>, tensor<1x12x1xf32>, tensor<1x12x1xf32>, tensor<1x12x1xf32>)
+  "check.expect_eq"(%res_sw#0, %seq_sw) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+  "check.expect_eq"(%res_sw#1, %seq_sw) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+  "check.expect_eq"(%res_sw#2, %seq_sw) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+  "check.expect_eq"(%res_sw#3, %seq_sw) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+
+  // 19. Strided unaligned lhs_dilate = 5, stride = 2 across 2 shards (falling).
+  %filter_5x1x1 = stablehlo.constant dense<[[[1.0]], [[2.0]], [[3.0]], [[4.0]], [[5.0]]]> : tensor<5x1x1xf32>
+  %seq_sf = func.call @sequential_convolution_lhs_dilation_strided_falling(%input_1x4x1, %filter_5x1x1)
+    : (tensor<1x4x1xf32>, tensor<5x1x1xf32>) -> tensor<1x8x1xf32>
+  %res_sf:2 = "interpreter.run_parallel"(%rev_in_0, %filter_5x1x1, %rev_in_1, %filter_5x1x1) {
+    programs = [[@parallel_convolution_lhs_dilation_strided_falling, @parallel_convolution_lhs_dilation_strided_falling]]
+  } : (tensor<1x2x1xf32>, tensor<5x1x1xf32>, tensor<1x2x1xf32>, tensor<5x1x1xf32>)
+    -> (tensor<1x8x1xf32>, tensor<1x8x1xf32>)
+  "check.expect_eq"(%res_sf#0, %seq_sf) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
+  "check.expect_eq"(%res_sf#1, %seq_sf) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
   return
 }

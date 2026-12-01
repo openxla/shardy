@@ -183,14 +183,8 @@ TensorShardingAttr updateSharding(TensorShardingAttr sharding,
 bool isCommunicationFreeSliceDim(int64_t dimIdx, stablehlo::SliceOp sliceOp,
                                  TensorShardingAttr sharding, MeshAttr mesh) {
   int64_t shardCount = getDimShardedSize(sharding, dimIdx, mesh);
-
   if (shardCount <= 1) {
     return true;
-  }
-
-  if (sliceOp.getStartIndices()[dimIdx] != 0 ||
-      sliceOp.getStrides()[dimIdx] != 1) {
-    return false;
   }
 
   ArrayRef<int64_t> inShape = getTensorShape(sliceOp.getOperand());
@@ -199,14 +193,52 @@ bool isCommunicationFreeSliceDim(int64_t dimIdx, stablehlo::SliceOp sliceOp,
   int64_t outDimSize = outShape[dimIdx];
 
   // Conservatively return false for dynamic shapes if sharded across devices.
-  if (inDimSize == ShapedType::kDynamic || outDimSize == ShapedType::kDynamic) {
+  if (ShapedType::isDynamic(inDimSize) || ShapedType::isDynamic(outDimSize)) {
     return false;
   }
 
-  // When outDimSize == 1, only shard 0 has non-padding output which is passed
-  // through from its local input.
-  return outDimSize == 1 || llvm::divideCeil(inDimSize, shardCount) ==
-                                llvm::divideCeil(outDimSize, shardCount);
+  int64_t sIn = llvm::divideCeil(inDimSize, shardCount);
+  int64_t sOut = llvm::divideCeil(outDimSize, shardCount);
+  if (sOut == 0 || inDimSize == 0) {
+    return true;
+  }
+  if (sIn > std::numeric_limits<int64_t>::max() / shardCount) {
+    return false;
+  }
+
+  int64_t start = sliceOp.getStartIndices()[dimIdx];
+  int64_t stride = sliceOp.getStrides()[dimIdx];
+  auto isShardLocal = [&](int64_t t) {
+    int64_t outStart = t * sOut;
+    int64_t outEnd = outStart + std::min(sOut, outDimSize - outStart) - 1;
+    int64_t shardFirst = start + outStart * stride;
+    int64_t shardLast = start + outEnd * stride;
+    return shardFirst / sIn == t && shardLast / sIn == t;
+  };
+  // Because shardFirst(t) - t * sIn is affine across all active shards
+  // [0, lastActiveShard] and shardLast(t) - (t + 1) * sIn is affine across all
+  // full shards [0, lastActiveShard - 1] (while lastActiveShard may be
+  // partial), checking those boundary shards is equivalent to checking every
+  // active shard.
+  int64_t lastActiveShard = (outDimSize - 1) / sOut;
+  if (!isShardLocal(0) ||
+      (lastActiveShard > 1 && !isShardLocal(lastActiveShard - 1)) ||
+      (lastActiveShard > 0 && !isShardLocal(lastActiveShard))) {
+    return false;
+  }
+
+  // When an indivisible output dimension with size > 1 is padded for
+  // divisibility, its stride cannot be rewritten to 1; require the expanded
+  // global slice limit to stay within the padded operand dimension.
+  if (outDimSize > 1 && outDimSize % shardCount != 0) {
+    int64_t paddedOut = shardCount * sOut;
+    int64_t paddedIn = shardCount * sIn;
+    if (start >= paddedIn || paddedOut - 1 > (paddedIn - 1 - start) / stride) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 bool isCommunicationFreePadDim(int64_t dimIdx, stablehlo::PadOp padOp,
