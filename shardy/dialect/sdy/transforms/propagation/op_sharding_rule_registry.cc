@@ -228,7 +228,7 @@ bool isWindowPassthroughDim(std::optional<DenseIntElementsAttr> operandPadding,
                             ArrayRef<int64_t> windowStrides, int64_t dim,
                             ArrayRef<int64_t> lhsDilations,
                             ArrayRef<int64_t> rhsDilations) {
-  if (operandPadding.has_value()) {
+  if (operandPadding.has_value() && !operandPadding->empty()) {
     // Check if start and end padding are 0.
     auto paddingStart = operandPadding->getValues<int64_t>().begin() + 2 * dim;
     if (*paddingStart != 0) {
@@ -261,7 +261,7 @@ bool isBatchAsSpatialDim(stablehlo::ConvolutionOp conv, int64_t spatialDimIdx) {
     return false;
   }
   if (std::optional<DenseIntElementsAttr> padding = conv.getPadding();
-      padding.has_value()) {
+      padding.has_value() && !padding->empty()) {
     auto paddingStart =
         padding->getValues<int64_t>().begin() + 2 * spatialDimIdx;
     if (*paddingStart != 0 || *std::next(paddingStart) != 0) {
