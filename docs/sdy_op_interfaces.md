@@ -167,6 +167,16 @@ sources `x_i`, `return_value_i` and targets `y_i`, `pred_arg_i`,
 
 ### Methods:
 
+#### `getBlockArgumentEdgeOwnerSharding`
+
+```c++
+mlir::sdy::TensorShardingAttr getBlockArgumentEdgeOwnerSharding(unsigned index);
+```
+
+Gets the sharding of the block argument edge owner with the given index.
+
+NOTE: This method *must* be implemented by the user.
+
 #### `getBlockArgumentEdgeOwnerShardings`
 
 ```c++
@@ -184,6 +194,16 @@ void setBlockArgumentEdgeOwnerShardings(mlir::ArrayRef<mlir::sdy::TensorSharding
 ```
 
 Sets `shardings` of all block argument edge owners.
+
+NOTE: This method *must* be implemented by the user.
+
+#### `getOpResultEdgeOwnerSharding`
+
+```c++
+mlir::sdy::TensorShardingAttr getOpResultEdgeOwnerSharding(unsigned index);
+```
+
+Gets the sharding of the op result edge owner with the given index.
 
 NOTE: This method *must* be implemented by the user.
 
