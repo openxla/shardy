@@ -348,6 +348,129 @@ func.func @reshard_cse_with_transpose_different_reduction_op_not_reused(%arg0: t
   return %0, %2 : tensor<8x4xf32>, tensor<4x8xf32>
 }
 
+// CHECK-LABEL: func @reshard_cse_transpose_mismatch_with_reshape_not_reused
+// CHECK-NEXT: %[[RS:.*]] = stablehlo.reshape %arg0 : (tensor<2x8xf32>) -> tensor<8x2xf32>
+// CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[RS]] <@mesh, [{}, {"a"}]> : tensor<8x2xf32>
+// CHECK-NEXT: %[[T:.*]] = stablehlo.transpose %arg0, dims = [1, 0] : (tensor<2x8xf32>) -> tensor<8x2xf32>
+// CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[T]] <@mesh, [{"a"}, {}]> : tensor<8x2xf32>
+// CHECK-NEXT: return %[[R0]], %[[R1]] : tensor<8x2xf32>, tensor<8x2xf32>
+func.func @reshard_cse_transpose_mismatch_with_reshape_not_reused(%arg0: tensor<2x8xf32>)
+    -> (tensor<8x2xf32>, tensor<8x2xf32>) {
+  %0 = stablehlo.reshape %arg0 : (tensor<2x8xf32>) -> tensor<8x2xf32>
+  %1 = sdy.reshard %0 <@mesh, [{}, {"a"}]> : tensor<8x2xf32>
+  %2 = stablehlo.transpose %arg0, dims = [1, 0] : (tensor<2x8xf32>) -> tensor<8x2xf32>
+  %3 = sdy.reshard %2 <@mesh, [{"a"}, {}]> : tensor<8x2xf32>
+  return %1, %3 : tensor<8x2xf32>, tensor<8x2xf32>
+}
+
+// CHECK-LABEL: func @reshard_cse_same_rank_reshape_and_transpose_not_reused
+// CHECK-NEXT: %[[R0:.*]] = sdy.reshard %arg0 <@mesh, [{}, {"a"}]> : tensor<2x4xf32>
+// CHECK-NEXT: %[[RS:.*]] = stablehlo.reshape %arg0 : (tensor<2x4xf32>) -> tensor<4x2xf32>
+// CHECK-NEXT: %[[T:.*]] = stablehlo.transpose %[[RS]], dims = [1, 0] : (tensor<4x2xf32>) -> tensor<2x4xf32>
+// CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[T]] <@mesh, [{"a"}, {}]> : tensor<2x4xf32>
+// CHECK-NEXT: return %[[R0]], %[[R1]] : tensor<2x4xf32>, tensor<2x4xf32>
+func.func @reshard_cse_same_rank_reshape_and_transpose_not_reused(%arg0: tensor<2x4xf32>)
+    -> (tensor<2x4xf32>, tensor<2x4xf32>) {
+  %0 = sdy.reshard %arg0 <@mesh, [{}, {"a"}]> : tensor<2x4xf32>
+  %1 = stablehlo.reshape %arg0 : (tensor<2x4xf32>) -> tensor<4x2xf32>
+  %2 = stablehlo.transpose %1, dims = [1, 0] : (tensor<4x2xf32>) -> tensor<2x4xf32>
+  %3 = sdy.reshard %2 <@mesh, [{"a"}, {}]> : tensor<2x4xf32>
+  return %0, %3 : tensor<2x4xf32>, tensor<2x4xf32>
+}
+
+// CHECK-LABEL: func @reshard_cse_rank_changing_reshape_and_transpose_not_reused
+// CHECK-NEXT: %[[RS0:.*]] = stablehlo.reshape %arg0 : (tensor<2x4x4xf32>) -> tensor<8x4xf32>
+// CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[RS0]] <@mesh, [{"a"}, {}]> : tensor<8x4xf32>
+// CHECK-NEXT: %[[RS1:.*]] = stablehlo.reshape %arg0 : (tensor<2x4x4xf32>) -> tensor<2x4x2x2xf32>
+// CHECK-NEXT: %[[T:.*]] = stablehlo.transpose %[[RS1]], dims = [3, 1, 2, 0] : (tensor<2x4x2x2xf32>) -> tensor<2x4x2x2xf32>
+// CHECK-NEXT: %[[RS2:.*]] = stablehlo.reshape %[[T]] : (tensor<2x4x2x2xf32>) -> tensor<2x4x4xf32>
+// CHECK-NEXT: %[[RS3:.*]] = stablehlo.reshape %[[RS2]] : (tensor<2x4x4xf32>) -> tensor<32xf32>
+// CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[RS3]] <@mesh, [{"a"}]> : tensor<32xf32>
+// CHECK-NEXT: return %[[R0]], %[[R1]] : tensor<8x4xf32>, tensor<32xf32>
+func.func @reshard_cse_rank_changing_reshape_and_transpose_not_reused(%arg0: tensor<2x4x4xf32>)
+    -> (tensor<8x4xf32>, tensor<32xf32>) {
+  %0 = stablehlo.reshape %arg0 : (tensor<2x4x4xf32>) -> tensor<8x4xf32>
+  %1 = sdy.reshard %0 <@mesh, [{"a"}, {}]> : tensor<8x4xf32>
+  %2 = stablehlo.reshape %arg0 : (tensor<2x4x4xf32>) -> tensor<2x4x2x2xf32>
+  %3 = stablehlo.transpose %2, dims = [3, 1, 2, 0] : (tensor<2x4x2x2xf32>) -> tensor<2x4x2x2xf32>
+  %4 = stablehlo.reshape %3 : (tensor<2x4x2x2xf32>) -> tensor<2x4x4xf32>
+  %5 = stablehlo.reshape %4 : (tensor<2x4x4xf32>) -> tensor<32xf32>
+  %6 = sdy.reshard %5 <@mesh, [{"a"}]> : tensor<32xf32>
+  return %1, %6 : tensor<8x4xf32>, tensor<32xf32>
+}
+
+// CHECK-LABEL: func @reshard_cse_unmappable_reshape_with_transpose_above_not_reused
+// CHECK-NEXT: %[[RS0:.*]] = stablehlo.reshape %arg0 : (tensor<2x2x4xf32>) -> tensor<8x2xf32>
+// CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[RS0]] <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+// CHECK-NEXT: %[[T:.*]] = stablehlo.transpose %arg0, dims = [0, 2, 1] : (tensor<2x2x4xf32>) -> tensor<2x4x2xf32>
+// CHECK-NEXT: %[[RS1:.*]] = stablehlo.reshape %[[T]] : (tensor<2x4x2xf32>) -> tensor<8x2xf32>
+// CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[RS1]] <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+// CHECK-NEXT: return %[[R0]], %[[R1]] : tensor<8x2xf32>, tensor<8x2xf32>
+func.func @reshard_cse_unmappable_reshape_with_transpose_above_not_reused(%arg0: tensor<2x2x4xf32>)
+    -> (tensor<8x2xf32>, tensor<8x2xf32>) {
+  %0 = stablehlo.reshape %arg0 : (tensor<2x2x4xf32>) -> tensor<8x2xf32>
+  %1 = sdy.reshard %0 <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+  %2 = stablehlo.transpose %arg0, dims = [0, 2, 1] : (tensor<2x2x4xf32>) -> tensor<2x4x2xf32>
+  %3 = stablehlo.reshape %2 : (tensor<2x4x2xf32>) -> tensor<8x2xf32>
+  %4 = sdy.reshard %3 <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+  return %1, %4 : tensor<8x2xf32>, tensor<8x2xf32>
+}
+
+// CHECK-LABEL: func @reshard_cse_reuses_below_unmappable_reshape_with_transpose_above
+// CHECK-NEXT: %[[T:.*]] = stablehlo.transpose %arg0, dims = [0, 2, 1] : (tensor<2x2x4xf32>) -> tensor<2x4x2xf32>
+// CHECK-NEXT: %[[RS0:.*]] = stablehlo.reshape %[[T]] : (tensor<2x4x2xf32>) -> tensor<8x2xf32>
+// CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[RS0]] <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+// CHECK-NEXT: %[[RS1:.*]] = stablehlo.reshape %[[R0]] : (tensor<8x2xf32>) -> tensor<16xf32>
+// CHECK-NEXT: return %[[R0]], %[[RS1]] : tensor<8x2xf32>, tensor<16xf32>
+func.func @reshard_cse_reuses_below_unmappable_reshape_with_transpose_above(%arg0: tensor<2x2x4xf32>)
+    -> (tensor<8x2xf32>, tensor<16xf32>) {
+  %0 = stablehlo.transpose %arg0, dims = [0, 2, 1] : (tensor<2x2x4xf32>) -> tensor<2x4x2xf32>
+  %1 = stablehlo.reshape %0 : (tensor<2x4x2xf32>) -> tensor<8x2xf32>
+  %2 = sdy.reshard %1 <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+  %3 = stablehlo.reshape %1 : (tensor<8x2xf32>) -> tensor<16xf32>
+  %4 = sdy.reshard %3 <@mesh_4, [{"a"}]> : tensor<16xf32>
+  return %2, %4 : tensor<8x2xf32>, tensor<16xf32>
+}
+
+// CHECK-LABEL: func @reshard_cse_single_device_after_reshape_and_transpose
+// CHECK-NEXT: %[[RS0:.*]] = stablehlo.reshape %arg0 : (tensor<4x2xf32>) -> tensor<8xf32>
+// CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[RS0]] <@single_device_mesh_0, []> : tensor<8xf32>
+// CHECK-NEXT: %[[T:.*]] = stablehlo.transpose %arg0, dims = [1, 0] : (tensor<4x2xf32>) -> tensor<2x4xf32>
+// CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[T]] <@single_device_mesh_0, []> : tensor<2x4xf32>
+// CHECK-NEXT: %[[RS1:.*]] = stablehlo.reshape %arg1 : (tensor<1xf32>) -> tensor<f32>
+// CHECK-NEXT: %[[R2:.*]] = sdy.reshard %[[RS1]] <@single_device_mesh_0, []> : tensor<f32>
+// CHECK-NEXT: return %[[R0]], %[[R1]], %[[R2]] : tensor<8xf32>, tensor<2x4xf32>, tensor<f32>
+func.func @reshard_cse_single_device_after_reshape_and_transpose(
+    %arg0: tensor<4x2xf32>, %arg1: tensor<1xf32>)
+    -> (tensor<8xf32>, tensor<2x4xf32>, tensor<f32>) {
+  %0 = stablehlo.reshape %arg0 : (tensor<4x2xf32>) -> tensor<8xf32>
+  %1 = sdy.reshard %0 <@single_device_mesh_0, []> : tensor<8xf32>
+  %2 = stablehlo.transpose %arg0, dims = [1, 0] : (tensor<4x2xf32>) -> tensor<2x4xf32>
+  %3 = sdy.reshard %2 <@single_device_mesh_0, []> : tensor<2x4xf32>
+  %4 = stablehlo.reshape %arg1 : (tensor<1xf32>) -> tensor<f32>
+  %5 = sdy.reshard %4 <@single_device_mesh_0, []> : tensor<f32>
+  return %1, %3, %5 : tensor<8xf32>, tensor<2x4xf32>, tensor<f32>
+}
+
+// CHECK-LABEL: func @reshard_cse_unmappable_reshape_chain_above_non_metadata_op
+// CHECK-NEXT: %[[NEG:.*]] = stablehlo.negate %arg0 : tensor<2x2x4xf32>
+// CHECK-NEXT: %[[RS0:.*]] = stablehlo.reshape %[[NEG]] : (tensor<2x2x4xf32>) -> tensor<8x2xf32>
+// CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[RS0]] <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+// CHECK-NEXT: %[[RS1:.*]] = stablehlo.reshape %[[R0]] : (tensor<8x2xf32>) -> tensor<2x2x4xf32>
+// CHECK-NEXT: %[[RS2:.*]] = stablehlo.reshape %[[RS1]] : (tensor<2x2x4xf32>) -> tensor<2x8xf32>
+// CHECK-NEXT: %[[RS3:.*]] = stablehlo.reshape %[[RS2]] : (tensor<2x8xf32>) -> tensor<16xf32>
+// CHECK-NEXT: return %[[R0]], %[[RS3]] : tensor<8x2xf32>, tensor<16xf32>
+func.func @reshard_cse_unmappable_reshape_chain_above_non_metadata_op(%arg0: tensor<2x2x4xf32>)
+    -> (tensor<8x2xf32>, tensor<16xf32>) {
+  %0 = stablehlo.negate %arg0 : tensor<2x2x4xf32>
+  %1 = stablehlo.reshape %0 : (tensor<2x2x4xf32>) -> tensor<8x2xf32>
+  %2 = sdy.reshard %1 <@mesh_4, [{"a"}, {}]> : tensor<8x2xf32>
+  %3 = stablehlo.reshape %0 : (tensor<2x2x4xf32>) -> tensor<2x8xf32>
+  %4 = stablehlo.reshape %3 : (tensor<2x8xf32>) -> tensor<16xf32>
+  %5 = sdy.reshard %4 <@mesh_4, [{"a"}]> : tensor<16xf32>
+  return %2, %5 : tensor<8x2xf32>, tensor<16xf32>
+}
+
 // CHECK-LABEL: func @reshard_of_reshard_cross_mesh_pivot_not_folded
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>})
 // CHECK-NEXT: %[[V0:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}]>

@@ -229,6 +229,9 @@ SmallVector<T> permuteBackward(ArrayRef<T> values,
 // tensor-level axes.
 TensorShardingAttr permuteShardingBackward(TensorShardingAttr sharding,
                                            ArrayRef<int64_t> permutation) {
+  if (sharding.getDimShardings().empty()) {
+    return sharding;
+  }
   return sharding.replaceDimShardings(
       permuteBackward(sharding.getDimShardings(), permutation));
 }
@@ -636,12 +639,127 @@ Value unwrapMetadataOp(Value v) {
   return v;
 }
 
-// Walks up the reshape input chain to account for the effect of reshape and
-// transpose operations on the sharding. This allows the re-use of a sharding
-// result on a path with transpose operations, as routine
-// isShardingEquivalentAcrossReshapes only accounts for the effect of reshape
-// operations on the linear data order.
-TensorShardingAttr getTargetSharding(TensorShardingAttr sharding, Value v) {
+// Returns true if any defining op above `v` along metadata-only ops is a
+// `stablehlo::TransposeOp`.
+bool hasTransposeAbove(Value v) {
+  while (Operation* op = v.getDefiningOp()) {
+    if (isa<stablehlo::TransposeOp>(op)) {
+      return true;
+    }
+    if (!isMetadataOp(op)) {
+      return false;
+    }
+    v = op->getOperand(0);
+  }
+  return false;
+}
+
+// Maps `sharding` on `outType` backward to an equivalent sharding on `inType`
+// across a `stablehlo::ReshapeOp` when every sharded axis is divisible and
+// fits within a single input dimension. Returns nullptr otherwise.
+TensorShardingAttr mapShardingBackwardAcrossReshape(TensorShardingAttr sharding,
+                                                    RankedTensorType outType,
+                                                    RankedTensorType inType,
+                                                    Operation* op) {
+  if (!sharding || outType.getEncoding() || inType.getEncoding() ||
+      !outType.hasStaticShape() || !inType.hasStaticShape() ||
+      inType.getNumElements() == 0) {
+    return nullptr;
+  }
+  MeshAttr mesh = sharding.getMesh(op);
+  if (!mesh || mesh.isSingleDevice() ||
+      sharding.getRank() != outType.getRank()) {
+    return nullptr;
+  }
+
+  int64_t inRank = inType.getRank();
+  SmallVector<int64_t> inEndStride(inRank, 1);
+  SmallVector<int64_t> inStartStride(inRank);
+  int64_t stride = 1;
+  for (int64_t k = inRank - 1; k >= 0; --k) {
+    inEndStride[k] = stride;
+    stride *= inType.getDimSize(k);
+    inStartStride[k] = stride;
+  }
+
+  SmallVector<SmallVector<AxisRefAttr>> inDimAxes(inRank);
+  int64_t outEndStride = outType.getNumElements();
+  for (int64_t i = 0; i < outType.getRank(); ++i) {
+    int64_t outDimSize = outType.getDimSize(i);
+    outEndStride /= outDimSize;
+    ArrayRef<AxisRefAttr> axes = sharding.getDimShardings()[i].getAxes();
+    if (axes.empty()) {
+      continue;
+    }
+    int64_t totalOutAxesSize = 1;
+    for (AxisRefAttr axis : axes) {
+      int64_t axisSize = axis.getSize(mesh);
+      if (axisSize <= 1) {
+        return nullptr;
+      }
+      totalOutAxesSize *= axisSize;
+    }
+    if (outDimSize % totalOutAxesSize != 0) {
+      return nullptr;
+    }
+    int64_t remaining = outDimSize;
+    for (AxisRefAttr axis : axes) {
+      int64_t axisSize = axis.getSize(mesh);
+      remaining /= axisSize;
+      int64_t axisEnd = outEndStride * remaining;
+      int64_t axisStart = axisEnd * axisSize;
+      int64_t matchedInDim = -1;
+      for (int64_t k = 0; k < inRank; ++k) {
+        if (inType.getDimSize(k) > 1 && inEndStride[k] <= axisEnd &&
+            axisStart <= inStartStride[k]) {
+          matchedInDim = k;
+          break;
+        }
+      }
+      if (matchedInDim < 0 || axisEnd % inEndStride[matchedInDim] != 0) {
+        return nullptr;
+      }
+      addAxisOrMerge(inDimAxes[matchedInDim], axis, mesh);
+    }
+  }
+
+  SmallVector<DimensionShardingAttr> newDimShardings;
+  newDimShardings.reserve(inRank);
+  for (int64_t k = 0; k < inRank; ++k) {
+    int64_t totalInAxesSize = 1;
+    for (AxisRefAttr axis : inDimAxes[k]) {
+      totalInAxesSize *= axis.getSize(mesh);
+    }
+    if (inType.getDimSize(k) % totalInAxesSize != 0) {
+      return nullptr;
+    }
+    newDimShardings.push_back(DimensionShardingAttr::get(
+        sharding.getContext(), inDimAxes[k], /*isClosed=*/true));
+  }
+
+  auto candidate = TensorShardingAttr::get(
+      sharding.getContext(), sharding.getMeshOrRef(), newDimShardings,
+      sharding.getReplicatedAxes(), sharding.getUnreducedAxes(),
+      sharding.getReductionOp());
+  if (!isShardingEquivalentAcrossReshapes(candidate, inType, sharding, outType,
+                                          op)) {
+    return nullptr;
+  }
+  return candidate;
+}
+
+struct TargetShardingInfo {
+  Value root;
+  TensorShardingAttr sharding;
+  Type type;
+};
+
+// Walks up the reshape/transpose chain from `reshardOp.getInput()` to compute
+// the effective root value, target sharding, and the type at which that
+// sharding applies.
+TargetShardingInfo getTargetSharding(ReshardOp reshardOp) {
+  Value v = reshardOp.getInput();
+  TensorShardingAttr sharding = reshardOp.getSharding();
   while (Operation* op = v.getDefiningOp()) {
     if (auto transpose = dyn_cast<stablehlo::TransposeOp>(op)) {
       sharding = permuteShardingBackward(sharding, transpose.getPermutation());
@@ -649,17 +767,24 @@ TensorShardingAttr getTargetSharding(TensorShardingAttr sharding, Value v) {
       continue;
     }
     if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
-      if (reshape.getOperand().getType().getRank() !=
-          reshape.getType().getRank()) {
-        break;
+      RankedTensorType inType = reshape.getOperand().getType();
+      RankedTensorType outType = reshape.getType();
+      if (TensorShardingAttr mapped = mapShardingBackwardAcrossReshape(
+              sharding, outType, inType, reshardOp)) {
+        sharding = mapped;
+        v = reshape.getOperand();
+        continue;
       }
-      v = reshape.getOperand();
-      continue;
+      Type stoppedType = v.getType();
+      if (!hasTransposeAbove(reshape.getOperand())) {
+        v = unwrapMetadataOp(reshape.getOperand());
+      }
+      return {v, sharding, stoppedType};
     }
     SDY_CHECK(!isMetadataOp(op));
     break;
   }
-  return sharding;
+  return {v, sharding, v.getType()};
 }
 
 // Searches for a compatible reshard result reachable from the root and
@@ -724,24 +849,30 @@ class ReshardCommonSubexpressionEliminationPattern
 
   LogicalResult matchAndRewrite(ReshardOp reshardOp,
                                 PatternRewriter& rewriter) const override {
-    Value input = reshardOp.getInput();
-    Value root = unwrapMetadataOp(input);
+    TensorShardingAttr sharding = reshardOp.getSharding();
+    MeshAttr mesh = sharding.getMesh(reshardOp);
+    auto rankedType = dyn_cast<RankedTensorType>(reshardOp.getType());
+    if (!mesh || mesh.isSingleDevice() || !rankedType ||
+        sharding.getRank() != rankedType.getRank()) {
+      return failure();
+    }
 
-    TensorShardingAttr targetSharding =
-        getTargetSharding(reshardOp.getSharding(), input);
+    Value input = reshardOp.getInput();
+    TargetShardingInfo target = getTargetSharding(reshardOp);
 
     Value cachedResult =
-        findCompatibleReshard(root, targetSharding, reshardOp.getType(),
+        findCompatibleReshard(target.root, target.sharding, target.type,
                               reshardOp->getBlock(), reshardOp);
 
     if (cachedResult) {
-      if (cachedResult.getType() != root.getType()) {
+      if (cachedResult.getType() != target.root.getType()) {
         rewriter.setInsertionPointAfterValue(cachedResult);
         cachedResult = stablehlo::ReshapeOp::create(
-            rewriter, reshardOp.getLoc(), root.getType(), cachedResult);
+            rewriter, reshardOp.getLoc(), target.root.getType(), cachedResult);
       }
-      rewriter.replaceOp(reshardOp, cloneTransformationPath(
-                                        root, input, cachedResult, rewriter));
+      rewriter.replaceOp(
+          reshardOp,
+          cloneTransformationPath(target.root, input, cachedResult, rewriter));
       return success();
     }
     return failure();
