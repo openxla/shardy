@@ -271,3 +271,67 @@ func.func @different_result_quantized_type_not_folded(
   %2 = stablehlo.add %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : (tensor<8x16x!quant.uniform<i8:f32, 1.000000e+00:0>>, tensor<8x16x!quant.uniform<i8:f32, 1.000000e+00:0>>) -> tensor<8x16x!quant.uniform<i8:f32, 1.000000e+00:5>>
   return %2 : tensor<8x16x!quant.uniform<i8:f32, 1.000000e+00:5>>
 }
+
+// CHECK-LABEL: func @binary_op_with_non_sdy_attr_not_folded
+// CHECK-SAME:    %arg0: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+// CHECK-SAME:    %arg1: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xbf16>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xbf16>
+// CHECK-NEXT:  %[[ADD:.*]] = stablehlo.add %[[AR0]], %[[AR1]] {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xbf16>
+// CHECK-NEXT:  return %[[ADD]] : tensor<8x16xbf16>
+func.func @binary_op_with_non_sdy_attr_not_folded(
+    %arg0: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg1: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<8x16xbf16> {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xbf16>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xbf16>
+  %2 = stablehlo.add %0, %1 {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xbf16>
+  return %2 : tensor<8x16xbf16>
+}
+
+// CHECK-LABEL: func @lhs_all_reduce_with_non_sdy_attr_not_folded
+// CHECK-SAME:    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+// CHECK-SAME:    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> {mhlo.frontend_attributes = {_xla_compute_type = "host"}} : tensor<8x16xf32>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf32>
+// CHECK-NEXT:  %[[ADD:.*]] = stablehlo.add %[[AR0]], %[[AR1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf32>
+// CHECK-NEXT:  return %[[ADD]] : tensor<8x16xf32>
+func.func @lhs_all_reduce_with_non_sdy_attr_not_folded(
+    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<8x16xf32> {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> {mhlo.frontend_attributes = {_xla_compute_type = "host"}} : tensor<8x16xf32>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf32>
+  %2 = stablehlo.add %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf32>
+  return %2 : tensor<8x16xf32>
+}
+
+// CHECK-LABEL: func @rhs_all_reduce_with_non_sdy_attr_not_folded
+// CHECK-SAME:    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+// CHECK-SAME:    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf32>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> {custom.attr = "1"} : tensor<8x16xf32>
+// CHECK-NEXT:  %[[SUB:.*]] = stablehlo.subtract %[[AR0]], %[[AR1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf32>
+// CHECK-NEXT:  return %[[SUB]] : tensor<8x16xf32>
+func.func @rhs_all_reduce_with_non_sdy_attr_not_folded(
+    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<8x16xf32> {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf32>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> {custom.attr = "1"} : tensor<8x16xf32>
+  %2 = stablehlo.subtract %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf32>
+  return %2 : tensor<8x16xf32>
+}
+
+// CHECK-LABEL: func @both_all_reduces_with_matching_non_sdy_attr_not_folded
+// CHECK-SAME:    %arg0: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}], unreduced=max{"x"}>},
+// CHECK-SAME:    %arg1: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}], unreduced=max{"x"}>}
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce max {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> {custom.attr = "1"} : tensor<8x16xbf16>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce max {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> {custom.attr = "1"} : tensor<8x16xbf16>
+// CHECK-NEXT:  %[[MAX:.*]] = stablehlo.maximum %[[AR0]], %[[AR1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xbf16>
+// CHECK-NEXT:  return %[[MAX]] : tensor<8x16xbf16>
+func.func @both_all_reduces_with_matching_non_sdy_attr_not_folded(
+    %arg0: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}], unreduced=max{"x"}>},
+    %arg1: tensor<8x16xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}], unreduced=max{"x"}>}) -> tensor<8x16xbf16> {
+  %0 = sdy.all_reduce max {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> {custom.attr = "1"} : tensor<8x16xbf16>
+  %1 = sdy.all_reduce max {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> {custom.attr = "1"} : tensor<8x16xbf16>
+  %2 = stablehlo.maximum %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xbf16>
+  return %2 : tensor<8x16xbf16>
+}

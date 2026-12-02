@@ -17,9 +17,12 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "llvm/ADT/STLExtras.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // IWYU pragma: keep
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -80,6 +83,12 @@ class CollectivePermuteOptimizationPattern
   SymbolTableCollection& symbolTableCollection;
 };
 
+bool hasNonSdyDiscardableAttrs(Operation* op) {
+  return llvm::any_of(op->getDiscardableAttrs(), [](NamedAttribute attr) {
+    return !attr.getName().strref().starts_with("sdy.");
+  });
+}
+
 // Pattern that commutes binary reduction-preserving operations with
 // sdy.all_reduce:
 //   op(all_reduce(x), all_reduce(y)) -> all_reduce(op(x, y))
@@ -89,6 +98,7 @@ class CollectivePermuteOptimizationPattern
 //   - Both all_reduce ops have matching reduction_op, reduction_axes, and
 //     out_sharding.
 //   - Both all_reduce ops have a single use and matching operand shardings.
+//   - None of the ops carry non sdy discardable attributes.
 template <typename BinaryOpTy, ReductionOp kReductionOp>
 class BinaryOpOfAllReducePattern : public OpRewritePattern<BinaryOpTy> {
  public:
@@ -132,6 +142,9 @@ class BinaryOpOfAllReducePattern : public OpRewritePattern<BinaryOpTy> {
     Value rhsTensor = rhsAllReduce.getTensor();
     if (lhsTensor.getType() != rhsTensor.getType() ||
         lhsTensor.getType() != binaryOp.getType() ||
+        hasNonSdyDiscardableAttrs(binaryOp) ||
+        hasNonSdyDiscardableAttrs(lhsAllReduce) ||
+        hasNonSdyDiscardableAttrs(rhsAllReduce) ||
         (kReductionOp == ReductionOp::SUM &&
          getElementTypeOrSelf(lhsTensor.getType()).isInteger(1))) {
       return failure();
