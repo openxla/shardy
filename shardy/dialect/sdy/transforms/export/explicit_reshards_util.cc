@@ -329,7 +329,9 @@ struct FactorAxesCandidate {
 class FactorAxesCandidateBag {
  public:
   FactorAxesCandidateBag(MeshAttr mesh, OpShardingRuleAttr shardingRule)
-      : mesh(mesh) {
+      : factorSizes(shardingRule.getFactorSizes()),
+        nonMinorMostFactors(shardingRule.getNumFactors()),
+        mesh(mesh) {
     initFactorDependencies(shardingRule);
   }
 
@@ -406,7 +408,16 @@ class FactorAxesCandidateBag {
   // Returns the number of candidates in the bag.
   int64_t size() const { return candidates.size(); }
   bool isValid(const FactorAxesCandidate& candidate) const {
-    auto it = factorDependenciesMap.find(candidate.factorAxes.factorIndex);
+    const int64_t factorIndex = candidate.factorAxes.factorIndex;
+    // Factors that are not minor most in every tensor dimension must be
+    // divisible by the sharding size to avoid strided views.
+    if (nonMinorMostFactors.test(factorIndex) &&
+        factorSizes[factorIndex] %
+                candidate.factorAxes.axes.getShardingSize(mesh) !=
+            0) {
+      return false;
+    }
+    auto it = factorDependenciesMap.find(factorIndex);
     return it == factorDependenciesMap.end() || it->second.none();
   }
 
@@ -421,6 +432,7 @@ class FactorAxesCandidateBag {
         for (int64_t index = 1; index < factorIndices.size(); index++) {
           int64_t factorIndex = factorIndices[index];
           int64_t dependsOn = factorIndices[index - 1];
+          nonMinorMostFactors.set(dependsOn);
           factorDependenciesMap
               .try_emplace(factorIndex, shardingRule.getNumFactors())
               .first->second.set(dependsOn);
@@ -442,6 +454,9 @@ class FactorAxesCandidateBag {
   // Note that a factor may depend on separate factors on separate dimensions,
   // hence it may depend on multiple factors.
   llvm::SmallDenseMap<int64_t, BitVector> factorDependenciesMap;
+  ArrayRef<int64_t> factorSizes;
+  // Factors that appear before another factor in at least one tensor dimension.
+  BitVector nonMinorMostFactors;
   SmallVector<FactorAxesCandidate> candidates;
   // Used for recalculating sharding size of a candidate.
   MeshAttr mesh;

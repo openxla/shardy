@@ -20,6 +20,17 @@ func.func @convolution(%arg0 : tensor<2x224x224x192xf32> {sdy.sharding = #sdy.sh
   return %0 : tensor<2x112x112x64xf32>
 }
 
+// CHECK-LABEL: func @convolution_non_minor_most_window_factor_indivisible
+func.func @convolution_non_minor_most_window_factor_indivisible(%arg0: tensor<1x6x1xf32>, %arg1: tensor<3x1x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}, {"y"}]>}) -> tensor<1x2x8xf32> {
+  // CHECK: %[[RESHARD_RHS:.*]] = sdy.reshard %arg1 <@mesh, [{}, {}, {"y"}]> : tensor<3x1x8xf32>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%arg0, %[[RESHARD_RHS]])
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {"y"}]>]>}
+  // CHECK-NEXT: %[[RESHARD_OUT:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {}, {}]> : tensor<1x2x8xf32>
+  // CHECK-NEXT: return %[[RESHARD_OUT]] : tensor<1x2x8xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [3], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x6x1xf32>, tensor<3x1x8xf32>) -> tensor<1x2x8xf32>
+  return %0 : tensor<1x2x8xf32>
+}
+
 // CHECK-LABEL: func @convolution_batch_group_count
 func.func @convolution_batch_group_count(%arg0: tensor<8x224x224x192xf32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [{"x"}, {"z"}, {}, {}]>}, %arg1: tensor<3x3x192x256xf32>) -> (tensor<2x112x112x256xf32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [{"y"}, {"z"}, {}, {}]>}) {
   // NOTE: sdy.sharding_rule = ([ij, kl, mn, o], [l, n, o, ip])->([j, k, m, ip]) {i=4, j=2, k=112, l=2, m=112, n=2, o=192, p=64} reduction={l, n, o} permutation={k, m}
