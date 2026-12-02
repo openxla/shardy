@@ -912,6 +912,41 @@ TEST_F(DialectTest, TensorShardingAttrIsEquivalentReductionOp) {
       maxSharding.isEquivalent(minSharding, /*ignoreUnreducedAxes=*/true));
 }
 
+TEST_F(DialectTest, TensorShardingAttrIsFullyReplicatedAndOpen) {
+  auto openEmpty = createDimSharding({}, /*isClosed=*/false);
+  auto closedEmpty = createDimSharding({}, /*isClosed=*/true);
+  auto openSharded = createDimSharding({createAxis("x")}, /*isClosed=*/false);
+
+  EXPECT_TRUE(TensorShardingAttr::get(&context, "mesh", {openEmpty, openEmpty},
+                                      /*replicatedAxes=*/{},
+                                      /*unreducedAxes=*/{})
+                  .isFullyReplicatedAndOpen());
+  EXPECT_FALSE(
+      TensorShardingAttr::get(&context, "mesh", {openEmpty, closedEmpty},
+                              /*replicatedAxes=*/{}, /*unreducedAxes=*/{})
+          .isFullyReplicatedAndOpen());
+  EXPECT_FALSE(
+      TensorShardingAttr::get(&context, "mesh", {openSharded, openEmpty},
+                              /*replicatedAxes=*/{}, /*unreducedAxes=*/{})
+          .isFullyReplicatedAndOpen());
+  EXPECT_FALSE(TensorShardingAttr::get(&context, "mesh", {openEmpty, openEmpty},
+                                       /*replicatedAxes=*/{createAxis("x")},
+                                       /*unreducedAxes=*/{})
+                   .isFullyReplicatedAndOpen());
+  EXPECT_FALSE(TensorShardingAttr::get(&context, "mesh", {openEmpty, openEmpty},
+                                       /*replicatedAxes=*/{},
+                                       /*unreducedAxes=*/{createAxis("x")})
+                   .isFullyReplicatedAndOpen());
+  EXPECT_TRUE(TensorShardingAttr::get(&context, "mesh", /*dimShardings=*/{},
+                                      /*replicatedAxes=*/{},
+                                      /*unreducedAxes=*/{})
+                  .isFullyReplicatedAndOpen());
+  EXPECT_FALSE(TensorShardingAttr::get(&context, "mesh", /*dimShardings=*/{},
+                                       /*replicatedAxes=*/{},
+                                       /*unreducedAxes=*/{createAxis("x")})
+                   .isFullyReplicatedAndOpen());
+}
+
 }  // namespace
 
 }  // namespace sdy

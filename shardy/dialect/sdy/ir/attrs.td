@@ -715,11 +715,14 @@ def Sdy_TensorSharding : AttrDef<Sdy_Dialect, "TensorSharding"> {
                       });
     }
 
+    // Returns true if all dimensions are empty and open, with no replicated or
+    // unreduced axes.
     bool isFullyReplicatedAndOpen() const {
-      return llvm::all_of(
-          getDimShardings(), [](const DimensionShardingAttr dimSharding) {
-            return dimSharding.emptyAxes() && !dimSharding.getIsClosed();
-          });
+      return getReplicatedAxes().empty() && getUnreducedAxes().empty() &&
+             llvm::all_of(
+                 getDimShardings(), [](const DimensionShardingAttr dimSharding) {
+                   return dimSharding.emptyAxes() && !dimSharding.getIsClosed();
+                 });
     }
 
     // Returns the mesh `FlatSymbolRefAttr` this sharding references, assuming
