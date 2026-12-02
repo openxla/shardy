@@ -3532,7 +3532,17 @@ Value getScatterReductionIdentity(stablehlo::ScatterOp scatter, OpBuilder& b) {
   auto scalarType = RankedTensorType::get({}, elementType);
 
   return llvm::TypeSwitch<Operation*, Value>(reductionOp)
-      .Case([&](stablehlo::AddOp) {
+      .Case([&](stablehlo::AddOp) -> Value {
+        if (auto floatType = dyn_cast<FloatType>(elementType)) {
+          const llvm::fltSemantics& sem = floatType.getFloatSemantics();
+          if (!APFloat::semanticsHasZero(sem)) {
+            return nullptr;
+          }
+          APFloat negZero = APFloat::getZero(
+              sem, /*Negative=*/APFloat::semanticsHasSignedRepr(sem));
+          return stablehlo::ConstantOp::create(
+              b, loc, DenseElementsAttr::get(scalarType, negZero));
+        }
         return createZeroConstant(loc, scalarType, b);
       })
       .Case([&](stablehlo::AndOp) {
@@ -3567,26 +3577,20 @@ Value getScatterReductionIdentity(stablehlo::ScatterOp scatter, OpBuilder& b) {
       })
       .Case([&](stablehlo::MaxOp) {
         Attribute minAttr;
-        if (auto floatType = dyn_cast<FloatType>(elementType)) {
-          auto minFloat = APFloat::getLargest(floatType.getFloatSemantics(),
-                                              /*Negative=*/true);
-          minAttr = DenseElementsAttr::get(scalarType, minFloat);
-        } else if (auto intType = dyn_cast<IntegerType>(elementType)) {
-          auto minInt = APInt::getSignedMinValue(intType.getWidth());
-          minAttr = DenseElementsAttr::get(scalarType, minInt);
+        if (isa<FloatType, IntegerType>(elementType)) {
+          Attribute id =
+              getReductionIdentityAttr(elementType, ReductionOp::MAX, b);
+          minAttr = id ? DenseElementsAttr::get(scalarType, id) : Attribute();
         }
         return minAttr ? stablehlo::ConstantOp::create(b, loc, minAttr)
                        : nullptr;
       })
       .Case([&](stablehlo::MinOp) {
         Attribute maxAttr;
-        if (auto floatType = dyn_cast<FloatType>(elementType)) {
-          auto maxFloat = APFloat::getLargest(floatType.getFloatSemantics(),
-                                              /*Negative=*/false);
-          maxAttr = DenseElementsAttr::get(scalarType, maxFloat);
-        } else if (auto intType = dyn_cast<IntegerType>(elementType)) {
-          auto maxInt = APInt::getSignedMaxValue(intType.getWidth());
-          maxAttr = DenseElementsAttr::get(scalarType, maxInt);
+        if (isa<FloatType, IntegerType>(elementType)) {
+          Attribute id =
+              getReductionIdentityAttr(elementType, ReductionOp::MIN, b);
+          maxAttr = id ? DenseElementsAttr::get(scalarType, id) : Attribute();
         }
         return maxAttr ? stablehlo::ConstantOp::create(b, loc, maxAttr)
                        : nullptr;

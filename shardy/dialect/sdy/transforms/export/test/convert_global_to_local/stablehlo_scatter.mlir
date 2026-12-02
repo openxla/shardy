@@ -17,7 +17,7 @@ func.func @input_not_sharded_scatter_indices_update_sharded_on_implicit_batch_di
     %arg1: tensor<2x3x2xi64> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {}]>},
     %arg2: tensor<2x3x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {}]>})
  -> tensor<3x4x2xf32> {
-  // CHECK-DAG:  %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-DAG:  %[[CST:.*]] = stablehlo.constant dense<-0.000000e+00> : tensor<f32>
   // CHECK-DAG:  %[[ID_BCAST:.*]] = stablehlo.broadcast_in_dim %[[CST]], dims = []
   // CHECK-DAG:  %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
   // CHECK:      %[[TABLE:.*]] = stablehlo.constant dense<[true, true, true, true, false, false, false, false]> : tensor<8xi1>
@@ -62,7 +62,7 @@ func.func @input_scalar_scatter_indices_update_sharded_on_implicit_batch_dim(
     %arg1: tensor<2x0xi64> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
     %arg2: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}]>})
  -> tensor<f32> {
-  // CHECK-DAG:  %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-DAG:  %[[CST:.*]] = stablehlo.constant dense<-0.000000e+00> : tensor<f32>
   // CHECK-DAG:  %[[ID_BCAST:.*]] = stablehlo.broadcast_in_dim %[[CST]], dims = []
   // CHECK-DAG:  %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
   // CHECK:      %[[TABLE:.*]] = stablehlo.constant dense<[true, true, true, true, false, false, false, false]> : tensor<8xi1>
@@ -112,7 +112,7 @@ func.func @input_sharded_not_on_indexed_dim(
     %arg1: tensor<2x3x2xi64> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {}]>},
     %arg2: tensor<2x3x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {}]>})
  -> (tensor<3x4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {}, {"y":(2)2}]>}) {
-  // CHECK-DAG:  %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-DAG:  %[[CST:.*]] = stablehlo.constant dense<-0.000000e+00> : tensor<f32>
   // CHECK-DAG:  %[[ID_BCAST:.*]] = stablehlo.broadcast_in_dim %[[CST]], dims = []
   // CHECK-DAG:  %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
   // CHECK:      %[[TABLE:.*]] = stablehlo.constant dense<[true, true, true, true, false, false, false, false]> : tensor<8xi1>
