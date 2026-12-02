@@ -16,6 +16,12 @@ limitations under the License.
 #ifndef SHARDY_DIALECT_SDY_TRANSFORMS_COMMON_UTIL_H_
 #define SHARDY_DIALECT_SDY_TRANSFORMS_COMMON_UTIL_H_
 
+#include <cstdint>
+#include <iterator>
+#include <optional>
+#include <utility>
+
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/Support/LLVM.h"
 
@@ -26,6 +32,17 @@ namespace sdy {
 // 'attributesToExclude'.
 void copyAttributes(Operation* op, Operation* newOp,
                     ArrayRef<StringRef> attributesToExclude);
+
+// Returns the (low, high) padding for 'dim' from an optional [N, 2] window
+// padding attribute, defaulting to {0, 0} when absent or empty.
+inline std::pair<int64_t, int64_t> getWindowPadding(
+    std::optional<DenseIntElementsAttr> padding, int64_t dim) {
+  if (!padding.has_value() || padding->empty()) {
+    return {0, 0};
+  }
+  auto it = padding->getValues<int64_t>().begin() + 2 * dim;
+  return {*it, *std::next(it)};
+}
 
 }  // namespace sdy
 }  // namespace mlir

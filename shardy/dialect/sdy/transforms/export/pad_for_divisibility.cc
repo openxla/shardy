@@ -28,6 +28,7 @@ limitations under the License.
 #include "llvm/Support/ErrorHandling.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Dialect.h"
@@ -41,6 +42,7 @@ limitations under the License.
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "shardy/common/logging.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
@@ -231,8 +233,9 @@ bool hasCustomPadHandling(Operation* op) {
              stablehlo::DynamicSliceOp, stablehlo::DynamicUpdateSliceOp,
              stablehlo::DotOp, stablehlo::DotGeneralOp, stablehlo::PadOp,
              stablehlo::ScatterOp, stablehlo::ConvolutionOp,
-             stablehlo::ReshapeOp, stablehlo::GatherOp, stablehlo::ReduceOp,
-             PartitioningOpInterface>(op);
+             stablehlo::ReduceWindowOp, stablehlo::ReshapeOp,
+             stablehlo::GatherOp, stablehlo::ReduceOp, PartitioningOpInterface>(
+      op);
 }
 
 class PaddingCache {
@@ -1027,10 +1030,10 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
     // padding the input for divisibility can increases the size of the new
     // pad op to beyond the original padded result size.
     //
-    // We use this formula to calculate `high` as the new edge-padding-high to
-    // the padd op:
-    // paddedResultSize = paddedInputSize + low + high +
-    //   std::max(0, paddedInputSize - 1) * interior
+    // We use this formula to calculate high as the new edge-padding-high for
+    // the pad op:
+    // paddedResultSize =
+    //   low + high + getDilatedDimSize(paddedInputSize, interior)
     SmallVector<int64_t> newHigh;
     newHigh.reserve(rankedInputType.getRank());
     bool needsInputMasking = false;
@@ -1041,8 +1044,8 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
       int64_t paddedResultSize = paddedType.getDimSize(d);
       int64_t dLow = low[d];
       int64_t dInterior = interior[d];
-      int64_t dHigh = paddedResultSize - paddedInputSize - dLow -
-                      std::max<int64_t>(0, paddedInputSize - 1) * dInterior;
+      int64_t dHigh = paddedResultSize - dLow -
+                      getDilatedDimSize(paddedInputSize, dInterior);
       newHigh.push_back(dHigh);
       if (dHigh < high[d] ||
           (paddedInputSize > origInputShape[d] && high[d] > 0)) {
@@ -1137,6 +1140,79 @@ class StablehloDotOpPattern : public OpConversionPattern<OpTy> {
   PaddingCache& cache;
 };
 
+// Computes the adjusted high-side window padding needed so a windowed op with
+// input size paddedIn produces output size paddedOut, preserving origPadHigh
+// (or preferring 0 over negative padding) whenever it already yields paddedOut.
+int64_t computePaddedWindowHighPad(int64_t origIn, int64_t paddedIn,
+                                   int64_t paddedOut, int64_t windowSize,
+                                   int64_t stride, int64_t baseDil,
+                                   int64_t winDil, int64_t padLow,
+                                   int64_t origPadHigh) {
+  SDY_CHECK(
+      !ShapedType::isDynamic(origIn) && !ShapedType::isDynamic(paddedIn) &&
+      !ShapedType::isDynamic(paddedOut) && !ShapedType::isDynamic(windowSize));
+  int64_t dilatedPaddedIn = getDilatedDimSize(paddedIn, baseDil - 1);
+  if (paddedOut <= 0) {
+    return origPadHigh -
+           (dilatedPaddedIn - getDilatedDimSize(origIn, baseDil - 1));
+  }
+  int64_t dilatedWin = getDilatedDimSize(windowSize, winDil - 1);
+  int64_t dilatedWithOrig = padLow + dilatedPaddedIn + origPadHigh;
+  if (dilatedWithOrig >= dilatedWin &&
+      (dilatedWithOrig - dilatedWin) / stride + 1 == paddedOut) {
+    return origPadHigh;
+  }
+  int64_t requiredDilated = (paddedOut - 1) * stride + dilatedWin;
+  int64_t minPadHigh = requiredDilated - padLow - dilatedPaddedIn;
+  if (minPadHigh < 0 && padLow + dilatedPaddedIn >= dilatedWin &&
+      (padLow + dilatedPaddedIn - dilatedWin) / stride + 1 == paddedOut) {
+    return 0;
+  }
+  return minPadHigh;
+}
+
+// Adjusts window stride (normalizing to 1 for padded 1-element outputs) and
+// high-side padding for a single window dimension so paddedIn produces
+// paddedOut. Returns failure if a changed dimension is dynamic; otherwise
+// returns true if the dimension's high-side padding changed.
+FailureOr<bool> adjustPaddedWindowDim(
+    int64_t wIdx, int64_t origIn, int64_t paddedIn, int64_t origOut,
+    int64_t paddedOut, int64_t windowSize, ArrayRef<int64_t> strides,
+    ArrayRef<int64_t> baseDilations, ArrayRef<int64_t> winDilations,
+    SmallVector<int64_t>& newWindowStrides, SmallVector<int64_t>& newPadding,
+    bool& updatedWindowStrides, bool& updatedPadding) {
+  if (paddedIn == origIn && paddedOut == origOut) {
+    return false;
+  }
+  if (ShapedType::isDynamic(origIn) || ShapedType::isDynamic(paddedIn) ||
+      ShapedType::isDynamic(origOut) || ShapedType::isDynamic(paddedOut) ||
+      ShapedType::isDynamic(windowSize)) {
+    return failure();
+  }
+  int64_t stride = strides.empty() ? 1 : strides[wIdx];
+  int64_t baseDil = baseDilations.empty() ? 1 : baseDilations[wIdx];
+  int64_t winDil = winDilations.empty() ? 1 : winDilations[wIdx];
+  int64_t padLow = newPadding[2 * wIdx];
+  int64_t origPadHigh = newPadding[2 * wIdx + 1];
+  if (origOut == 1 && paddedOut > 1 && stride != 1) {
+    // A 1-element output only evaluates at window index 0, so normalizing
+    // stride to 1 avoids unbounded high-padding blowup.
+    SDY_CHECK_EQ(newWindowStrides.size(), strides.size());
+    newWindowStrides[wIdx] = 1;
+    stride = 1;
+    updatedWindowStrides = true;
+  }
+  int64_t newPadHigh =
+      computePaddedWindowHighPad(origIn, paddedIn, paddedOut, windowSize,
+                                 stride, baseDil, winDil, padLow, origPadHigh);
+  if (newPadHigh == origPadHigh) {
+    return false;
+  }
+  newPadding[2 * wIdx + 1] = newPadHigh;
+  updatedPadding = true;
+  return true;
+}
+
 class StablehloConvolutionOpPattern
     : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
@@ -1165,6 +1241,16 @@ class StablehloConvolutionOpPattern
 
     auto paddedLhsType = cast<RankedTensorType>(lhs.getType());
     auto paddedRhsType = cast<RankedTensorType>(rhs.getType());
+    Value result = op.getResult();
+    TensorShardingAttr lhsSharding = converter->getSharding(lhsOrig);
+    TensorShardingAttr rhsSharding = converter->getSharding(rhsOrig);
+    TensorShardingAttr outSharding = converter->getSharding(result);
+    MeshAttr mesh = lhsSharding
+                        ? lhsSharding.getMesh(converter->getSymbolTable())
+                        : nullptr;
+    auto paddedResultShaped = cast<RankedTensorType>(getDivisiblePaddedType(
+        result.getType(), outSharding, converter->getSymbolTable()));
+
     SmallVector<int64_t> kernelSpatialDims = llvm::map_to_vector(
         dimNums.getKernelSpatialDimensions(),
         [&](int64_t rhsDim) { return rhsOrigType.getDimSize(rhsDim); });
@@ -1176,15 +1262,23 @@ class StablehloConvolutionOpPattern
         op.getRhsDilation().value_or(ArrayRef<int64_t>());
     SmallVector<int64_t> newWindowStrides(windowStrides);
     SmallVector<int64_t> newLhsDilation(lhsDilation);
-    bool updatedWindowAttrs = false;
+    SmallVector<int64_t> newPadding(
+        dimNums.getInputSpatialDimensions().size() * 2, 0);
+    if (std::optional<DenseIntElementsAttr> padding = op.getPadding()) {
+      llvm::copy(padding->getValues<int64_t>(), newPadding.begin());
+    }
+    bool updatedWindowStrides = false;
+    bool updatedLhsDilation = false;
+    bool updatedPadding = false;
     SmallVector<int64_t> lhsEnforceDims;
     lhsEnforceDims.push_back(dimNums.getInputFeatureDimension());
     SmallVector<int64_t> rhsEnforceDims;
     rhsEnforceDims.push_back(dimNums.getKernelInputFeatureDimension());
     for (auto [i, dims] : llvm::enumerate(
              llvm::zip_equal(dimNums.getInputSpatialDimensions(),
-                             dimNums.getKernelSpatialDimensions()))) {
-      auto [lhsDim, rhsDim] = dims;
+                             dimNums.getKernelSpatialDimensions(),
+                             dimNums.getOutputSpatialDimensions()))) {
+      auto [lhsDim, rhsDim, outDim] = dims;
       if (isBatchAsSpatialDim(op, i)) {
         int64_t paddedLhsB = paddedLhsType.getDimSize(lhsDim);
         int64_t paddedRhsB = paddedRhsType.getDimSize(rhsDim);
@@ -1200,13 +1294,37 @@ class StablehloConvolutionOpPattern
             }
             newWindowStrides[i] = std::max<int64_t>(1, paddedLhsB - 1);
             newLhsDilation[i] = paddedLhsB;
-            updatedWindowAttrs = true;
+            updatedWindowStrides = true;
+            updatedLhsDilation = true;
           }
           continue;
         }
       }
-      if (isWindowPassthroughDim(op.getPadding(), kernelSpatialDims,
-                                 windowStrides, i, lhsDilation, rhsDilation)) {
+      bool isPassthrough =
+          isWindowPassthroughDim(op.getPadding(), kernelSpatialDims,
+                                 windowStrides, i, lhsDilation, rhsDilation);
+      if (mesh && lhsSharding && outSharding &&
+          !lhsSharding.getDimSharding(lhsDim).emptyAxes() &&
+          isCommunicationFreeConvolutionSpatialDim(
+              i, op, lhsSharding, rhsSharding, outSharding, mesh)) {
+        FailureOr<bool> padHighChanged = adjustPaddedWindowDim(
+            i, lhsOrigType.getDimSize(lhsDim), paddedLhsType.getDimSize(lhsDim),
+            op.getType().getDimSize(outDim),
+            paddedResultShaped.getDimSize(outDim),
+            rhsOrigType.getDimSize(rhsDim), windowStrides, lhsDilation,
+            rhsDilation, newWindowStrides, newPadding, updatedWindowStrides,
+            updatedPadding);
+        if (failed(padHighChanged)) {
+          return rewriter.notifyMatchFailure(
+              op,
+              "cannot adjust convolution window padding on dynamic dimension");
+        }
+        if (!isPassthrough || *padHighChanged) {
+          lhsEnforceDims.push_back(lhsDim);
+        }
+        continue;
+      }
+      if (isPassthrough) {
         continue;
       }
       lhsEnforceDims.push_back(lhsDim);
@@ -1267,14 +1385,19 @@ class StablehloConvolutionOpPattern
       newBatchGroupCount = paddedInputBatchSize;
     }
 
+    DenseIntElementsAttr newPaddingAttr =
+        updatedPadding ? makeWindowPaddingAttr(rewriter, newPadding)
+                       : DenseIntElementsAttr();
+
     SmallVector<ShapedTypeComponents> inferredReturnShapes;
     if (failed(mlir::hlo::inferConvolutionOp(
             op->getLoc(), paddedLhs.getType(), paddedRhs.getType(),
-            updatedWindowAttrs
+            updatedWindowStrides
                 ? std::optional<ArrayRef<int64_t>>(newWindowStrides)
                 : op.getWindowStrides(),
-            op.getPadding(),
-            updatedWindowAttrs
+            updatedPadding ? std::optional<DenseIntElementsAttr>(newPaddingAttr)
+                           : op.getPadding(),
+            updatedLhsDilation
                 ? std::optional<ArrayRef<int64_t>>(newLhsDilation)
                 : op.getLhsDilation(),
             op.getRhsDilation(), op.getWindowReversal(),
@@ -1294,10 +1417,6 @@ class StablehloConvolutionOpPattern
 
     auto inferredResultType = RankedTensorType::get(
         inferredReturnShapes[0].getDims(), op.getType().getElementType());
-    Value result = op.getResult();
-    Type paddedResultType = getDivisiblePaddedType(
-        result.getType(), getSharding(result), converter->getSymbolTable());
-    auto paddedResultShaped = cast<RankedTensorType>(paddedResultType);
 
     // Assert that the spatial/window dimensions do not require post-op padding
     // (i.e. the mathematically inferred size is greater than or equal to the
@@ -1324,15 +1443,19 @@ class StablehloConvolutionOpPattern
                          rewriter.getI64IntegerAttr(newFeatureGroupCount));
     state.attributes.set(op.getBatchGroupCountAttrName(),
                          rewriter.getI64IntegerAttr(newBatchGroupCount));
-    if (updatedWindowAttrs) {
+    if (updatedWindowStrides) {
       state.attributes.set(op.getWindowStridesAttrName(),
                            rewriter.getDenseI64ArrayAttr(newWindowStrides));
+    }
+    if (updatedLhsDilation) {
       state.attributes.set(op.getLhsDilationAttrName(),
                            rewriter.getDenseI64ArrayAttr(newLhsDilation));
     }
+    if (updatedPadding) {
+      state.attributes.set(op.getPaddingAttrName(), newPaddingAttr);
+    }
     Operation* newOp = rewriter.create(state);
 
-    TensorShardingAttr outSharding = getSharding(result);
     setSharding(newOp->getResult(0), outSharding);
 
     // Trim the output spatial dimensions back to the target padded size.
@@ -1342,6 +1465,199 @@ class StablehloConvolutionOpPattern
                           /*paddingKind=*/std::nullopt, cache, rewriter);
 
     rewriter.replaceOp(op, finalResult);
+    return success();
+  }
+
+ private:
+  PaddingCache& cache;
+};
+
+// Adjusted window attributes and input dimensions requiring init-value masking
+// for a divisibility-padded stablehlo.reduce_window op.
+struct PaddedReduceWindowAttrs {
+  DenseI64ArrayAttr windowStrides;
+  DenseIntElementsAttr padding;
+  SmallVector<int64_t> dimsToEnforce;
+};
+
+// Computes per-dimension stride/high-pad adjustments so paddedInputType
+// produces paddedResultType, and collects padded input dimensions whose extra
+// slots can affect results and must be masked with the init value.
+FailureOr<PaddedReduceWindowAttrs> computePaddedReduceWindowAttrs(
+    stablehlo::ReduceWindowOp op, RankedTensorType origInputType,
+    RankedTensorType paddedInputType, RankedTensorType origResultType,
+    RankedTensorType paddedResultType, OpBuilder& rewriter) {
+  int64_t rank = origInputType.getRank();
+  ArrayRef<int64_t> windowDims = op.getWindowDimensions();
+  ArrayRef<int64_t> strides =
+      op.getWindowStrides().value_or(ArrayRef<int64_t>());
+  ArrayRef<int64_t> baseDilations =
+      op.getBaseDilations().value_or(ArrayRef<int64_t>());
+  ArrayRef<int64_t> winDilations =
+      op.getWindowDilations().value_or(ArrayRef<int64_t>());
+
+  SmallVector<int64_t> newWindowStrides(strides);
+  SmallVector<int64_t> newPadding(rank * 2, 0);
+  if (std::optional<DenseIntElementsAttr> padding = op.getPadding()) {
+    llvm::copy(padding->getValues<int64_t>(), newPadding.begin());
+  }
+
+  PaddedReduceWindowAttrs result;
+  bool updatedWindowStrides = false;
+  bool updatedPadding = false;
+  for (int64_t d = 0; d < rank; ++d) {
+    int64_t origIn = origInputType.getDimSize(d);
+    int64_t paddedIn = paddedInputType.getDimSize(d);
+    FailureOr<bool> padHighChanged = adjustPaddedWindowDim(
+        d, origIn, paddedIn, origResultType.getDimSize(d),
+        paddedResultType.getDimSize(d), windowDims[d], strides, baseDilations,
+        winDilations, newWindowStrides, newPadding, updatedWindowStrides,
+        updatedPadding);
+    if (failed(padHighChanged)) {
+      return failure();
+    }
+    if (paddedIn > origIn &&
+        (*padHighChanged ||
+         !isWindowPassthroughDim(op.getPadding(), windowDims, strides, d,
+                                 baseDilations, winDilations))) {
+      result.dimsToEnforce.push_back(d);
+    }
+  }
+
+  result.windowStrides = updatedWindowStrides
+                             ? rewriter.getDenseI64ArrayAttr(newWindowStrides)
+                             : op.getWindowStridesAttr();
+  result.padding = updatedPadding ? makeWindowPaddingAttr(rewriter, newPadding)
+                                  : op.getPaddingAttr();
+  return result;
+}
+
+// Pads indivisible sharded stablehlo.reduce_window ops in place by adjusting
+// window strides and high-side padding to produce the divisible output shape,
+// and masking padded input slots with each operand's init value.
+class StablehloReduceWindowOpPattern
+    : public OpConversionPattern<stablehlo::ReduceWindowOp> {
+ public:
+  StablehloReduceWindowOpPattern(TypeConverter& converter, MLIRContext* ctx,
+                                 PaddingCache& cache)
+      : OpConversionPattern(converter, ctx), cache(cache) {}
+
+  LogicalResult matchAndRewrite(
+      stablehlo::ReduceWindowOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter& rewriter) const override {
+    const PaddedTypeConverter* converter =
+        getTypeConverter<PaddedTypeConverter>();
+    const SymbolTable& symbolTable = converter->getSymbolTable();
+
+    ValueRange origInputs = op.getInputs();
+    ValueRange origResults = op.getResults();
+    ValueRange adaptorInputs = adaptor.getInputs();
+    ValueRange initValues = adaptor.getInitValues();
+    if (origInputs.empty() || origResults.empty() ||
+        adaptorInputs.size() != origInputs.size() ||
+        initValues.size() != origInputs.size()) {
+      return failure();
+    }
+    auto origInputType = dyn_cast<RankedTensorType>(origInputs[0].getType());
+    auto paddedInputType =
+        dyn_cast<RankedTensorType>(adaptorInputs[0].getType());
+    auto origResultType = dyn_cast<RankedTensorType>(origResults[0].getType());
+    if (!origInputType || !paddedInputType || !origResultType) {
+      return failure();
+    }
+    auto paddedResultType = dyn_cast<RankedTensorType>(getDivisiblePaddedType(
+        origResultType, converter->getSharding(origResults[0]), symbolTable));
+    if (!paddedResultType) {
+      return failure();
+    }
+
+    // Verify variadic inputs and padded results have uniform shapes.
+    for (auto [origInVal, paddedInVal] : llvm::zip_equal(
+             origInputs.drop_front(1), adaptorInputs.drop_front(1))) {
+      auto origInTy = dyn_cast<RankedTensorType>(origInVal.getType());
+      auto paddedInTy = dyn_cast<RankedTensorType>(paddedInVal.getType());
+      if (!origInTy || origInTy.getShape() != origInputType.getShape() ||
+          !paddedInTy || paddedInTy.getShape() != paddedInputType.getShape()) {
+        return rewriter.notifyMatchFailure(
+            op, "variadic reduce_window inputs must have matching shapes");
+      }
+    }
+
+    SmallVector<Type> newResultTypes;
+    newResultTypes.reserve(origResults.size());
+    newResultTypes.push_back(paddedResultType);
+    for (Value origRes : origResults.drop_front(1)) {
+      auto origResTy = dyn_cast<RankedTensorType>(origRes.getType());
+      if (!origResTy || origResTy.getShape() != origResultType.getShape()) {
+        return rewriter.notifyMatchFailure(
+            op, "variadic reduce_window results must have matching shapes");
+      }
+      auto paddedResTy = dyn_cast<RankedTensorType>(getDivisiblePaddedType(
+          origResTy, converter->getSharding(origRes), symbolTable));
+      if (!paddedResTy ||
+          paddedResTy.getShape() != paddedResultType.getShape()) {
+        return rewriter.notifyMatchFailure(
+            op,
+            "variadic reduce_window padded results must have matching shapes");
+      }
+      newResultTypes.push_back(paddedResTy);
+    }
+
+    // Adjust per-dim stride/high-pad for padded shapes and collect dims
+    // needing init-value masking.
+    FailureOr<PaddedReduceWindowAttrs> paddedAttrs =
+        computePaddedReduceWindowAttrs(op, origInputType, paddedInputType,
+                                       origResultType, paddedResultType,
+                                       rewriter);
+    if (failed(paddedAttrs)) {
+      return rewriter.notifyMatchFailure(
+          op, "cannot adjust reduce_window padding on dynamic dimension");
+    }
+
+    // Mask padded input slots with init values unless the padding cache
+    // already matches. Check element types before emitting any ops so a
+    // mismatch fails cleanly without partial IR mutations.
+    SmallVector<Value> paddedInputs = llvm::to_vector(adaptorInputs);
+    if (!paddedAttrs->dimsToEnforce.empty()) {
+      SmallVector<size_t> inputsToMask;
+      for (auto [idx, input] : llvm::enumerate(paddedInputs)) {
+        std::optional<PaddingValueKind> paddingKind =
+            getPaddingValueKind(initValues[idx]);
+        if (!paddingKind || cache.getPadding(input) != paddingKind) {
+          if (getElementTypeOrSelf(initValues[idx]) !=
+              cast<RankedTensorType>(origInputs[idx].getType())
+                  .getElementType()) {
+            return rewriter.notifyMatchFailure(
+                op,
+                "cannot mask reduce_window input when init value element type "
+                "differs");
+          }
+          inputsToMask.push_back(idx);
+        }
+      }
+      for (size_t idx : inputsToMask) {
+        paddedInputs[idx] = ensurePaddingWithValue(
+            op.getLoc(), paddedInputs[idx],
+            cast<RankedTensorType>(origInputs[idx].getType()), initValues[idx],
+            rewriter, paddedAttrs->dimsToEnforce);
+      }
+    }
+
+    auto newOp = stablehlo::ReduceWindowOp::create(
+        rewriter, op.getLoc(), newResultTypes, paddedInputs, initValues,
+        op.getWindowDimensionsAttr(), paddedAttrs->windowStrides,
+        op.getBaseDilationsAttr(), op.getWindowDilationsAttr(),
+        paddedAttrs->padding);
+    newOp->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+    rewriter.inlineRegionBefore(op.getBody(), newOp.getBody(),
+                                newOp.getBody().end());
+    for (auto [origRes, newRes] :
+         llvm::zip_equal(origResults, newOp.getResults())) {
+      if (TensorShardingAttr resSharding = converter->getSharding(origRes)) {
+        setSharding(newRes, resSharding);
+      }
+    }
+    rewriter.replaceOp(op, newOp.getResults());
     return success();
   }
 
@@ -1759,13 +2075,14 @@ struct PadForDivisibilityPass
     // Sharing the padding cache reference across pattern instances is safe from
     // data races because pattern application within a function is sequential.
     // TODO(b/553579414): remove the pattern for stablehlo.ConstantOp.
-    patterns.add<AllSliceOpPattern, StablehloDotOpPattern<stablehlo::DotOp>,
-                 StablehloDotOpPattern<stablehlo::DotGeneralOp>,
-                 StablehloConvolutionOpPattern, StablehloReduceOpPattern,
-                 AllToAllOpPattern, AllGatherOpPattern, ReduceScatterOpPattern,
-                 ConstantOpPattern<sdy::ConstantOp>,
-                 ConstantOpPattern<stablehlo::ConstantOp>>(
-        typeConverter, &getContext(), paddingCache);
+    patterns
+        .add<AllSliceOpPattern, StablehloDotOpPattern<stablehlo::DotOp>,
+             StablehloDotOpPattern<stablehlo::DotGeneralOp>,
+             StablehloConvolutionOpPattern, StablehloReduceWindowOpPattern,
+             StablehloReduceOpPattern, AllToAllOpPattern, AllGatherOpPattern,
+             ReduceScatterOpPattern, ConstantOpPattern<sdy::ConstantOp>,
+             ConstantOpPattern<stablehlo::ConstantOp>>(
+            typeConverter, &getContext(), paddingCache);
     patterns.add<DynamicSlicePattern<stablehlo::DynamicSliceOp>,
                  DynamicSlicePattern<stablehlo::DynamicUpdateSliceOp>>(
         typeConverter, &getContext());
