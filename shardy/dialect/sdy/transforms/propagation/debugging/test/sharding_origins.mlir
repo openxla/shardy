@@ -810,3 +810,22 @@ func.func @input_already_has_sharding(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32>
   return %2 : tensor<8x8xf32>
 }
 
+// -----
+sdy.mesh @mesh = <["a"=2, "b"=2]>
+
+// CHECK-LABEL: func.func @reshape_three_factors_with_overflow_axes(
+// CHECK-SAME:    %arg0: tensor<2x3x5x7xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"b"}, {?}, {?}, {?}]>,
+// CHECK-SAME:                                sdy.sharding_origins = {b = "self"}})
+// CHECK-SAME:    -> (tensor<2x105xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"b", ?}, {"a"}]>,
+// CHECK-SAME:                           sdy.sharding_origins = {a = "self", b = "input: 0"}}) {
+func.func @reshape_three_factors_with_overflow_axes(
+    %arg0: tensor<2x3x5x7xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"b"}, {?}, {?}, {?}]>})
+    -> (tensor<2x105xf32> {sdy.sharding = #sdy.sharding<@mesh, [{?}, {"a"}]>}) {
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %arg0 {
+  // CHECK-SAME:   sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"b", ?}, {"a", ?}]>]>,
+  // CHECK-SAME:   sdy.sharding_origins = [{a = "output: 0", b = "input: 0"}]} : (tensor<2x3x5x7xf32>) -> tensor<2x105xf32>
+  // CHECK-NEXT: return %[[RESHAPE]] : tensor<2x105xf32>
+  %0 = stablehlo.reshape %arg0 : (tensor<2x3x5x7xf32>) -> tensor<2x105xf32>
+  return %0 : tensor<2x105xf32>
+}
+

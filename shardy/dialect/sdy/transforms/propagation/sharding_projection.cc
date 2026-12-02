@@ -305,7 +305,7 @@ TensorFactorShardings buildTensorFactorShardings(
         // If a previous factor had overflow axes, all subsequent factors should
         // be empty and closed, so that they won't be sharded along any axis.
         factorSharding.isClosed = true;
-        break;
+        continue;
       }
 
       factorSharding.isClosed = isDimClosed;

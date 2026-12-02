@@ -614,6 +614,34 @@ TEST_F(ShardingProjectionBuildTest,
                                    /*isMinorMost*/ true, IsEmpty())));
 }
 
+TEST_F(ShardingProjectionBuildTest,
+       ReshapeNonMinorMostFactorNonDivisibleThreeFactors) {
+  const std::string program = R"mlir(
+    sdy.mesh @mesh = <["a"=2]>
+
+    func.func @main(%arg0: tensor<105xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}]>})
+        -> tensor<3x5x7xf32> {
+      %0 = stablehlo.reshape %arg0 : (tensor<105xf32>) -> tensor<3x5x7xf32>
+      return %0 : tensor<3x5x7xf32>
+    })mlir";
+
+  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(program, &context);
+  ASSERT_TRUE(module);
+  ShardingProjection projection =
+      getShardingProjection<stablehlo::ReshapeOp>(module.get());
+
+  EXPECT_THAT(projection.getOperand(0).factorIndexToSharding,
+              UnorderedElementsAre(
+                  FactorShardingWithOverflowIs(
+                      /*index*/ 0, /*isClosed*/ true, /*isMinorMost*/ false,
+                      /*axisRefs*/ IsEmpty(),
+                      /*overflowAxes*/ ElementsAre(AxisRefIs("a"))),
+                  FactorShardingIs(/*index*/ 1, /*isClosed*/ true,
+                                   /*isMinorMost*/ false, IsEmpty()),
+                  FactorShardingIs(/*index*/ 2, /*isClosed*/ true,
+                                   /*isMinorMost*/ true, IsEmpty())));
+}
+
 TEST_F(ShardingProjectionBuildTest, ReshapeMinorMostFactorSizeOneAxes) {
   const std::string program = R"mlir(
     sdy.mesh @mesh = <["a"=1, "b"=2, "c"=1]>
