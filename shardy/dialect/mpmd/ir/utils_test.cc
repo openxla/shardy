@@ -826,7 +826,119 @@ TEST(SdyGetArgsShardings, ShouldGetShardingsForAllArgs) {
   for (const auto& [i, sharding] :
        llvm::enumerate(fragment.getBlockArgumentEdgeOwnerShardings())) {
     EXPECT_EQ(expected_shardings[i], sharding);
+    EXPECT_EQ(expected_shardings[i],
+              fragment.getBlockArgumentEdgeOwnerSharding(i));
   }
+  for (unsigned i = 0; i < fragment.getNumResults(); ++i) {
+    EXPECT_EQ(fragment.getOpResultEdgeOwnerSharding(i), nullptr);
+  }
+}
+
+TEST(SdyGetSingleEdgeOwnerSharding, ShouldGetSingleArgAndResultShardings) {
+  const std::string kProgram = R"mlir(
+   sdy.mesh @mesh = <["x"=4, "y"=2]>
+   !mesh_tensor_1 = !mpmd.mesh_tensor<"mesh1", tensor<16x10x3xf32>>
+    #topology = #mpmd.topology<<"mesh1" : <["x"=4, "y"=2]>>>
+   func.func public @main(%arg1: !mesh_tensor_1, %arg2: !mesh_tensor_1) -> (!mesh_tensor_1)
+    attributes {topology = #topology} {
+      %0 = mpmd.fragment<mesh="mesh1", origin=["stage1"],
+          in_shardings=[<@mesh, [{"x", ?}, {?}, {?}]>, <@mesh, [{"y", ?}, {?}, {?}]>],
+          out_shardings=[<@mesh, [{"x", ?}, {"y", ?}, {?}]>]> (%arg1, %arg2)
+          (%arg3: tensor<16x10x3xf32>, %arg4: tensor<16x10x3xf32>) {
+       %r = stablehlo.add %arg3, %arg4 : tensor<16x10x3xf32>
+       mpmd.return %r : tensor<16x10x3xf32>
+      } : (!mesh_tensor_1, !mesh_tensor_1) -> !mesh_tensor_1
+      %1 = mpmd.fragment<mesh="mesh1", origin=["stage2"]> (%0) (%arg3: tensor<16x10x3xf32>) {
+       mpmd.return %arg3 : tensor<16x10x3xf32>
+      } : (!mesh_tensor_1) -> !mesh_tensor_1
+      return %1 : !mesh_tensor_1
+  }
+  )mlir";
+
+  MLIRContext context;
+  loadAllRequiredDialects(&context);
+
+  OwningOpRef<ModuleOp> module =
+      parseSourceString<ModuleOp>(kProgram, &context);
+  SDY_CHECK(module);
+  auto main_func = GetMainFunction(*module);
+  SDY_CHECK(main_func);
+
+  auto it = main_func.getOps().begin();
+  FragmentOp fragment_with_shardings = cast<FragmentOp>(*it++);
+  FragmentOp fragment_without_shardings = cast<FragmentOp>(*it);
+
+  sdy::TensorShardingAttr expected_in_0 =
+      sdy::TensorShardingAttr::getFullyOpen(&context, 3, "mesh")
+          .getSharded(0, "x");
+  sdy::TensorShardingAttr expected_in_1 =
+      sdy::TensorShardingAttr::getFullyOpen(&context, 3, "mesh")
+          .getSharded(0, "y");
+  sdy::TensorShardingAttr expected_out_0 =
+      sdy::TensorShardingAttr::getFullyOpen(&context, 3, "mesh")
+          .getSharded(0, "x")
+          .getSharded(1, "y");
+
+  EXPECT_EQ(fragment_with_shardings.getBlockArgumentEdgeOwnerSharding(0),
+            expected_in_0);
+  EXPECT_EQ(fragment_with_shardings.getBlockArgumentEdgeOwnerSharding(1),
+            expected_in_1);
+  EXPECT_EQ(fragment_with_shardings.getOpResultEdgeOwnerSharding(0),
+            expected_out_0);
+
+  EXPECT_EQ(fragment_without_shardings.getBlockArgumentEdgeOwnerSharding(0),
+            nullptr);
+  EXPECT_EQ(fragment_without_shardings.getOpResultEdgeOwnerSharding(0),
+            nullptr);
+}
+
+TEST(SdyGetSingleEdgeOwnerSharding, ShouldGetSingleForOpResultShardings) {
+  const std::string kProgram = R"mlir(
+   sdy.mesh @mesh = <["x"=4, "y"=2]>
+   #topology = #mpmd.topology<<"m1" : <["x"=4, "y"=2]>>>
+   func.func public @main(%arg0: tensor<10xui32>, %arg1: tensor<10xui32>)
+       -> (tensor<10xui32>, tensor<10xui32>)
+    attributes {topology = #topology} {
+      %0:2 = mpmd.for (%arg0, %arg1) {
+          iterations = 4 : ui32,
+          sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x", ?}]>, <@mesh, [{"y", ?}]>]>,
+          unroll_factor = 2 : ui32}
+          (%a0: tensor<10xui32>, %a1: tensor<10xui32>, %index: tensor<ui32>) {
+        mpmd.return %a0, %a1 : tensor<10xui32>, tensor<10xui32>
+      } : tensor<10xui32>, tensor<10xui32>
+      %1:2 = mpmd.for (%0#0, %0#1) {iterations = 4 : ui32, unroll_factor = 2 : ui32}
+          (%a0: tensor<10xui32>, %a1: tensor<10xui32>, %index: tensor<ui32>) {
+        mpmd.return %a0, %a1 : tensor<10xui32>, tensor<10xui32>
+      } : tensor<10xui32>, tensor<10xui32>
+      return %1#0, %1#1 : tensor<10xui32>, tensor<10xui32>
+  }
+  )mlir";
+
+  MLIRContext context;
+  loadAllRequiredDialects(&context);
+
+  OwningOpRef<ModuleOp> module =
+      parseSourceString<ModuleOp>(kProgram, &context);
+  SDY_CHECK(module);
+  auto main_func = GetMainFunction(*module);
+  SDY_CHECK(main_func);
+
+  auto it = main_func.getOps().begin();
+  ForOp for_with_shardings = cast<ForOp>(*it++);
+  ForOp for_without_shardings = cast<ForOp>(*it);
+
+  sdy::TensorShardingAttr expected_0 =
+      sdy::TensorShardingAttr::getFullyOpen(&context, 1, "mesh")
+          .getSharded(0, "x");
+  sdy::TensorShardingAttr expected_1 =
+      sdy::TensorShardingAttr::getFullyOpen(&context, 1, "mesh")
+          .getSharded(0, "y");
+
+  EXPECT_EQ(for_with_shardings.getOpResultEdgeOwnerSharding(0), expected_0);
+  EXPECT_EQ(for_with_shardings.getOpResultEdgeOwnerSharding(1), expected_1);
+
+  EXPECT_EQ(for_without_shardings.getOpResultEdgeOwnerSharding(0), nullptr);
+  EXPECT_EQ(for_without_shardings.getOpResultEdgeOwnerSharding(1), nullptr);
 }
 
 TEST(SdySetArgShardings, ShouldSetShardingsForAllArgs) {

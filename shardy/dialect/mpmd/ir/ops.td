@@ -133,9 +133,10 @@ def FragmentOp : Mpmd_Op<"fragment", [
        RecursiveMemoryEffects, RecursivelySpeculatable, IsolatedFromAbove,
        ParentOneOf<["::mlir::func::FuncOp", "ForOp"]>,
        DeclareOpInterfaceMethods<Sdy_ShardableDataFlowOpInterface,
-       /*methodOverrides=*/["setBlockArgumentEdgeOwnerSharding", "getBlockArgumentEdgeOwnerShardings",
-       "setBlockArgumentEdgeOwnerShardings", "setOpResultEdgeOwnerShardings",
-       "getBlockArgumentEdgeOwners", "getOpResultEdgeOwnerShardings",
+       /*methodOverrides=*/["setBlockArgumentEdgeOwnerSharding", "getBlockArgumentEdgeOwnerSharding",
+       "getBlockArgumentEdgeOwnerShardings", "setBlockArgumentEdgeOwnerShardings",
+       "setOpResultEdgeOwnerShardings", "getBlockArgumentEdgeOwners",
+       "getOpResultEdgeOwnerSharding", "getOpResultEdgeOwnerShardings",
        "getOpResultEdgeOwners", "getEdgeSources", "getEdgeOwnerFromTarget",
        "getEdgeOwnerFromSource", "shouldKeepEdgeOwnerShardingsDivisible"]>]> {
   let summary = "fragment operation";
@@ -503,7 +504,8 @@ def ForOp : Mpmd_Op<"for",
      OpAsmOpInterface,
      LoopLikeOpInterface,
      DeclareOpInterfaceMethods<Sdy_ShardableDataFlowOpInterface,
-     /*methodOverrides=*/ ["getNonEdgeOwnerTargets"]>]> {
+     /*methodOverrides=*/ ["getOpResultEdgeOwnerSharding",
+                           "getNonEdgeOwnerTargets"]>]> {
   let summary = "For operator";
   let description = [{
     Returns the result of executing a body function for a fixed number of

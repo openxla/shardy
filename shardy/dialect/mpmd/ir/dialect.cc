@@ -746,6 +746,15 @@ ParseResult FragmentOp::parse(OpAsmParser& parser, OperationState& result) {
 }
 
 // Overrides of `Sdy_ShardableDataFlowOpInterface` functions.
+sdy::TensorShardingAttr FragmentOp::getBlockArgumentEdgeOwnerSharding(
+    unsigned index) {
+  if (std::optional<sdy::TensorShardingPerValueAttr> in_shardings =
+          getInShardings()) {
+    return in_shardings->getSharding(index);
+  }
+  return nullptr;
+}
+
 SmallVector<sdy::TensorShardingAttr>
 FragmentOp::getBlockArgumentEdgeOwnerShardings() {
   if (std::optional<sdy::TensorShardingPerValueAttr> in_shardings =
@@ -753,6 +762,15 @@ FragmentOp::getBlockArgumentEdgeOwnerShardings() {
     return llvm::to_vector(in_shardings->getShardings());
   }
   return {};
+}
+
+sdy::TensorShardingAttr FragmentOp::getOpResultEdgeOwnerSharding(
+    unsigned index) {
+  if (std::optional<sdy::TensorShardingPerValueAttr> out_shardings =
+          getOutShardings()) {
+    return out_shardings->getSharding(index);
+  }
+  return nullptr;
 }
 
 SmallVector<sdy::TensorShardingAttr>
@@ -1410,6 +1428,14 @@ ForOp ForOp::create(Location loc, ValueRange tensors, uint32_t iterations,
 //===------------------------------------------------------------------===//
 // ShardableDataFlowOpInterface methods
 //===------------------------------------------------------------------===//
+sdy::TensorShardingAttr ForOp::getOpResultEdgeOwnerSharding(unsigned index) {
+  if (sdy::TensorShardingPerValueAttr sharding_per_result =
+          sdy::getShardingPerValue(getOperation())) {
+    return sharding_per_result.getSharding(index);
+  }
+  return nullptr;
+}
+
 ResultRange ForOp::getOpResultEdgeOwners() { return getResults(); }
 
 // Returns a list of sources given an edge `owner`.
