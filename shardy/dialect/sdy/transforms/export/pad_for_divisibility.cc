@@ -418,10 +418,10 @@ Value ensurePaddingWithKind(
 }
 
 // Converts op to its local version by replacing its operands with the already
-// converted operands.
-LogicalResult padGenericOp(Operation* op, ValueRange operands,
-                           const PaddedTypeConverter* typeConverter,
-                           ConversionPatternRewriter& rewriter) {
+// converted operands, and returns the newly created operation.
+FailureOr<Operation*> padGenericOp(Operation* op, ValueRange operands,
+                                   const PaddedTypeConverter* typeConverter,
+                                   ConversionPatternRewriter& rewriter) {
   // Compute padded shapes for results.
   SmallVector<Type> inferredTypes;
   if (auto inferTypeOp = dyn_cast<InferTypeOpInterface>(op)) {
@@ -469,7 +469,7 @@ LogicalResult padGenericOp(Operation* op, ValueRange operands,
   // unregistered in the cache.
 
   rewriter.replaceOp(op, newOp->getResults());
-  return success();
+  return newOp;
 }
 
 // Slices/trims `res` back to its original sizes on `trimDims`.
@@ -1685,6 +1685,7 @@ class StablehloScatterOpPattern
     SmallVector<Value> values(adaptor.getOperands());
     Value& scatterIndices = values[op.getInputs().size()];
     RankedTensorType origType = op.getScatterIndices().getType();
+    bool clearSorted = false;
     if (origType != scatterIndices.getType() && origType.getNumElements() > 0) {
       Type elemType = origType.getElementType();
       if (elemType.isUnsignedInteger()) {
@@ -1706,8 +1707,20 @@ class StablehloScatterOpPattern
       auto oobConstant = stablehlo::ConstantOp::create(b, op.getLoc(), oobAttr);
       scatterIndices = ensurePaddingWithValue(op.getLoc(), scatterIndices,
                                               origType, oobConstant, b);
+      // Sentinel padding violates StableHLO sortedness and breaks adjacent
+      // duplicate index coalescing.
+      clearSorted = op.getIndicesAreSorted();
     }
-    return padGenericOp(op, values, converter, b);
+    FailureOr<Operation*> paddedOp = padGenericOp(op, values, converter, b);
+    if (failed(paddedOp)) {
+      return failure();
+    }
+    if (clearSorted) {
+      b.modifyOpInPlace(*paddedOp, [&]() {
+        cast<stablehlo::ScatterOp>(*paddedOp).setIndicesAreSorted(false);
+      });
+    }
+    return success();
   }
 };
 
