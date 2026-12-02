@@ -178,17 +178,6 @@ RankedTensorType getDivisiblePaddedType(RankedTensorType globalType,
                                         TensorShardingAttr outSharding,
                                         MeshAttr mesh);
 
-// Returns the FlatSymbolRefAttr for meshOrRef if it is already a symbol
-// reference, finds a matching existing MeshOp for an inlined MeshAttr, or
-// creates a new MeshOp in the module.
-FlatSymbolRefAttr getOrCreateMeshSymbol(Location loc, ModuleOp module,
-                                        Attribute meshOrRef,
-                                        SymbolTable& symbolTable);
-
-// Same as above, retrieving location and parent ModuleOp from `op`.
-FlatSymbolRefAttr getOrCreateMeshSymbol(Operation* op, Attribute meshOrRef,
-                                        SymbolTable& symbolTable);
-
 // Converts an SDY AxisRefAttr to a StableHLO AxisRefAttr.
 mlir::stablehlo::AxisRefAttr convertAxisRefAttr(AxisRefAttr sdyAxisRef);
 // Information about an independent contiguous group of dimensions in a reshape

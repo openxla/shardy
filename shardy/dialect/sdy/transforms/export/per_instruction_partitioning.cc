@@ -50,8 +50,9 @@ limitations under the License.
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
+#include "shardy/dialect/sdy/transforms/common/sharding_walker.h"
 #include "shardy/dialect/sdy/transforms/export/partitioner_pipeline.h"
-#include "shardy/dialect/sdy/transforms/export/passes.h"
+#include "shardy/dialect/sdy/transforms/export/passes.h"  // IWYU pragma: keep
 #include "shardy/dialect/sdy/transforms/export/utils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -251,27 +252,89 @@ struct InstructionShardingInfo {
   llvm::DenseSet<StringRef> manualAxesSet;
 };
 
-// Returns the common mesh attribute or symbol reference attached to any
-// live-in value or result of the operation.
-Attribute getTargetMeshOrRef(ArrayRef<Value> liveInValues, Operation* op,
-                             const SymbolTable& symbolTable) {
+// Emits an op error and returns failure if sharding uses an inlined MeshAttr
+// instead of a mesh symbol reference.
+LogicalResult rejectIfInlinedMesh(Operation* op, TensorShardingAttr sharding) {
+  if (sharding && isa<MeshAttr>(sharding.getMeshOrRef())) {
+    op->emitOpError("unexpected inlined mesh ")
+        << sharding.getMeshOrRef()
+        << "; run -sdy-lift-inlined-meshes before export";
+    return failure();
+  }
+  return success();
+}
+
+// Emits op errors and returns failure if any op in rootOp (including nested
+// regions) uses an inlined MeshAttr instead of a mesh symbol reference.
+LogicalResult rejectInlinedMeshesInSubtree(Operation* rootOp) {
+  if (auto funcOp = dyn_cast<func::FuncOp>(rootOp);
+      funcOp && funcOp.isDeclaration()) {
+    for (unsigned i = 0, e = funcOp.getNumArguments(); i < e; ++i) {
+      if (failed(rejectIfInlinedMesh(
+              funcOp,
+              funcOp.getArgAttrOfType<TensorShardingAttr>(i, kShardingAttr)))) {
+        return failure();
+      }
+    }
+    for (unsigned i = 0, e = funcOp.getNumResults(); i < e; ++i) {
+      if (failed(
+              rejectIfInlinedMesh(funcOp, getFuncResultSharding(funcOp, i)))) {
+        return failure();
+      }
+    }
+    return success();
+  }
+  bool hasInlinedMesh = false;
+  Operation* currentOp = nullptr;
+  Operation* lastFailedOp = nullptr;
+  walkShardings(
+      rootOp,
+      [&](TensorShardingAttr sharding) {
+        if (currentOp != lastFailedOp &&
+            failed(rejectIfInlinedMesh(currentOp, sharding))) {
+          lastFailedOp = currentOp;
+          hasInlinedMesh = true;
+        }
+      },
+      [&](Operation* visitedOp) { currentOp = visitedOp; });
+  return failure(hasInlinedMesh);
+}
+
+// Returns the common mesh symbol reference attached to any live-in value or
+// result of the operation, or nullptr if there is no common mesh or an
+// unexpected inlined mesh is encountered.
+FlatSymbolRefAttr getTargetMeshSym(ArrayRef<Value> liveInValues, Operation* op,
+                                   const SymbolTable& symbolTable) {
+  auto collectShardings =
+      [&](ValueRange values,
+          SmallVectorImpl<TensorShardingAttr>& shardings) -> LogicalResult {
+    shardings.reserve(values.size());
+    for (Value val : values) {
+      TensorShardingAttr sharding = getSharding(val);
+      if (failed(rejectIfInlinedMesh(op, sharding))) {
+        return failure();
+      }
+      shardings.push_back(sharding);
+    }
+    return success();
+  };
+
   SmallVector<TensorShardingAttr> inShardings;
-  for (Value val : liveInValues) {
-    inShardings.push_back(getSharding(val));
-  }
   SmallVector<TensorShardingAttr> outShardings;
-  for (Value val : op->getResults()) {
-    outShardings.push_back(getSharding(val));
+  if (failed(collectShardings(liveInValues, inShardings)) ||
+      failed(collectShardings(op->getResults(), outShardings))) {
+    return nullptr;
   }
-  return getCommonMeshOrRef(inShardings, outShardings, symbolTable);
+  Attribute meshOrRef =
+      getCommonMeshOrRef(inShardings, outShardings, symbolTable);
+  return cast_or_null<FlatSymbolRefAttr>(meshOrRef);
 }
 
 // Collects live-in and result shardings (defaulting to fully replicated if
 // missing) and all unique manual axes used across the instruction.
-InstructionShardingInfo getInstructionShardingInfo(Operation* op,
-                                                   ArrayRef<Value> liveInValues,
-                                                   FlatSymbolRefAttr meshSym,
-                                                   Attribute targetMesh) {
+InstructionShardingInfo getInstructionShardingInfo(
+    Operation* op, ArrayRef<Value> liveInValues,
+    FlatSymbolRefAttr targetMeshSym, const SymbolTable& symbolTable) {
   MLIRContext* ctx = op->getContext();
   InstructionShardingInfo info;
 
@@ -279,15 +342,8 @@ InstructionShardingInfo getInstructionShardingInfo(Operation* op,
     SmallVector<TensorShardingAttr> shardings;
     shardings.reserve(values.size());
     for (Value val : values) {
-      TensorShardingAttr sharding =
-          getOrCreateSharding(val, targetMesh, /*closedIfMissing=*/true);
-      if (meshSym && isa<MeshAttr>(sharding.getMeshOrRef())) {
-        sharding = TensorShardingAttr::get(
-            ctx, targetMesh, sharding.getDimShardings(),
-            sharding.getReplicatedAxes(), sharding.getUnreducedAxes(),
-            sharding.getReductionOp());
-      }
-      shardings.push_back(sharding);
+      shardings.push_back(
+          getOrCreateSharding(val, targetMeshSym, /*closedIfMissing=*/true));
     }
     return shardings;
   };
@@ -295,7 +351,7 @@ InstructionShardingInfo getInstructionShardingInfo(Operation* op,
   info.inShardings = getShardings(liveInValues);
   info.outShardings = getShardings(op->getResults());
 
-  MeshAttr meshAttr = getMeshOrLookup(op, targetMesh);
+  MeshAttr meshAttr = getMeshAttr(symbolTable, targetMeshSym);
 
   if (meshAttr) {
     for (MeshAxisAttr axis : meshAttr.getAxes()) {
@@ -478,15 +534,12 @@ SmallVector<Value> padIndivisibleLiveInValues(
 
 // Outlines the target instruction and its mesh/callee dependencies into an
 // ephemeral module containing a single private func::FuncOp.
-LogicalResult outlineInstruction(Operation* op,
-                                 const llvm::SetVector<Value>& implicitCaptures,
-                                 ArrayRef<func::FuncOp> callees,
-                                 const InstructionShardingInfo& shardingInfo,
-                                 ArrayRef<Type> paddedArgTypes,
-                                 ArrayRef<Type> paddedResultTypes,
-                                 OwningOpRef<ModuleOp>& tempModule,
-                                 func::FuncOp& outlinedFunc,
-                                 sdy::AllReduceOp trailingAllReduce = nullptr) {
+LogicalResult outlineInstruction(
+    Operation* op, const llvm::SetVector<Value>& implicitCaptures,
+    ArrayRef<func::FuncOp> callees, const InstructionShardingInfo& shardingInfo,
+    ArrayRef<Type> paddedArgTypes, ArrayRef<Type> paddedResultTypes,
+    OwningOpRef<ModuleOp>& tempModule, func::FuncOp& outlinedFunc,
+    sdy::AllReduceOp trailingAllReduce = nullptr) {
   MLIRContext* ctx = op->getContext();
   tempModule = ModuleOp::create(op->getLoc());
   IRRewriter tempRewriter(ctx);
@@ -867,18 +920,27 @@ struct PerInstructionPartitioningPass
     SmallVector<func::FuncOp> callees;
     collectTransitiveCallees(op, symbolTable, callees);
 
-    Attribute meshOrRef = getTargetMeshOrRef(liveInValues, op, symbolTable);
-    if (!meshOrRef) {
+    FlatSymbolRefAttr targetMeshSym =
+        getTargetMeshSym(liveInValues, op, symbolTable);
+    if (!targetMeshSym) {
       return false;
     }
 
-    FlatSymbolRefAttr meshSym =
-        getOrCreateMeshSymbol(op, meshOrRef, symbolTable);
-    Attribute targetMesh = meshSym ? Attribute(meshSym) : meshOrRef;
-
     sdy::AllReduceOp trailingAllReduce = getTrailingConvAllReduce(op);
-    InstructionShardingInfo shardingInfo =
-        getInstructionShardingInfo(op, liveInValues, meshSym, targetMesh);
+    if (trailingAllReduce &&
+        failed(rejectIfInlinedMesh(trailingAllReduce,
+                                   trailingAllReduce.getOutSharding()))) {
+      return false;
+    }
+    if (((op->getNumRegions() > 0 || op->getNumResults() == 0) &&
+         failed(rejectInlinedMeshesInSubtree(op))) ||
+        llvm::any_of(callees, [&](func::FuncOp callee) {
+          return failed(rejectInlinedMeshesInSubtree(callee));
+        })) {
+      return false;
+    }
+    InstructionShardingInfo shardingInfo = getInstructionShardingInfo(
+        op, liveInValues, targetMeshSym, symbolTable);
     if (trailingAllReduce) {
       shardingInfo.outShardings = {trailingAllReduce.getOutSharding()};
     }
