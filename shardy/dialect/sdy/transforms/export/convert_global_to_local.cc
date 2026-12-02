@@ -2565,12 +2565,13 @@ class StablehloReduceOpPattern
         !doesOpIntroducePartialResult(op, reductionAxes, "reduce", converter)) {
       auto localReduceOp = cast<stablehlo::ReduceOp>(
           createLocalGenericOp(op, adaptor.getOperands(), converter, rewriter));
+      Operation* finalOp = nullptr;
       if (op.getNumResults() == 1) {
         ValueRange results = createAllReduceForUnreducedAxes(
             op.getLoc(), localReduceOp.getResults(), localReduceOp.getBody(),
             reductionAxes, mesh, meshOrRef, enableRGV3, conversionState,
             rewriter);
-        rewriter.replaceOp(op, results);
+        finalOp = results.front().getDefiningOp();
       } else {
         // Stablehlo.all_reduce requires a 2-parameter reduction region and
         // does not support a variadic 2*N-parameter reduction computation.
@@ -2615,8 +2616,14 @@ class StablehloReduceOpPattern
         rewriter.cloneRegionBefore(localReduceOp.getBody(),
                                    finalReduceOp.getBody(),
                                    finalReduceOp.getBody().end());
-        rewriter.replaceOp(op, finalReduceOp.getResults());
+        finalOp = finalReduceOp;
       }
+      constexpr StringRef kFrontendAttributesAttr = "mhlo.frontend_attributes";
+      if (Attribute frontendAttrs =
+              op->getDiscardableAttr(kFrontendAttributesAttr)) {
+        finalOp->setDiscardableAttr(kFrontendAttributesAttr, frontendAttrs);
+      }
+      rewriter.replaceOp(op, finalOp->getResults());
       conversionState.removeToConvertOp(op);
       return success();
     }
