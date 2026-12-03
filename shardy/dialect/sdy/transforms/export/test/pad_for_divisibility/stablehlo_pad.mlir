@@ -356,3 +356,28 @@ func.func @small_padded_dim_with_large_unpadded_dim_stays_i32(%arg0: tensor<8x21
   %1 = stablehlo.reduce(%0 init: %cst) applies stablehlo.add across dimensions = [0] {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_4, [{}]>]>} : (tensor<7x2147483650xf32>, tensor<f32>) -> tensor<2147483650xf32>
   return %1 : tensor<2147483650xf32>
 }
+
+// CHECK-LABEL: func @extend_padding_preserves_frontend_attrs
+// CHECK-SAME:    (%[[ARG0:.*]]: tensor<4x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_4, [{"x"}, {}]>}) -> (tensor<7x8xbf16>, tensor<7x8xbf16>, tensor<7x8xbf16>) {
+// CHECK-NEXT:    %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<bf16>
+// CHECK-NEXT:    %[[PAD0:.*]] = stablehlo.pad %[[ARG0]], %[[CST]], low = [0, 0], high = [4, 0], interior = [0, 0] {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_4, [{"x"}, {}]>]>} : (tensor<4x8xbf16>, tensor<bf16>) -> tensor<8x8xbf16>
+// CHECK-NEXT:    %[[PAD1:.*]] = stablehlo.pad %[[ARG0]], %[[CST]], low = [0, 0], high = [4, 0], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4, [{"x"}, {}]>]>} : (tensor<4x8xbf16>, tensor<bf16>) -> tensor<8x8xbf16>
+// CHECK-NEXT:    %[[PAD2:.*]] = stablehlo.pad %[[ARG0]], %[[CST]], low = [0, 0], high = [4, 0], interior = [0, 0] {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_4, [{"x"}, {}]>]>} : (tensor<4x8xbf16>, tensor<bf16>) -> tensor<8x8xbf16>
+// CHECK-NEXT:    %[[AG0:.*]] = sdy.all_gather [{"x"}, {}] %[[PAD0]] out_sharding=<@mesh_4, [{}, {}]> : tensor<8x8xbf16>
+// CHECK-NEXT:    %[[TRIM0:.*]] = stablehlo.slice %[[AG0]] [0:7, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4, [{}, {}]>]>} : (tensor<8x8xbf16>) -> tensor<7x8xbf16>
+// CHECK-NEXT:    %[[AG1:.*]] = sdy.all_gather [{"x"}, {}] %[[PAD1]] out_sharding=<@mesh_4, [{}, {}]> : tensor<8x8xbf16>
+// CHECK-NEXT:    %[[TRIM1:.*]] = stablehlo.slice %[[AG1]] [0:7, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4, [{}, {}]>]>} : (tensor<8x8xbf16>) -> tensor<7x8xbf16>
+// CHECK-NEXT:    %[[AG2:.*]] = sdy.all_gather [{"x"}, {}] %[[PAD2]] out_sharding=<@mesh_4, [{}, {}]> : tensor<8x8xbf16>
+// CHECK-NEXT:    %[[TRIM2:.*]] = stablehlo.slice %[[AG2]] [0:7, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4, [{}, {}]>]>} : (tensor<8x8xbf16>) -> tensor<7x8xbf16>
+// CHECK-NEXT:    return %[[TRIM0]], %[[TRIM1]], %[[TRIM2]] : tensor<7x8xbf16>, tensor<7x8xbf16>, tensor<7x8xbf16>
+// CHECK-NEXT:  }
+func.func @extend_padding_preserves_frontend_attrs(%arg0: tensor<4x8xbf16> {sdy.sharding = #sdy.sharding<@mesh_4, [{"x"}, {}]>}) -> (tensor<7x8xbf16>, tensor<7x8xbf16>, tensor<7x8xbf16>) {
+  %cst = stablehlo.constant dense<0.000000e+00> : tensor<bf16>
+  %0 = stablehlo.pad %arg0, %cst, low = [0, 0], high = [3, 0], interior = [0, 0] {mhlo.frontend_attributes = {allow_excess_precision = "false", kernel_window_bounds = "2,1", output_window_bounds = "1,1"}, sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_4, [{"x"}, {}]>]>} : (tensor<4x8xbf16>, tensor<bf16>) -> tensor<7x8xbf16>
+  %1 = stablehlo.pad %arg0, %cst, low = [0, 0], high = [3, 0], interior = [0, 0] {mhlo.frontend_attributes = {output_window_bounds = "1,1"}, sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_4, [{"x"}, {}]>]>} : (tensor<4x8xbf16>, tensor<bf16>) -> tensor<7x8xbf16>
+  %2 = stablehlo.pad %arg0, %cst, low = [0, 0], high = [3, 0], interior = [0, 0] {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_4, [{"x"}, {}]>]>} : (tensor<4x8xbf16>, tensor<bf16>) -> tensor<7x8xbf16>
+  %3 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh_4, [{}, {}]> : tensor<7x8xbf16>
+  %4 = sdy.all_gather [{"x"}, {}] %1 out_sharding=<@mesh_4, [{}, {}]> : tensor<7x8xbf16>
+  %5 = sdy.all_gather [{"x"}, {}] %2 out_sharding=<@mesh_4, [{}, {}]> : tensor<7x8xbf16>
+  return %3, %4, %5 : tensor<7x8xbf16>, tensor<7x8xbf16>, tensor<7x8xbf16>
+}
