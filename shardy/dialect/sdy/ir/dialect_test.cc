@@ -18,9 +18,12 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "mlir/Support/LLVM.h"
 #include "shardy/dialect/sdy/ir/testing_utils.h"
 #include <gmock/gmock.h>
@@ -31,6 +34,7 @@ namespace sdy {
 
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 
 class DialectTest : public ShardyTestBase {
@@ -947,6 +951,66 @@ TEST_F(DialectTest, TensorShardingAttrIsFullyReplicatedAndOpen) {
                    .isFullyReplicatedAndOpen());
 }
 
+TEST_F(DialectTest, ManualComputationEdgeOwnerShardingEmptyMeshAndAxes) {
+  OpBuilder builder(&context);
+  Location loc = builder.getUnknownLoc();
+  OwningOpRef<ModuleOp> module = ModuleOp::create(loc);
+  builder.setInsertionPointToEnd(module->getBody());
+  MeshOp::create(builder, loc, "empty_mesh", createMesh({}));
+  MeshOp::create(builder, loc, "mesh", createMesh({{"x", 4}, {"y", 2}}));
+
+  auto globalType = RankedTensorType::get({8, 4}, builder.getF32Type());
+  auto localType = RankedTensorType::get({4, 4}, builder.getF32Type());
+  auto c0 = ConstantOp::create(builder, loc,
+                               DenseElementsAttr::get(globalType, 0.0f));
+  auto c1 = ConstantOp::create(builder, loc,
+                               DenseElementsAttr::get(globalType, 1.0f));
+
+  TensorShardingAttr emptyMeshSharding = TensorShardingAttr::get(
+      &context, "empty_mesh", {createDimSharding({}), createDimSharding({})},
+      /*replicatedAxes=*/{}, /*unreducedAxes=*/{});
+  TensorShardingAttr subAxisInSharding =
+      createTensorSharding({createDimSharding({createAxis("x")}),
+                            createDimSharding({createAxis("y")})});
+  TensorShardingAttr outSharding =
+      createTensorSharding({createDimSharding({createSubAxis("x", 1, 2)}),
+                            createDimSharding({createAxis("y")})});
+
+  auto manualOp = ManualComputationOp::create(
+      builder, loc, TypeRange{globalType, globalType},
+      ValueRange{c0.getResult(), c1.getResult()},
+      ArrayRef<TensorShardingAttr>{emptyMeshSharding, subAxisInSharding},
+      ArrayRef<TensorShardingAttr>{emptyMeshSharding, outSharding},
+      ArrayRef<AxisRefAttr>{createSubAxis("x", 1, 2)});
+  Block* body = builder.createBlock(&manualOp.getBody(), {},
+                                    {globalType, localType}, {loc, loc});
+  builder.setInsertionPointToEnd(body);
+  ReturnOp::create(builder, loc, body->getArguments());
+
+  TensorShardingAttr expectedSubAxisSharding =
+      createTensorSharding({createDimSharding({createSubAxis("x", 2, 2)}),
+                            createDimSharding({createAxis("y")})});
+
+  auto interface = cast<ShardableDataFlowOpInterface>(*manualOp);
+  EXPECT_THAT(interface.getBlockArgumentEdgeOwnerShardings(),
+              ElementsAre(emptyMeshSharding, expectedSubAxisSharding));
+  EXPECT_EQ(interface.getBlockArgumentEdgeOwnerSharding(0), emptyMeshSharding);
+  EXPECT_EQ(interface.getBlockArgumentEdgeOwnerSharding(1),
+            expectedSubAxisSharding);
+
+  // Without manual axes, in shardings are returned as is.
+  builder.setInsertionPointToEnd(module->getBody());
+  auto noManualAxesOp = ManualComputationOp::create(
+      builder, loc, TypeRange{globalType}, ValueRange{c1.getResult()},
+      ArrayRef<TensorShardingAttr>{subAxisInSharding},
+      ArrayRef<TensorShardingAttr>{subAxisInSharding}, ArrayRef<AxisRefAttr>{});
+  auto noManualAxesInterface =
+      cast<ShardableDataFlowOpInterface>(*noManualAxesOp);
+  EXPECT_EQ(noManualAxesInterface.getBlockArgumentEdgeOwnerSharding(0),
+            subAxisInSharding);
+  EXPECT_THAT(noManualAxesInterface.getBlockArgumentEdgeOwnerShardings(),
+              ElementsAre(subAxisInSharding));
+}
 }  // namespace
 
 }  // namespace sdy

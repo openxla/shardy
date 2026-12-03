@@ -1326,7 +1326,7 @@ TensorShardingAttr ManualComputationOp::getBlockArgumentEdgeOwnerSharding(
     unsigned index) {
   TensorShardingAttr sharding = getInSharding(index);
   ArrayRef<AxisRefAttr> manualAxes = getManualAxes();
-  if (manualAxes.empty()) {
+  if (manualAxes.empty() || sharding.emptyAxes()) {
     return sharding;
   }
   return eraseManualAxes(sharding, manualAxes, sharding.getMesh(*this));
@@ -1341,6 +1341,10 @@ ManualComputationOp::getBlockArgumentEdgeOwnerShardings() {
   shardings.reserve(getInShardings().size());
   MeshAttr mesh;
   for (TensorShardingAttr sharding : getInShardings().getShardings()) {
+    if (sharding.emptyAxes()) {
+      shardings.push_back(sharding);
+      continue;
+    }
     if (!mesh) {
       mesh = sharding.getMesh(*this);
     }
