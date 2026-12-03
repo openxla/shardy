@@ -895,7 +895,8 @@ TEST_F(ExportUtilsTest, GlobalReplicatedShardingHelpers) {
   EXPECT_FALSE(isReplicatedOnGlobalMesh(nullptr, globalMeshOp));
   EXPECT_FALSE(isReplicatedOnGlobalMesh(globalRepl, nullptr));
   EXPECT_TRUE(isReplicatedOnGlobalMesh(globalRepl, globalMeshOp));
-  EXPECT_TRUE(isReplicatedOnGlobalMesh(
+  // Inlined MeshAttr is not treated as a symbol reference to globalMeshOp.
+  EXPECT_FALSE(isReplicatedOnGlobalMesh(
       TensorShardingAttr::getFullyReplicated(&context, /*rank=*/2, globalMesh,
                                              /*isClosed=*/true),
       globalMeshOp));

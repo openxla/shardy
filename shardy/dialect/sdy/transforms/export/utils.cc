@@ -341,11 +341,8 @@ bool isReplicatedOnGlobalMesh(TensorShardingAttr sharding,
       !isFullyReplicatedWithoutUnreducedAxes(sharding)) {
     return false;
   }
-  Attribute meshOrRef = sharding.getMeshOrRef();
-  if (auto symRef = dyn_cast<FlatSymbolRefAttr>(meshOrRef)) {
-    return symRef.getValue() == globalMeshOp.getName();
-  }
-  return meshOrRef == globalMeshOp.getMesh();
+  auto symRef = dyn_cast<FlatSymbolRefAttr>(sharding.getMeshOrRef());
+  return symRef && symRef.getValue() == globalMeshOp.getName();
 }
 
 int64_t getShardIndex(int64_t deviceId, MeshAttr mesh,

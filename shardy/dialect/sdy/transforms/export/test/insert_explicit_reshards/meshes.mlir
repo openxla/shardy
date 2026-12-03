@@ -6,6 +6,8 @@ sdy.mesh @mesh_xy = <["x"=2, "y"=3]>
 sdy.mesh @mesh_iota = <["x"=3, "y"=2]>
 sdy.mesh @mesh_iota_dup = <["x"=3, "y"=2]>
 sdy.mesh @mesh_non_iota = <["x"=3, "y"=2], device_ids=[5, 4, 3, 2, 1, 0]>
+sdy.mesh @mesh_ab = <["a"=2, "b"=2]>
+sdy.mesh @mesh_ab_2x4 = <["a"=2, "b"=4]>
 sdy.mesh @empty_mesh = <[]>
 
 
@@ -345,40 +347,27 @@ func.func @reshard_cross_mesh_replicated_preserved(%arg0: tensor<24xf32> {sdy.sh
   return %0 : tensor<24xf32>
 }
 
-// CHECK-LABEL: func @reshard_cross_mesh_inlined_mesh_attrs
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2, "y"=2]>, [{"x"}]>})
-func.func @reshard_cross_mesh_inlined_mesh_attrs(
-    %arg0: tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2, "y"=2]>, [{"x"}]>})
-    -> (tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["a"=2, "b"=2]>, [{"a"}]>}) {
-  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[ARG0]] <mesh<["x"=2, "y"=2]>, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[R0]] <mesh<["a"=2, "b"=2]>, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R2:.*]] = sdy.reshard %[[R1]] <mesh<["a"=2, "b"=2]>, [{"a"}]> : tensor<24xf32>
+// CHECK-LABEL: func @reshard_cross_mesh_sharded
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+func.func @reshard_cross_mesh_sharded(
+    %arg0: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+    -> (tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_ab, [{"a"}]>}) {
+  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}]> : tensor<24xf32>
+  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[R0]] <@mesh_ab, [{}]> : tensor<24xf32>
+  // CHECK-NEXT: %[[R2:.*]] = sdy.reshard %[[R1]] <@mesh_ab, [{"a"}]> : tensor<24xf32>
   // CHECK-NEXT: return %[[R2]] : tensor<24xf32>
-  %0 = sdy.reshard %arg0 <mesh<["a"=2, "b"=2]>, [{"a"}]> : tensor<24xf32>
+  %0 = sdy.reshard %arg0 <@mesh_ab, [{"a"}]> : tensor<24xf32>
   return %0 : tensor<24xf32>
 }
 
-// CHECK-LABEL: func @reshard_cross_mesh_inlined_to_symbol_unreduced
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2, "y"=2]>, [{"x"}]>})
-func.func @reshard_cross_mesh_inlined_to_symbol_unreduced(
-    %arg0: tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2, "y"=2]>, [{"x"}]>})
-    -> (tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_xt, [{}], unreduced={"t"}>}) {
-  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[ARG0]] <mesh<["x"=2, "y"=2]>, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[R0]] <@mesh_xt, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R2U:.*]] = sdy.replicated_to_unreduced {"t"} %[[R1]] out_sharding=<@mesh_xt, [{}], unreduced={"t"}> : tensor<24xf32>
-  // CHECK-NEXT: return %[[R2U]] : tensor<24xf32>
-  %0 = sdy.reshard %arg0 <@mesh_xt, [{}], unreduced={"t"}> : tensor<24xf32>
-  return %0 : tensor<24xf32>
-}
-
-// CHECK-LABEL: func @add_inlined_operand_to_symbol_mesh
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<mesh<["a"=2, "b"=4]>, [{"a"}, {}]>},
+// CHECK-LABEL: func @add_cross_mesh_operand_to_result_mesh
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_ab_2x4, [{"a"}, {}]>},
 // CHECK-SAME:  %[[ARG1:.*]]: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
-func.func @add_inlined_operand_to_symbol_mesh(
-    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<mesh<["a"=2, "b"=4]>, [{"a"}, {}]>},
+func.func @add_cross_mesh_operand_to_result_mesh(
+    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_ab_2x4, [{"a"}, {}]>},
     %arg1: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
     -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
-  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[ARG0]] <mesh<["a"=2, "b"=4]>, [{}, {}]> : tensor<8x8xf32>
+  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[ARG0]] <@mesh_ab_2x4, [{}, {}]> : tensor<8x8xf32>
   // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[R0]] <@mesh, [{}, {}]> : tensor<8x8xf32>
   // CHECK-NEXT: %[[R2:.*]] = sdy.reshard %[[R1]] <@mesh, [{"x"}, {}]> : tensor<8x8xf32>
   // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[R2]], %[[ARG1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : tensor<8x8xf32>
@@ -387,14 +376,14 @@ func.func @add_inlined_operand_to_symbol_mesh(
   return %0 : tensor<8x8xf32>
 }
 
-// CHECK-LABEL: func @func_return_cross_mesh_inlined_attrs
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2, "y"=2]>, [{"x"}]>})
-func.func @func_return_cross_mesh_inlined_attrs(
-    %arg0: tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2, "y"=2]>, [{"x"}]>})
-    -> (tensor<24xf32> {sdy.sharding = #sdy.sharding<mesh<["a"=2, "b"=2]>, [{"a"}]>}) {
-  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[ARG0]] <mesh<["x"=2, "y"=2]>, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[R0]] <mesh<["a"=2, "b"=2]>, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R2:.*]] = sdy.reshard %[[R1]] <mesh<["a"=2, "b"=2]>, [{"a"}]> : tensor<24xf32>
+// CHECK-LABEL: func @func_return_cross_mesh_sharded
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+func.func @func_return_cross_mesh_sharded(
+    %arg0: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+    -> (tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_ab, [{"a"}]>}) {
+  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}]> : tensor<24xf32>
+  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[R0]] <@mesh_ab, [{}]> : tensor<24xf32>
+  // CHECK-NEXT: %[[R2:.*]] = sdy.reshard %[[R1]] <@mesh_ab, [{"a"}]> : tensor<24xf32>
   // CHECK-NEXT: return %[[R2]] : tensor<24xf32>
   return %arg0 : tensor<24xf32>
 }
@@ -602,14 +591,14 @@ func.func @func_return_same_axes_diff_device_ids_matching_unreduced_max(
   return %arg0 : tensor<6x12xf32>
 }
 
-// Mixing a non-iota symbol mesh and an iota inlined mesh with the same axes
-// falls back cleanly to the symbol mesh without crashing in getMesh.
-// CHECK-LABEL: func @add_non_iota_and_inlined_iota_same_axes
+// Mixing a non-iota symbol mesh majority and an iota symbol mesh with the same
+// axes votes for the majority symbol mesh in getMostCommonMesh.
+// CHECK-LABEL: func @add_non_iota_majority_and_iota_same_axes
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"x"}, {}]>},
-// CHECK-SAME:  %[[ARG1:.*]]: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=3, "y"=2]>, [{"x"}, {}]>})
-func.func @add_non_iota_and_inlined_iota_same_axes(
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}]>})
+func.func @add_non_iota_majority_and_iota_same_axes(
     %arg0: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"x"}, {}]>},
-    %arg1: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=3, "y"=2]>, [{"x"}, {}]>})
+    %arg1: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}]>})
     -> (tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"x"}, {}]>}) {
   // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[ARG1]] <@mesh_non_iota, [{"x"}, {}]> : tensor<6x12xf32>
   // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[ARG0]], %[[RESHARD]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{"x"}, {}]>]>} : tensor<6x12xf32>

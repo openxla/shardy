@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <tuple>
@@ -28,8 +29,8 @@ limitations under the License.
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
@@ -144,22 +145,23 @@ void insertExplicitReshardsOnResult(
 // Returns false for unannotated (null) shardings. When 'enableFullVersion' is
 // true, returns false for non-RankedTensorType values (such as tokens) and
 // true for any tensor mesh reference other than the symbol of 'meshOp'
-// (including fully replicated and inlined meshes) so the op stays on a single
-// mesh; any communication-free cross-mesh optimization belongs downstream in
-// collective lowering. Otherwise skips replicated shardings without unreduced
-// axes and only checks device_ids inequality.
+// (including fully replicated shardings on other meshes) so the op stays on a
+// single mesh; any communication-free cross-mesh optimization belongs
+// downstream in collective lowering. Otherwise skips replicated shardings
+// without unreduced axes and only checks device_ids inequality.
 bool shouldReshardToCommonMesh(Type type, TensorShardingAttr sharding,
                                MeshOp meshOp, const SymbolTable& symbolTable,
                                const bool enableFullVersion) {
   if (!sharding) {
     return false;
   }
+  SDY_CHECK(!isa<MeshAttr>(sharding.getMeshOrRef()))
+      << "unexpected inlined mesh in export; run -sdy-lift-inlined-meshes";
   if (enableFullVersion) {
     if (!isa<RankedTensorType>(type)) {
       return false;
     }
-    auto meshRef = dyn_cast<FlatSymbolRefAttr>(sharding.getMeshOrRef());
-    return !meshRef || meshRef.getValue() != meshOp.getName();
+    return sharding.getMeshName() != meshOp.getName();
   }
   // TODO(enver): Detect cases where two meshes are indeed equivalent when
   // device orders are different only on replicated axes, for example:
@@ -884,10 +886,10 @@ MeshOp getMeshOpOrDefault(TensorShardingAttr sharding,
   if (!sharding) {
     return defaultMesh;
   }
-  if (auto meshRef = dyn_cast<FlatSymbolRefAttr>(sharding.getMeshOrRef())) {
-    if (MeshOp meshOp = getMeshOp(symbolTable, meshRef.getValue())) {
-      return meshOp;
-    }
+  SDY_CHECK(!isa<MeshAttr>(sharding.getMeshOrRef()))
+      << "unexpected inlined mesh in export; run -sdy-lift-inlined-meshes";
+  if (MeshOp meshOp = getMeshOp(symbolTable, sharding.getMeshName())) {
+    return meshOp;
   }
   return defaultMesh;
 }

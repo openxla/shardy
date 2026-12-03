@@ -31,8 +31,8 @@ limitations under the License.
 namespace mlir {
 namespace sdy {
 
-// Returns the MeshOp associated with `sharding`, or `defaultMesh` if sharding
-// is null or has no valid mesh symbol.
+// Returns the MeshOp associated with sharding, or defaultMesh if sharding is
+// null or references an unknown mesh symbol.
 MeshOp getMeshOpOrDefault(TensorShardingAttr sharding,
                           const SymbolTable& symbolTable, MeshOp defaultMesh);
 

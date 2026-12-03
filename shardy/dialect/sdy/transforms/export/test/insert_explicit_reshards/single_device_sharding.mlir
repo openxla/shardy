@@ -2,6 +2,7 @@
 
 sdy.mesh @empty_mesh = <[]>
 sdy.mesh @mesh = <["x"=2]>
+sdy.mesh @mesh_dup = <["x"=2]>
 sdy.mesh @mesh2 = <["y"=2]>
 sdy.mesh @single_dev_0 = <[], device_ids=[0]>
 sdy.mesh @single_dev_1 = <[], device_ids=[1]>
@@ -541,25 +542,26 @@ func.func @standalone_reshard_single_device_transitions(
   return %2, %3, %4 : tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>
 }
 
-// CHECK-LABEL: func @inline_global_mesh_replicated_single_device_boundary
-// CHECK-SAME: (%[[INLINE_GLOBAL:.*]]: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2]>, [{}, {}]>},
-// CHECK-SAME:  %[[INLINE_OTHER:.*]]: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["y"=2]>, [{}, {}]>})
-// CHECK-SAME: -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2]>, [{}, {}]>},
-// CHECK-SAME:     tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
-func.func @inline_global_mesh_replicated_single_device_boundary(
-    %inline_global: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2]>, [{}, {}]>},
-    %inline_other: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["y"=2]>, [{}, {}]>})
-    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2]>, [{}, {}]>},
-        tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
-  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[INLINE_GLOBAL]] <@single_dev_0, []> : tensor<8x16xf32>
-  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[INLINE_OTHER]] <@mesh, [{}, {}]> : tensor<8x16xf32>
+// CHECK-LABEL: func @duplicate_global_mesh_replicated_single_device_boundary
+// CHECK-SAME: (%[[GLOBAL:.*]]: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+// CHECK-SAME:  %[[DUP:.*]]: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_dup, [{}, {}]>})
+// CHECK-SAME: -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+// CHECK-SAME:     tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_dup, [{}, {}]>}) {
+func.func @duplicate_global_mesh_replicated_single_device_boundary(
+    %global: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+    %dup: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_dup, [{}, {}]>})
+    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+        tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_dup, [{}, {}]>}) {
+  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %[[GLOBAL]] <@single_dev_0, []> : tensor<8x16xf32>
+  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[DUP]] <@mesh, [{}, {}]> : tensor<8x16xf32>
   // CHECK-NEXT: %[[R2:.*]] = sdy.reshard %[[R1]] <@single_dev_0, []> : tensor<8x16xf32>
   // CHECK-NEXT: %[[B:.*]]:2 = stablehlo.optimization_barrier {sdy.sharding = #sdy.sharding_per_value<[<@single_dev_0, []>, <@single_dev_0, []>]>} %[[R0]], %[[R2]] : tensor<8x16xf32>, tensor<8x16xf32>
-  // CHECK-NEXT: %[[RET0:.*]] = sdy.reshard %[[B]]#0 <mesh<["x"=2]>, [{}, {}]> : tensor<8x16xf32>
-  // CHECK-NEXT: %[[RET1:.*]] = sdy.reshard %[[B]]#1 <@mesh, [{}, {}]> : tensor<8x16xf32>
+  // CHECK-NEXT: %[[RET0:.*]] = sdy.reshard %[[B]]#0 <@mesh, [{}, {}]> : tensor<8x16xf32>
+  // CHECK-NEXT: %[[RET1_REPL:.*]] = sdy.reshard %[[B]]#1 <@mesh, [{}, {}]> : tensor<8x16xf32>
+  // CHECK-NEXT: %[[RET1:.*]] = sdy.reshard %[[RET1_REPL]] <@mesh_dup, [{}, {}]> : tensor<8x16xf32>
   // CHECK-NEXT: return %[[RET0]], %[[RET1]] : tensor<8x16xf32>, tensor<8x16xf32>
-  %0 = sdy.reshard %inline_global <@single_dev_0, []> : tensor<8x16xf32>
-  %1 = sdy.reshard %inline_other <@single_dev_0, []> : tensor<8x16xf32>
+  %0 = sdy.reshard %global <@single_dev_0, []> : tensor<8x16xf32>
+  %1 = sdy.reshard %dup <@single_dev_0, []> : tensor<8x16xf32>
   %2:2 = stablehlo.optimization_barrier {
     sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@single_dev_0, []>, #sdy.sharding<@single_dev_0, []>]>
   } %0, %1 : tensor<8x16xf32>, tensor<8x16xf32>

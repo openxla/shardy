@@ -618,12 +618,12 @@ func.func @call_and_while_unsharded(
 
 // CHECK-LABEL: func @boundary_single_device_reshard_non_global_mesh_input
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh2, [{}, {}]>},
-// CHECK-SAME:  %[[ARG1:.*]]: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2]>, [{}, {}]>})
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
 // CHECK-SAME: -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
 // CHECK-SAME:     tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
 func.func @boundary_single_device_reshard_non_global_mesh_input(
     %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh2, [{}, {}]>},
-    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=2]>, [{}, {}]>})
+    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
     -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
         tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
   // CHECK-NEXT: %[[BRIDGE0:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {}]> : tensor<8x16xf32>

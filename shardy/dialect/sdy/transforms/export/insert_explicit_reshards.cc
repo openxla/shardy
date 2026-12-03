@@ -29,6 +29,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // IWYU pragma: keep
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -310,6 +311,21 @@ void insertExplicitReshardsOnDataFlowOp(ShardableDataFlowOpInterface op,
   }
 }
 
+// Wrapper around sdy::getMeshOrRef enforcing that export shardings
+// reference lifted mesh symbols rather than inlined MeshAttrs.
+template <typename GetShardingFn>
+FlatSymbolRefAttr getMeshSymRef(int64_t numElements,
+                                const SymbolTable& symbolTable,
+                                GetShardingFn getShardingFn) {
+  Attribute meshOrRef = getMeshOrRef(numElements, symbolTable, getShardingFn);
+  if (!meshOrRef) {
+    return nullptr;
+  }
+  SDY_CHECK(isa<FlatSymbolRefAttr>(meshOrRef))
+      << "unexpected inlined mesh in export; run -sdy-lift-inlined-meshes";
+  return cast<FlatSymbolRefAttr>(meshOrRef);
+}
+
 // Resolves expected closed target shardings for callee argument or result
 // slots. Annotated callee slots keep their sharding and unannotated sibling
 // slots are closed onto the callee's mesh; if no callee slot has a
@@ -319,8 +335,8 @@ SmallVector<TensorShardingAttr> getClosedCalleeSlotShardings(
     TypeRange slotTypes, const SymbolTable& symbolTable,
     RawSlotShardingFn getRawCalleeSharding,
     FallbackShardingsFn getFallbackShardings) {
-  if (Attribute meshOrRef =
-          getMeshOrRef(slotTypes.size(), symbolTable, getRawCalleeSharding)) {
+  if (FlatSymbolRefAttr meshSym =
+          getMeshSymRef(slotTypes.size(), symbolTable, getRawCalleeSharding)) {
     SmallVector<TensorShardingAttr> shardings;
     shardings.reserve(slotTypes.size());
     for (auto [index, type] : llvm::enumerate(slotTypes)) {
@@ -328,7 +344,7 @@ SmallVector<TensorShardingAttr> getClosedCalleeSlotShardings(
       shardings.push_back(
           rawSharding ? rawSharding
                       : TensorShardingAttr::getFullyClosed(
-                            type.getContext(), getTensorRank(type), meshOrRef));
+                            type.getContext(), getTensorRank(type), meshSym));
     }
     return shardings;
   }
@@ -427,12 +443,12 @@ void insertExplicitReshardsOnCallOp(CallOp callOp, IRRewriter& rewriter,
                                                                kShardingAttr);
           },
           [&]() -> SmallVector<TensorShardingAttr> {
-            if (Attribute meshOrRef = getMeshOrRef(
+            if (FlatSymbolRefAttr meshSym = getMeshSymRef(
                     callOp.getNumOperands(), symbolTable, [&](int64_t i) {
                       return getSharding(callOp.getOperand(i));
                     })) {
               return llvm::to_vector(
-                  getFullyClosedLike(callOp.getOperands(), meshOrRef)
+                  getFullyClosedLike(callOp.getOperands(), meshSym)
                       .getShardings());
             }
             return {};
@@ -631,13 +647,13 @@ std::optional<MeshOp> getMesh(ArrayRef<TensorShardingAttr> inShardings,
                               ArrayRef<TensorShardingAttr> outShardings,
                               const SymbolTable& symbolTable,
                               const bool enableFullVersion) {
-  Attribute commonMeshOrRef = getCommonMeshOrRef(
-      inShardings, outShardings, symbolTable, /*ignoreDeviceIds=*/true);
-  if (auto meshNameAttr =
-          dyn_cast_or_null<FlatSymbolRefAttr>(commonMeshOrRef)) {
-    MeshOp meshOp = getMeshOp(symbolTable, meshNameAttr.getValue());
-    SDY_CHECK(meshOp) << "unknown mesh: "
-                      << std::string_view(meshNameAttr.getValue());
+  if (Attribute meshOrRef = getCommonMeshOrRef(
+          inShardings, outShardings, symbolTable, /*ignoreDeviceIds=*/true)) {
+    SDY_CHECK(isa<FlatSymbolRefAttr>(meshOrRef))
+        << "unexpected inlined mesh in export; run -sdy-lift-inlined-meshes";
+    StringRef meshName = cast<FlatSymbolRefAttr>(meshOrRef).getValue();
+    MeshOp meshOp = getMeshOp(symbolTable, meshName);
+    SDY_CHECK(meshOp) << "unknown mesh: " << std::string_view(meshName);
     if (!meshOp.getMesh().isSingleDevice()) {
       // Return the mesh with the most common device id.
       return getMostCommonMesh(inShardings, outShardings, symbolTable,
@@ -700,10 +716,10 @@ bool needsPrePivot(TensorShardingAttr sharding, MeshOp targetMeshOp,
     return false;
   }
   MeshAttr shardingMesh = sharding.getMesh(symbolTable);
-  // Keep same-axes different-device-id (or inline equivalent) shardings for
-  // 1-step resharding in 'insertExplicitReshards'. Pre-pivot incompatible axes,
-  // identical-device-id distinct symbols, empty meshes, or single-device meshes
-  // onto 'targetMeshOp'.
+  // Keep same-axes different-device-id shardings for 1-step resharding in
+  // 'insertExplicitReshards'. Pre-pivot incompatible axes, identical-device-id
+  // distinct symbols, empty meshes, or single-device meshes onto
+  // 'targetMeshOp'.
   if (isAllDeviceMesh(shardingMesh) &&
       shardingMesh.equals(targetMeshOp.getMesh(), /*ignoreDeviceOrder=*/true) &&
       shardingMesh.getDeviceIds() != targetMeshOp.getMesh().getDeviceIds()) {
@@ -712,9 +728,9 @@ bool needsPrePivot(TensorShardingAttr sharding, MeshOp targetMeshOp,
   return true;
 }
 
-// Pre-pivots incompatible foreign-mesh (or inline/single-device/empty-mesh)
-// operands and results onto 'Replicated(targetMeshOp)' so 'ShardingProjection'
-// and 'processOp' only see compatible meshes. Updates 'inShardings' and
+// Pre-pivots incompatible foreign-mesh (or single-device/empty-mesh) operands
+// and results onto 'Replicated(targetMeshOp)' so 'ShardingProjection' and
+// 'processOp' only see compatible meshes. Updates 'inShardings' and
 // 'outShardings' in place for pivoted tensors.
 void prePivotForeignMeshes(Operation* op, MeshOp targetMeshOp,
                            const SymbolTable& symbolTable, IRRewriter& rewriter,
@@ -1144,26 +1160,25 @@ bool isSingleDeviceOperation(ArrayRef<TensorShardingAttr> outShardings,
 }
 
 // Reports an error and returns failure if the result shardings have conflicting
-// single-device meshes. Otherwise, returns the name of the single-device mesh.
-FailureOr<StringRef> getSingleDeviceMeshInfo(
+// single-device meshes. Otherwise, returns the single-device MeshOp.
+FailureOr<MeshOp> getSingleDeviceMeshOp(
     Operation* op, ArrayRef<TensorShardingAttr> outShardings,
     const SymbolTable& symbolTable) {
-  std::optional<int64_t> singleDeviceId;
-  StringRef singleDeviceMeshName;
+  MeshOp singleDeviceMeshOp = nullptr;
   for (TensorShardingAttr sharding : outShardings) {
-    if (isSingleDeviceSharding(sharding, symbolTable)) {
-      MeshOp meshOp = getMeshOpOrDefault(sharding, symbolTable, nullptr);
-      int64_t devId = meshOp.getMesh().getDeviceIds().front();
-      if (singleDeviceId.has_value() && *singleDeviceId != devId) {
+    MeshOp meshOp = getMeshOpOrDefault(sharding, symbolTable, nullptr);
+    if (meshOp && meshOp.getMesh().isSingleDevice()) {
+      if (singleDeviceMeshOp &&
+          singleDeviceMeshOp.getMesh().getDeviceIds().front() !=
+              meshOp.getMesh().getDeviceIds().front()) {
         op->emitOpError("has conflicting single-device result shardings");
         return failure();
       }
-      singleDeviceId = devId;
-      singleDeviceMeshName = meshOp.getName();
+      singleDeviceMeshOp = meshOp;
     }
   }
-  SDY_CHECK(singleDeviceId.has_value());
-  return singleDeviceMeshName;
+  SDY_CHECK(singleDeviceMeshOp);
+  return singleDeviceMeshOp;
 }
 
 // Returns the source sharding for an operand of a single-device operation, or
@@ -1262,13 +1277,11 @@ void normalizeCustomOpReplicatedMeshes(
 // Inserts explicit reshards to convert all operands of the given single-device
 // operation to the single-device sharding, except for tokens, which can only
 // have global replicated sharding.
-void insertSingleDeviceOperandReshards(Operation* op,
-                                       ArrayRef<TensorShardingAttr> inShardings,
-                                       TensorShardingAttr singleDevSharding,
-                                       const SymbolTable& symbolTable,
-                                       MeshOp globalMeshOp,
-                                       IRRewriter& rewriter,
-                                       const bool enableFullVersion) {
+void insertSingleDeviceOperandReshards(
+    Operation* op, ArrayRef<TensorShardingAttr> inShardings,
+    TensorShardingAttr singleDevSharding, MeshOp singleDevMeshOp,
+    const SymbolTable& symbolTable, MeshOp globalMeshOp, IRRewriter& rewriter,
+    const bool enableFullVersion) {
   rewriter.setInsertionPoint(op);
   for (auto [opOperand, inSharding] :
        llvm::zip_equal(op->getOpOperands(), inShardings)) {
@@ -1282,8 +1295,6 @@ void insertSingleDeviceOperandReshards(Operation* op,
         getSourceShardingForSingleDeviceOperand(inSharding, globalMeshOp,
                                                 rankedType);
 
-    MeshOp singleDevMeshOp =
-        getMeshOpOrDefault(singleDevSharding, symbolTable, nullptr);
     MeshOp operandMeshOp =
         getMeshOpOrDefault(operandSharding, symbolTable, nullptr);
 
@@ -1501,9 +1512,9 @@ LogicalResult processSingleDeviceOperation(
     Operation* op, ArrayRef<TensorShardingAttr> inShardings,
     ArrayRef<TensorShardingAttr> outShardings, const SymbolTable& symbolTable,
     IRRewriter& rewriter, bool enableFullVersion) {
-  FailureOr<StringRef> singleDeviceMeshName =
-      getSingleDeviceMeshInfo(op, outShardings, symbolTable);
-  if (failed(singleDeviceMeshName)) {
+  FailureOr<MeshOp> singleDeviceMeshOp =
+      getSingleDeviceMeshOp(op, outShardings, symbolTable);
+  if (failed(singleDeviceMeshOp)) {
     return failure();
   }
 
@@ -1513,12 +1524,12 @@ LogicalResult processSingleDeviceOperation(
   }
 
   TensorShardingAttr singleDevSharding = TensorShardingAttr::getFullyReplicated(
-      rewriter.getContext(), /*rank=*/0, *singleDeviceMeshName,
+      rewriter.getContext(), /*rank=*/0, singleDeviceMeshOp->getName(),
       /*isClosed=*/true);
 
   insertSingleDeviceOperandReshards(op, inShardings, singleDevSharding,
-                                    symbolTable, globalMeshOp, rewriter,
-                                    enableFullVersion);
+                                    *singleDeviceMeshOp, symbolTable,
+                                    globalMeshOp, rewriter, enableFullVersion);
 
   insertSingleDeviceResultReshards(op, outShardings, singleDevSharding,
                                    symbolTable, globalMeshOp, rewriter,

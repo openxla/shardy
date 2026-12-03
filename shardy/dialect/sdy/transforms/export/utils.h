@@ -146,7 +146,7 @@ TensorShardingAttr getGlobalReplicatedSharding(int64_t rank,
                                                MeshOp globalMeshOp);
 
 // Returns true if sharding is non-null, fully replicated without unreduced
-// axes, and references or matches globalMeshOp.
+// axes, and references globalMeshOp.
 bool isReplicatedOnGlobalMesh(TensorShardingAttr sharding, MeshOp globalMeshOp);
 
 // Returns the logical index of the shard that the given device (`deviceId`)
