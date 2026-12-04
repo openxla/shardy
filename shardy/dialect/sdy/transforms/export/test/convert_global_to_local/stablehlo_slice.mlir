@@ -28,6 +28,15 @@ func.func @slicing_dim_not_sharded(%arg0: tensor<16x32xf32> {sdy.sharding = #sdy
   return %0 : tensor<4x32xf32>
 }
 
+// CHECK-LABEL: func @preserves_frontend_attributes(
+func.func @preserves_frontend_attributes(%arg0: tensor<16x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}]>})
+    -> (tensor<4x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}]>}) {
+  // CHECK:         %[[RES:.*]] = stablehlo.slice %arg0 [4:12:2, 0:8] {mhlo.frontend_attributes = {xla_block_prefetch = "true"}} : (tensor<16x8xf32>) -> tensor<4x8xf32>
+  %0 = stablehlo.slice %arg0 [4:12:2, 0:32] {mhlo.frontend_attributes = {xla_block_prefetch = "true"}, other.attr = "drop", sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {"x"}]>]>} : (tensor<16x32xf32>) -> tensor<4x32xf32>
+  // CHECK:         return %[[RES]] : tensor<4x8xf32>
+  return %0 : tensor<4x32xf32>
+}
+
 // CHECK-LABEL: func @slicing_dim_sharded(
 // CHECK-SAME:    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
 // CHECK-SAME:  -> (tensor<4x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>}) {

@@ -93,6 +93,14 @@ Type getLocalType(Type type, TensorShardingAttr sharding,
   return localType;
 }
 
+void copyFrontendAttributes(Operation* from, Operation* to) {
+  constexpr StringRef kFrontendAttributesAttr = "mhlo.frontend_attributes";
+  if (Attribute frontendAttrs =
+          from->getDiscardableAttr(kFrontendAttributesAttr)) {
+    to->setDiscardableAttr(kFrontendAttributesAttr, frontendAttrs);
+  }
+}
+
 // Builds the reduction computation body for AllReduceOp and ReduceScatterOp
 // based on the specified ReductionOp (SUM, MIN, MAX).
 template <typename OpWithComputation>
@@ -2280,9 +2288,11 @@ class StablehloDynamicSliceOpPattern
       }
     }
 
-    rewriter.replaceOpWithNewOp<stablehlo::DynamicSliceOp>(
-        op, localResultType, adaptor.getOperand(), adaptor.getStartIndices(),
-        localResultType.getShape());
+    auto newOp = stablehlo::DynamicSliceOp::create(
+        rewriter, op.getLoc(), localResultType, adaptor.getOperand(),
+        adaptor.getStartIndices(), localResultType.getShape());
+    copyFrontendAttributes(op, newOp);
+    rewriter.replaceOp(op, newOp.getResult());
     conversionState.removeToConvertOp(op);
     return success();
   }
@@ -3944,11 +3954,11 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
     }
 
     // Generate a local slice.
-    rewriter.replaceOp(
-        op, stablehlo::SliceOp::create(rewriter, op.getLoc(), localResultType,
-                                       adaptor.getOperand(), newStartIndices,
-                                       newLimitIndices, op.getStrides())
-                .getResult());
+    auto newOp = stablehlo::SliceOp::create(
+        rewriter, op.getLoc(), localResultType, adaptor.getOperand(),
+        newStartIndices, newLimitIndices, op.getStrides());
+    copyFrontendAttributes(op, newOp);
+    rewriter.replaceOp(op, newOp.getResult());
 
     conversionState.removeToConvertOp(op);
     return success();

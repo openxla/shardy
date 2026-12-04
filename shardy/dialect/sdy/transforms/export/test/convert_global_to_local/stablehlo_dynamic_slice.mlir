@@ -40,6 +40,17 @@ func.func @slicing_dim_sharded_on_size_one_axis(
   return %0 : tensor<4x16xf32>
 }
 
+// CHECK-LABEL: func @preserves_frontend_attributes
+func.func @preserves_frontend_attributes(
+    %arg0: tensor<16x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}]>},
+    %arg1: tensor<i32>, %arg2: tensor<i32>)
+    -> (tensor<4x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}]>}) {
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %arg0, %arg1, %arg2, sizes = [4, 8] {mhlo.frontend_attributes = {xla_block_prefetch = "true"}} : (tensor<16x8xf32>, tensor<i32>, tensor<i32>) -> tensor<4x8xf32>
+  %0 = stablehlo.dynamic_slice %arg0, %arg1, %arg2, sizes = [4, 32] {mhlo.frontend_attributes = {xla_block_prefetch = "true"}, other.attr = "drop", sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {"x"}]>]>} : (tensor<16x32xf32>, tensor<i32>, tensor<i32>) -> tensor<4x32xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<4x8xf32>
+  return %0 : tensor<4x32xf32>
+}
+
 // -----
 
 sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
