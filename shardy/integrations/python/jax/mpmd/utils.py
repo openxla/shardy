@@ -124,11 +124,11 @@ class JaxFunctionInfo:
       which includes unused args, but not the const_args.
     output_tree: the structure of input tree.
     kept_inputs_indices: Indices of the kept inputs of the Jax function after
-      removing unused args. The indices are relative to the const args
-      followed by the user-passed args.
-    const_args: The closed-over constants in the Jax function.
-      This is empty unless JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS is True.
-      See https://docs.jax.dev/en/latest/internals/constants.html.
+      removing unused args. The indices are relative to the const args followed
+      by the user-passed args.
+    const_args: The closed-over constants in the Jax function. This is empty
+      unless closed-over constants are hoisted (jax_embedded_constants_max_bytes
+      >= 0). See https://docs.jax.dev/en/latest/internals/constants.html.
   """
 
   func_name: str
