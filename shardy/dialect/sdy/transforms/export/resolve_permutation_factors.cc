@@ -5185,9 +5185,6 @@ DataExchangeInfo getSliceDataExchangeInfo(stablehlo::SliceOp sliceOp,
         int64_t limit = sliceOp.getLimitIndices()[dim];
         // Keep replicating an operand that is itself a reshard: the
         // replication can fold with that reshard.
-        // TODO(b/562930354): If a single-source slice is immediately replicated
-        // by a ReshardOp, slice locally and all-gather directly from the source
-        // shard instead of sending to shard 0 first.
         bool keepReplication = !dimInfo.canUseHalo &&
                                sliceOp.getOperand().getDefiningOp<ReshardOp>();
         // Any other multi-hop slice that reads a single input shard is sliced
@@ -5283,6 +5280,211 @@ Value handleLocalSliceDims(Location loc, Value exchangedLocal,
   return exchangedLocal;
 }
 
+// Lowers a slice whose only user is a ReshardOp replicating every sliced dim
+// that needs communication, where each such dim reads a single input shard:
+// slices locally, zeroes all other shards, and all-reduces. This sends only
+// the sliced data and never all-gathers the operand. Returns false if `sliceOp`
+// does not match.
+bool trySliceSingleSourceViaAllReduce(stablehlo::SliceOp sliceOp,
+                                      TensorShardingAttr inSharding,
+                                      MeshAttr mesh,
+                                      const DataExchangeInfo& info,
+                                      ResolutionState& state) {
+  IRRewriter& rewriter = state.rewriter;
+  RankedTensorType resultType = sliceOp.getType();
+  Type elemTy = resultType.getElementType();
+  // Other shards contribute zeros to a SUM all-reduce, so the element type
+  // needs an additive zero. i1 is left to HALO exchange.
+  if (!isa<FloatType, IntegerType, ComplexType>(elemTy) ||
+      elemTy.isInteger(1) ||
+      !getReductionIdentityAttr(elemTy, ReductionOp::SUM, rewriter) ||
+      !inSharding.getUnreducedAxes().empty() || !sliceOp->hasOneUse()) {
+    return false;
+  }
+  auto reshardOp = dyn_cast<ReshardOp>(*sliceOp->user_begin());
+  if (!reshardOp) {
+    return false;
+  }
+  TensorShardingAttr reshardSharding = reshardOp.getSharding();
+  if (!reshardSharding.getUnreducedAxes().empty() ||
+      reshardSharding.getMeshOrRef() != inSharding.getMeshOrRef()) {
+    return false;
+  }
+
+  ArrayRef<int64_t> starts = sliceOp.getStartIndices();
+  ArrayRef<int64_t> limits = sliceOp.getLimitIndices();
+  ArrayRef<int64_t> strides = sliceOp.getStrides();
+  struct SourceDim {
+    int64_t dim;
+    int64_t sourceShard;
+    int64_t localStart;
+  };
+  SmallVector<SourceDim> sourceDims;
+  SmallVector<AxisRefAttr> reductionAxes;
+  SmallVector<DimensionShardingAttr> outDimShardings =
+      llvm::to_vector(inSharding.getDimShardings());
+  int64_t dimExchangeIdx = 0;
+  for (auto [dim, dimSharding] :
+       llvm::enumerate(inSharding.getDimShardings())) {
+    int64_t shardCount = dimSharding.getShardedSize(mesh);
+    if (shardCount <= 1 || !info.dimExchanges[dimExchangeIdx++].needsComm) {
+      continue;
+    }
+    int64_t sIn = info.divisibleInputShape[dim] / shardCount;
+    DimensionShardingAttr reshardDimSharding =
+        reshardSharding.getDimSharding(dim);
+    if (strides[dim] != 1 || starts[dim] >= limits[dim] ||
+        starts[dim] / sIn != (limits[dim] - 1) / sIn ||
+        !reshardDimSharding.emptyAxes()) {
+      return false;
+    }
+    sourceDims.push_back(
+        {static_cast<int64_t>(dim), starts[dim] / sIn, starts[dim] % sIn});
+    llvm::append_range(reductionAxes, dimSharding.getAxes());
+    outDimShardings[dim] = DimensionShardingAttr::get(
+        rewriter.getContext(), /*axes=*/{}, /*isClosed=*/true);
+  }
+  if (sourceDims.empty()) {
+    return false;
+  }
+  sortAndMergeAxes(reductionAxes, mesh);
+  TensorShardingAttr outSharding =
+      inSharding.replaceDimShardings(outDimShardings);
+
+  // If the operand is a reshard from a tensor already equivalent to
+  // `outSharding` on the same mesh, slice that input directly with zero
+  // communication.
+  if (auto operandReshard = sliceOp.getOperand().getDefiningOp<ReshardOp>()) {
+    TensorShardingAttr srcSharding = getSharding(operandReshard.getInput());
+    if (srcSharding &&
+        srcSharding.getMeshOrRef() == inSharding.getMeshOrRef() &&
+        srcSharding.isEquivalent(outSharding)) {
+      sliceOp.getOperandMutable().assign(operandReshard.getInput());
+      setSharding(sliceOp, srcSharding);
+      state.opsToErase.push_back(operandReshard);
+      return true;
+    }
+  }
+
+  // Mark all unbound mesh axes as manual so GSPMD also accepts the
+  // `stablehlo.partition_id` mask when stopping before ConvertGlobalToLocal.
+  SmallVector<AxisRefAttr> allMeshAxes;
+  allMeshAxes.reserve(mesh.getAxes().size());
+  for (MeshAxisAttr axis : mesh.getAxes()) {
+    allMeshAxes.push_back(
+        AxisRefAttr::get(rewriter.getContext(), axis.getName()));
+  }
+  SmallVector<AxisRefAttr> boundManualAxes;
+  for (Operation* parentOp = sliceOp->getParentOp(); parentOp != nullptr;
+       parentOp = parentOp->getParentOp()) {
+    if (auto parentManual = dyn_cast<ManualComputationOp>(parentOp)) {
+      llvm::append_range(boundManualAxes, parentManual.getManualAxes());
+    }
+  }
+  SmallVector<AxisRefAttr> manualAxes =
+      getAxisSetDiff(allMeshAxes, boundManualAxes, mesh);
+
+  Location loc = sliceOp.getLoc();
+  rewriter.setInsertionPoint(sliceOp);
+  Value divisibleInput =
+      padHighSideToShape(loc, sliceOp.getOperand(), info.divisibleInputShape,
+                         inSharding, rewriter, /*paddingValue=*/nullptr);
+  int64_t rank = resultType.getRank();
+  SmallVector<int64_t> localInputShape;
+  SmallVector<int64_t> paddedResultShape;
+  localInputShape.reserve(rank);
+  paddedResultShape.reserve(rank);
+  for (auto [dim, dimSharding] :
+       llvm::enumerate(inSharding.getDimShardings())) {
+    localInputShape.push_back(getLocalDimSize(
+        dimSharding, info.divisibleInputShape[dim], mesh, info.manualAxes));
+    paddedResultShape.push_back(getPaddedDimSize(
+        resultType.getDimSize(dim), outDimShardings[dim].getShardedSize(mesh)));
+  }
+
+  auto manualComp = ManualComputationOp::create(
+      rewriter, loc, {resultType.clone(paddedResultShape)}, {divisibleInput},
+      TensorShardingPerValueAttr::get(rewriter.getContext(), {inSharding}),
+      TensorShardingPerValueAttr::get(
+          rewriter.getContext(),
+          {outSharding.replaceUnreducedAxes(reductionAxes, ReductionOp::SUM)}),
+      manualAxes);
+  Region& body = manualComp.getBody();
+  body.emplaceBlock();
+  Value local = body.addArgument(resultType.clone(localInputShape), loc);
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(&body.front());
+
+    // Combine local slicing for source dims and unsharded dims into one slice.
+    SmallVector<int64_t> localStarts(rank, 0);
+    SmallVector<int64_t> localLimits = localInputShape;
+    SmallVector<int64_t> localStrides(rank, 1);
+    bool needsLocalSlice = false;
+    for (const SourceDim& sourceDim : sourceDims) {
+      int64_t dim = sourceDim.dim;
+      int64_t localLimit = sourceDim.localStart + resultType.getDimSize(dim);
+      if (sourceDim.localStart != 0 || localLimit != localInputShape[dim]) {
+        localStarts[dim] = sourceDim.localStart;
+        localLimits[dim] = localLimit;
+        needsLocalSlice = true;
+      }
+    }
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      if (inSharding.getDimSharding(dim).getShardedSize(mesh) > 1) {
+        continue;
+      }
+      int64_t stride = strides[dim];
+      if (starts[dim] != 0 || limits[dim] != localInputShape[dim] ||
+          stride != 1) {
+        localStarts[dim] = starts[dim];
+        localLimits[dim] = limits[dim];
+        localStrides[dim] = stride;
+        needsLocalSlice = true;
+      }
+    }
+    if (needsLocalSlice) {
+      SmallVector<int64_t> localResultShape(rank);
+      for (int64_t dim = 0; dim < rank; ++dim) {
+        localResultShape[dim] = llvm::divideCeil(
+            localLimits[dim] - localStarts[dim], localStrides[dim]);
+      }
+      local = stablehlo::SliceOp::create(
+          rewriter, loc, resultType.clone(localResultShape), local,
+          rewriter.getDenseI64ArrayAttr(localStarts),
+          rewriter.getDenseI64ArrayAttr(localLimits),
+          rewriter.getDenseI64ArrayAttr(localStrides));
+    }
+
+    Value deviceId = createDeviceId(loc, state);
+    Value isSource;
+    for (const SourceDim& sourceDim : sourceDims) {
+      Value isSourceInDim = stablehlo::CompareOp::create(
+          rewriter, loc,
+          convertPartitionIdToIdInGroup(
+              loc, deviceId, mesh, inSharding.getDimSharding(sourceDim.dim),
+              rewriter),
+          createScalarIntConstant(loc, rewriter.getI32Type(),
+                                  sourceDim.sourceShard, rewriter),
+          stablehlo::ComparisonDirection::EQ);
+      isSource = isSource ? stablehlo::AndOp::create(rewriter, loc, isSource,
+                                                     isSourceInDim)
+                          : isSourceInDim;
+    }
+    Value masked = stablehlo::SelectOp::create(
+        rewriter, loc, isSource, local,
+        createZeroConstant(loc, local.getType(), rewriter));
+    ReturnOp::create(rewriter, loc, masked);
+  }
+
+  Value result =
+      AllReduceOp::create(rewriter, loc, manualComp.getResult(0), reductionAxes,
+                          ReductionOp::SUM, outSharding);
+  result = sliceHighSideToType(loc, result, resultType, outSharding, rewriter);
+  rewriter.replaceOp(sliceOp, result);
+  return true;
+}
+
 // Implements a sharded slice operation using HALO exchange for non-uniform
 // dimensions as follows:
 //
@@ -5317,6 +5519,10 @@ LogicalResult handleSliceOp(stablehlo::SliceOp sliceOp,
   DataExchangeInfo info =
       getSliceDataExchangeInfo(sliceOp, inSharding, mesh, origInputType);
   if (info.manualAxes.empty() || !info.needsComm()) {
+    return success();
+  }
+  if (trySliceSingleSourceViaAllReduce(sliceOp, inSharding, mesh, info,
+                                       state)) {
     return success();
   }
   if (!canUseHalo(info)) {

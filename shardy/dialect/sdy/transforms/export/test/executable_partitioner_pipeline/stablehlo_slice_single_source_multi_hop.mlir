@@ -3,6 +3,10 @@
 
 // Slices that read a single input shard which is more than one hop away from
 // an output shard.
+//
+// Results are replicated with sdy.all_gather, not sdy.reshard: a single-source
+// slice whose only user is a replicating sdy.reshard is lowered with an
+// all-reduce instead of HALO exchange (see stablehlo_slice_replicated.mlir).
 
 //--- part1.mlir
 
@@ -17,7 +21,7 @@ func.func @parallel_slice_source_among_targets(
   -> (tensor<5xi32> {sdy.sharding = #sdy.sharding<@mesh_custom, [{}]>}) {
   %0 = stablehlo.slice %arg0 [12:17]
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_custom, [{"a", "b"}]>]>} : (tensor<24xi32>) -> tensor<5xi32>
-  %1 = sdy.reshard %0 <@mesh_custom, [{}]> : tensor<5xi32>
+  %1 = sdy.all_gather [{"a", "b"}] %0 out_sharding=<@mesh_custom, [{}]> : tensor<5xi32>
   return %1 : tensor<5xi32>
 }
 
@@ -52,7 +56,7 @@ func.func @parallel_slice_indivisible_all_targets_remote(
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_custom, [{"a", "b"}]>]>} : (tensor<24xi32>) -> tensor<21xi32>
   %1 = stablehlo.slice %0 [18:21]
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_custom, [{"a", "b"}]>]>} : (tensor<21xi32>) -> tensor<3xi32>
-  %2 = sdy.reshard %1 <@mesh_custom, [{}]> : tensor<3xi32>
+  %2 = sdy.all_gather [{"a", "b"}] %1 out_sharding=<@mesh_custom, [{}]> : tensor<3xi32>
   return %2 : tensor<3xi32>
 }
 
@@ -69,7 +73,7 @@ func.func @parallel_slice_all_targets_no_pad(
   -> (tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_custom, [{}]>}) {
   %0 = stablehlo.slice %arg0 [24:32]
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_custom, [{"a", "b"}]>]>} : (tensor<32xi32>) -> tensor<8xi32>
-  %1 = sdy.reshard %0 <@mesh_custom, [{}]> : tensor<8xi32>
+  %1 = sdy.all_gather [{"a", "b"}] %0 out_sharding=<@mesh_custom, [{}]> : tensor<8xi32>
   return %1 : tensor<8xi32>
 }
 
@@ -86,7 +90,7 @@ func.func @parallel_slice_source_zero_all_targets(
   -> (tensor<7xi32> {sdy.sharding = #sdy.sharding<@mesh_custom, [{}]>}) {
   %0 = stablehlo.slice %arg0 [1:8]
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_custom, [{"a", "b"}]>]>} : (tensor<32xi32>) -> tensor<7xi32>
-  %1 = sdy.reshard %0 <@mesh_custom, [{}]> : tensor<7xi32>
+  %1 = sdy.all_gather [{"a", "b"}] %0 out_sharding=<@mesh_custom, [{}]> : tensor<7xi32>
   return %1 : tensor<7xi32>
 }
 
@@ -101,7 +105,7 @@ func.func @parallel_slice_2d_both_single_source(
   -> (tensor<2x1xi32> {sdy.sharding = #sdy.sharding<@mesh_3x3, [{}, {}]>}) {
   %0 = stablehlo.slice %arg0 [6:8, 9:10]
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_3x3, [{"a"}, {"b"}]>]>} : (tensor<9x12xi32>) -> tensor<2x1xi32>
-  %1 = sdy.reshard %0 <@mesh_3x3, [{}, {}]> : tensor<2x1xi32>
+  %1 = sdy.all_gather [{"a"}, {"b"}] %0 out_sharding=<@mesh_3x3, [{}, {}]> : tensor<2x1xi32>
   return %1 : tensor<2x1xi32>
 }
 
