@@ -5823,7 +5823,7 @@ void resolvePermutationFactorsViaReplication(Operation* op,
     update |= projection.updateSharding(i, /*axes=*/{}, /*overflowAxes=*/{});
   }
 
-  sdy::AllReduceOp remainingAllReduceOp = nullptr;
+  SmallVector<AllReduceOp> survivingAllReduces;
   if (!removedReductionAxes.empty() && !outShardings.empty() &&
       outShardings[0]) {
     TensorShardingAttr oldOutSharding = outShardings[0];
@@ -5852,24 +5852,35 @@ void resolvePermutationFactorsViaReplication(Operation* op,
         llvm::append_range(newUnreduced, curAxes);
       }
       if (newUnreduced != oldUnreduced) {
-        // Remove the dual-semantics reduction axes from the op's result
-        // unreduced sharding annotation and update/remove its downstream
-        // sdy.all_reduce user before inserting explicit reshards.
+        // Remove the replicated reduction axes from the op's result unreduced
+        // sharding annotation and update/remove reachable downstream
+        // sdy.all_reduce users before inserting explicit reshards.
         SDY_CHECK(oldOutSharding.getReductionOp() == ReductionOp::SUM);
         outShardings[0] = oldOutSharding.replaceUnreducedAxes(newUnreduced);
         sdy::setShardings(op, outShardings[0]);
         projection.getMutableResult(0).unreducedAxes = newUnreduced;
-        if (op->getResult(0).hasOneUse()) {
-          if (auto allReduceOp = dyn_cast<sdy::AllReduceOp>(
-                  *op->getResult(0).getUsers().begin());
-              allReduceOp && allReduceOp.getReductionAxes() == oldUnreduced) {
-            if (newUnreduced.empty()) {
+        MeshAttr mesh = meshOp.getMesh();
+        for (SmallVector<Operation*> worklist(op->getResult(0).getUsers());
+             !worklist.empty();) {
+          if (auto allReduceOp = dyn_cast<AllReduceOp>(worklist.pop_back_val());
+              allReduceOp &&
+              getAxisSetDiff(allReduceOp.getReductionAxes(), oldUnreduced, mesh)
+                  .empty()) {
+            llvm::append_range(worklist, allReduceOp->getUsers());
+            SmallVector<AxisRefAttr> stepAxes = getAxisSetDiff(
+                allReduceOp.getReductionAxes(), removedReductionAxes, mesh);
+            if (stepAxes.empty()) {
               allReduceOp.replaceAllUsesWith(allReduceOp.getTensor());
+              allReduceOp->dropAllReferences();
               state.opsToErase.push_back(allReduceOp);
             } else {
               allReduceOp.setReductionAxesAttr(
-                  AxisRefListAttr::get(op->getContext(), newUnreduced));
-              remainingAllReduceOp = allReduceOp;
+                  AxisRefListAttr::get(op->getContext(), stepAxes));
+              allReduceOp.setOutShardingAttr(
+                  allReduceOp.getOutSharding().replaceUnreducedAxes(
+                      getAxisSetDiff(getUnreducedAxes(allReduceOp),
+                                     removedReductionAxes, mesh)));
+              survivingAllReduces.push_back(allReduceOp);
             }
           }
         }
@@ -5880,22 +5891,40 @@ void resolvePermutationFactorsViaReplication(Operation* op,
   if (update.updateOperands.any() || update.updateResults.any()) {
     insertExplicitReshards(op, inShardings, outShardings, projection, update,
                            state.rewriter, rule, state.symbolTable, meshOp);
-    if (remainingAllReduceOp && update.updateResults.test(0)) {
-      if (auto reshardOp = remainingAllReduceOp.getTensor()
-                               .getDefiningOp<sdy::ReshardOp>()) {
-        // Move the result reshard after remainingAllReduceOp so that
-        // sdy.reshard operates on the reduced tensor rather than the
-        // intermediate unreduced tensor.
-        remainingAllReduceOp.getTensorMutable().assign(reshardOp.getInput());
+    if (ReshardOp reshardOp =
+            !survivingAllReduces.empty() && update.updateResults.test(0)
+                ? survivingAllReduces[0].getTensor().getDefiningOp<ReshardOp>()
+                : nullptr) {
+      // Move or clone the result reshard after surviving sdy.all_reduce ops so
+      // that sdy.reshard operates on reduced tensors where possible.
+      TensorShardingAttr preReshardSharding = getSharding(op->getResult(0));
+      for (AllReduceOp remainingAllReduceOp : survivingAllReduces) {
+        if (remainingAllReduceOp.getTensor() == reshardOp.getResult()) {
+          remainingAllReduceOp.getTensorMutable().assign(reshardOp.getInput());
+        }
+        ArrayRef<AxisRefAttr> unreducedAxes =
+            getUnreducedAxes(remainingAllReduceOp);
         remainingAllReduceOp.setOutShardingAttr(
-            getSharding(op->getResult(0)).replaceUnreducedAxes({}));
+            preReshardSharding.replaceUnreducedAxes(unreducedAxes));
+        SmallVector<OpOperand*> externalUses;
+        for (OpOperand& use : remainingAllReduceOp->getUses()) {
+          if (!llvm::is_contained(survivingAllReduces, use.getOwner())) {
+            externalUses.push_back(&use);
+          }
+        }
+        if (externalUses.empty()) {
+          continue;
+        }
         state.rewriter.setInsertionPointAfter(remainingAllReduceOp);
         auto newReshardOp = sdy::ReshardOp::create(
             state.rewriter, reshardOp.getLoc(),
             remainingAllReduceOp.getResult(),
-            reshardOp.getSharding().replaceUnreducedAxes({}));
-        state.rewriter.replaceAllUsesExcept(remainingAllReduceOp.getResult(),
-                                            newReshardOp, newReshardOp);
+            reshardOp.getSharding().replaceUnreducedAxes(unreducedAxes));
+        for (OpOperand* use : externalUses) {
+          use->set(newReshardOp);
+        }
+      }
+      if (reshardOp.use_empty()) {
         state.opsToErase.push_back(reshardOp);
       }
     }
