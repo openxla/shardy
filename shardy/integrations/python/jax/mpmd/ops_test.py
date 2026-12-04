@@ -568,5 +568,26 @@ class EnumeratedForLoopTest(parameterized.TestCase):
         2,
     )
 
+  def test_named_computation_partir_lowering_symbolic_shapes(self):
+    def inner(x):
+      # Exercises dim_var_values inside the IsolatedFromAbove named_computation
+      # region via dynamic broadcast.
+      return x + jnp.broadcast_to(jnp.ones((1,), dtype=x.dtype), x.shape)
+
+    def f(x):
+      return ops.named_computation(inner, name='stage0')(x)
+
+    sym_shape = jax.export.symbolic_shape('b, 4', constraints=('b >= 2',))
+    sym_x = jax.ShapeDtypeStruct(sym_shape, jnp.float32)
+    lowering_params = jax._src.interpreters.mlir.LoweringParameters(
+        override_lowering_rules=ops.jit_lowerings
+    )
+    lowered = jax.jit(f).trace(sym_x).lower(_private_parameters=lowering_params)
+    mlir_text = lowered.as_text('stablehlo')
+    self.assertIn('mpmd.named_computation<"stage0">', mlir_text)
+    self.assertIn('jax.global_constant = "b"', mlir_text)
+    self.assertIn('(%arg1, %arg0)', mlir_text)
+
+
 if __name__ == '__main__':
   absltest.main()
