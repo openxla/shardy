@@ -559,8 +559,9 @@ void processDot(OpTy op, ShardingProjection& shardingProjection,
       operandAxes = lhsAxes ? *lhsAxes : *rhsAxes;
       maxOperandSize = lhsAxes ? lhsSize : rhsSize;
       for (AxisRefAttr axis : operandAxes) {
-        if (llvm::any_of(seenAxesAlongNonContractingDim,
-                         [&](AxisRefAttr a) { return a.overlaps(axis); })) {
+        if (llvm::any_of(seenAxesAlongNonContractingDim, [&](AxisRefAttr a) {
+              return !canCoexistWithoutOverlap(a, axis);
+            })) {
           // Conflict between lhs and rhs non-contracting.
           return;
         }

@@ -286,3 +286,49 @@ func.func @gather_reduction_factor_sharding_overlaps_with_output_sharding(%arg0:
   %0 = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [3], collapsed_slice_dims = [1], operand_batching_dims = [0], start_indices_batching_dims = [0], start_index_map = [1], index_vector_dim = 3>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 3>}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {}, {}]>]>} : (tensor<4x2x3xf32>, tensor<4x2x2x1xi32>) -> tensor<4x2x2x3xf32>
   return %0 : tensor<4x2x2x3xf32>
 }
+
+sdy.mesh @mesh_a6 = <["a"=6]>
+
+// CHECK-LABEL: @gather_non_coexisting_sub_axes
+func.func @gather_non_coexisting_sub_axes(%arg0: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(1)2}, {}]>}, %arg1: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(3)2}]>}) -> (tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(3)2}, {}]>}) {
+  // CHECK-NEXT: %[[R:.*]] = sdy.reshard %arg0 <@mesh_a6, [{}, {}]>
+  // CHECK-NEXT: %[[G:.*]] = "stablehlo.gather"(%[[R]], %arg1)
+  // CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(3)2}, {}]>]>}
+  // CHECK-NEXT: return %[[G]]
+  %0 = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(3)2}, {}]>]>} : (tensor<4x4xf32>, tensor<4xi32>) -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// CHECK-LABEL: @gather_large_table_non_coexisting_sub_axes
+func.func @gather_large_table_non_coexisting_sub_axes(%arg0: tensor<32x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(1)2}, {}]>}, %arg1: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(3)2}]>}) -> (tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(3)2}, {}]>}) {
+  // CHECK-NEXT: %[[R0:.*]] = sdy.reshard %arg1 <@mesh_a6, [{}]>
+  // CHECK-NEXT: %[[G:.*]] = "stablehlo.gather"(%arg0, %[[R0]])
+  // CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{}, {}], unreduced={"a":(1)2}>]>}
+  // CHECK-NEXT: %[[AR:.*]] = sdy.all_reduce {"a":(1)2} %[[G]] out_sharding=<@mesh_a6, [{}, {}]>
+  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %[[AR]] <@mesh_a6, [{"a":(3)2}, {}]>
+  // CHECK-NEXT: return %[[R1]]
+  %0 = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(3)2}, {}]>]>} : (tensor<32x4xf32>, tensor<4xi32>) -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// CHECK-LABEL: @gather_coexisting_sub_axes
+func.func @gather_coexisting_sub_axes(%arg0: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(1)2}, {}]>}, %arg1: tensor<6xi32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(2)3}]>}) -> (tensor<6x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(2)3}, {}]>}) {
+  // CHECK-NEXT: %[[G:.*]] = "stablehlo.gather"(%arg0, %arg1)
+  // CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(2)3}, {}], unreduced={"a":(1)2}>]>}
+  // CHECK-NEXT: %[[AR:.*]] = sdy.all_reduce {"a":(1)2} %[[G]] out_sharding=<@mesh_a6, [{"a":(2)3}, {}]>
+  // CHECK-NEXT: return %[[AR]]
+  %0 = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(2)3}, {}]>]>} : (tensor<4x4xf32>, tensor<6xi32>) -> tensor<6x4xf32>
+  return %0 : tensor<6x4xf32>
+}
+
+// CHECK-LABEL: @scatter_non_coexisting_sub_axes
+func.func @scatter_non_coexisting_sub_axes(%arg0: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(1)2}, {}]>}, %arg1: tensor<4x1xi32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(3)2}, {}]>}, %arg2: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(3)2}, {}]>}) -> (tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_a6, [{"a":(1)2}, {}]>}) {
+  // CHECK-NEXT: %[[R1:.*]] = sdy.reshard %arg1 <@mesh_a6, [{}, {}]>
+  // CHECK-NEXT: %[[R2:.*]] = sdy.reshard %arg2 <@mesh_a6, [{}, {}]>
+  // CHECK-NEXT: %[[S:.*]] = "stablehlo.scatter"(%arg0, %[[R1]], %[[R2]])
+  // CHECK: {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(1)2}, {}]>]>}
+  // CHECK-NEXT: return %[[S]]
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}> ({ ^bb0(%a: tensor<f32>, %b: tensor<f32>): %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32> }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(1)2}, {}]>]>} : (tensor<4x4xf32>, tensor<4x1xi32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
