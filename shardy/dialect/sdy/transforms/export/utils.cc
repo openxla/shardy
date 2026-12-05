@@ -831,11 +831,14 @@ std::optional<ReductionOp> getReductionType(Operation* op) {
   if (auto scatterOp = dyn_cast<stablehlo::ScatterOp>(op)) {
     return getReductionType(scatterOp.getUpdateComputation());
   }
-  if (auto gatherOp = dyn_cast<stablehlo::GatherOp>(op)) {
-    // Zeroless floats lack an additive zero; defer masking to
-    // ConvertGlobalToLocal.
-    auto fTy = dyn_cast<FloatType>(gatherOp.getType().getElementType());
-    if (fTy && !APFloat::semanticsHasZero(fTy.getFloatSemantics())) {
+  // Zeroless float gathers lack an additive zero, and unsigned or zeroless
+  // float contractions cannot represent zero or negative partial sums; defer
+  // reduction lowering to ConvertGlobalToLocal.
+  if (isa<stablehlo::GatherOp, stablehlo::DotOp, stablehlo::DotGeneralOp,
+          stablehlo::ConvolutionOp>(op)) {
+    Type elemType = getElementTypeOrSelf(op->getResult(0));
+    if (isZerolessFloat(elemType) ||
+        (!isa<stablehlo::GatherOp>(op) && isUnsignedFloat(elemType))) {
       return std::nullopt;
     }
   }
