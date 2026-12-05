@@ -786,6 +786,19 @@ bool overlaps(ArrayRef<AxisRefAttr> axisRefs,
   return false;
 }
 
+bool canCoexistWithoutOverlap(AxisRefAttr axisRef, AxisRefAttr otherAxisRef) {
+  return !axisRef.overlaps(otherAxisRef) && axisRef.canCoexist(otherAxisRef);
+}
+
+bool canCoexistWithoutOverlap(ArrayRef<AxisRefAttr> axisRefs,
+                              ArrayRef<AxisRefAttr> otherAxisRefs) {
+  return llvm::all_of(axisRefs, [&](AxisRefAttr axisRef) {
+    return llvm::all_of(otherAxisRefs, [&](AxisRefAttr otherAxisRef) {
+      return canCoexistWithoutOverlap(axisRef, otherAxisRef);
+    });
+  });
+}
+
 namespace {
 
 // Implements an N-dimensional array with dynamic shape and data, which is

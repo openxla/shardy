@@ -598,6 +598,14 @@ void truncateAxesByRemovingOverlaps(SmallVector<AxisRefAttr>& axes,
 bool overlaps(ArrayRef<AxisRefAttr> axisRefs,
               ArrayRef<AxisRefAttr> otherAxisRefs);
 
+// Returns whether `axisRef` and `otherAxisRef` can coexist without overlapping.
+bool canCoexistWithoutOverlap(AxisRefAttr axisRef, AxisRefAttr otherAxisRef);
+
+// Returns whether every axis in `axisRefs` can coexist without overlapping with
+// every axis in `otherAxisRefs`.
+bool canCoexistWithoutOverlap(ArrayRef<AxisRefAttr> axisRefs,
+                              ArrayRef<AxisRefAttr> otherAxisRefs);
+
 // Returns all axes or sub-axes in the `mesh`, such that sub-axes are derived
 // from `shardingOrAxisList` (including unreduced axes but not replicated)
 // and sorted by their order in the mesh. For example, given mesh <"x"=2,
