@@ -332,3 +332,30 @@ func.func @unused_input_not_donated(%arg0: !mesh_1_tensor, %unused_arg1: !mesh_1
 
   func.return %0 : !mesh_1_tensor
 }
+
+!mesh_1_c64 = !mpmd.mesh_tensor<"m1", tensor<4x8xcomplex<f32>>>
+!mesh_1_c128 = !mpmd.mesh_tensor<"m1", tensor<4x8xcomplex<f64>>>
+
+// CHECK-LABEL: func @complex_mesh_tensors
+func.func @complex_mesh_tensors(
+    %arg0: !mesh_1_c64 {jax.buffer_donor = true}, %arg1: !mesh_1_c128)
+    -> (!mesh_1_c64) attributes {
+    "topology"=#mpmd.topology<<"m1": <["x"=4]>>>} {
+  // %arg1 (4 * 8 * 16 = 512 bytes) is live across f1.
+  // CHECK: mpmd.fragment
+  // CHECK-SAME: reserved_hbm_bytes = 512
+  %0 = mpmd.fragment<mesh="m1", origin=["f1"]> (%arg0)
+    (%arg2: tensor<4x8xcomplex<f32>>) {
+    mpmd.return %arg2 : tensor<4x8xcomplex<f32>>
+  } : (!mesh_1_c64) -> !mesh_1_c64
+
+  // %0 (4 * 8 * 8 = 256 bytes) is live across f2; donated %arg0 is dead.
+  // CHECK: mpmd.fragment
+  // CHECK-SAME: reserved_hbm_bytes = 256
+  %1 = mpmd.fragment<mesh="m1", origin=["f2"]> (%arg1)
+    (%arg2: tensor<4x8xcomplex<f64>>) {
+    mpmd.return %arg2 : tensor<4x8xcomplex<f64>>
+  } : (!mesh_1_c128) -> !mesh_1_c128
+
+  func.return %0 : !mesh_1_c64
+}
