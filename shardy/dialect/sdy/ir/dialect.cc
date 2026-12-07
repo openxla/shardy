@@ -658,7 +658,7 @@ DimensionShardingAttr DimensionShardingAttr::getSharded(
 }
 
 int64_t DimensionShardingAttr::getShardedSize(MeshAttr mesh) const {
-  return std::accumulate(axis_begin(), axis_end(), 1,
+  return std::accumulate(axis_begin(), axis_end(), int64_t{1},
                          [mesh](int64_t cur, AxisRefAttr axis) {
                            return cur * axis.getSize(mesh);
                          });

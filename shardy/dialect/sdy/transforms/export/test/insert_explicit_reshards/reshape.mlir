@@ -4,6 +4,7 @@ sdy.mesh @mesh = <["x"=4, "y"=2]>
 sdy.mesh @mesh_xyz = <["x"=4, "y"=2, "z"=4]>
 sdy.mesh @mesh_6_4k = <["x"=6, "y"=4096]>
 sdy.mesh @mesh_seq = <["seq"=128]>
+sdy.mesh @mesh_y2_x8_z4 = <["y"=2, "x"=8, "z"=4]>
 
 // CHECK-LABEL: func @reshape
 func.func @reshape(%arg0: tensor<16x2x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}, {}]>}) -> (tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y", "x"}]>}) {
@@ -486,6 +487,44 @@ func.func @reshape_structurally_aligned_overflow_axis(
     sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {"y"}, {}]>]>
   } : (tensor<2x3x14x5xi32>) -> tensor<3x2x7x10xi32>
   return %0 : tensor<3x2x7x10xi32>
+}
+
+// CHECK-LABEL: func @reshape_oversharded_dim_boundary_collision
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2x2x6xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"y", "x":(1)2}, {}, {"z"}]>})
+func.func @reshape_oversharded_dim_boundary_collision(
+    %arg0: tensor<2x2x6xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"y", "x":(1)2}, {}, {"z"}]>})
+    -> (tensor<2x1x2x3x2xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"y"}, {"x":(1)2}, {}, {"z"}, {}]>}) {
+  // CHECK-NEXT: %[[IN:.*]] = sdy.reshard %[[ARG0]] <@mesh_y2_x8_z4, [{"y"}, {"x":(1)2}, {}]> : tensor<2x2x6xf32>
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %[[IN]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2_x8_z4, [{"y"}, {}, {"x":(1)2}, {}, {}]>]>} : (tensor<2x2x6xf32>) -> tensor<2x1x2x3x2xf32>
+  // CHECK-NEXT: %[[OUT:.*]] = sdy.reshard %[[RESHAPE]] <@mesh_y2_x8_z4, [{"y"}, {"x":(1)2}, {}, {"z"}, {}]> : tensor<2x1x2x3x2xf32>
+  // CHECK-NEXT: return %[[OUT]] : tensor<2x1x2x3x2xf32>
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2_x8_z4, [{"y"}, {"x":(1)2}, {}, {"z"}, {}]>]>} : (tensor<2x2x6xf32>) -> tensor<2x1x2x3x2xf32>
+  return %0 : tensor<2x1x2x3x2xf32>
+}
+
+// CHECK-LABEL: func @reshape_oversharded_minor_subaxis_interior_hole
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4x6xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"x"}, {"z"}]>})
+func.func @reshape_oversharded_minor_subaxis_interior_hole(
+    %arg0: tensor<4x6xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"x"}, {"z"}]>})
+    -> (tensor<2x2x3x2xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"x":(1)2}, {"x":(2)4}, {"z"}, {}]>}) {
+  // CHECK-NEXT: %[[IN:.*]] = sdy.reshard %[[ARG0]] <@mesh_y2_x8_z4, [{"x":(1)4}, {}]> : tensor<4x6xf32>
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %[[IN]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2_x8_z4, [{"x":(1)2}, {"x":(2)2}, {}, {}]>]>} : (tensor<4x6xf32>) -> tensor<2x2x3x2xf32>
+  // CHECK-NEXT: %[[OUT:.*]] = sdy.reshard %[[RESHAPE]] <@mesh_y2_x8_z4, [{"x":(1)2}, {"x":(2)4}, {"z"}, {}]> : tensor<2x2x3x2xf32>
+  // CHECK-NEXT: return %[[OUT]] : tensor<2x2x3x2xf32>
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2_x8_z4, [{"x":(1)2}, {"x":(2)4}, {"z"}, {}]>]>} : (tensor<4x6xf32>) -> tensor<2x2x3x2xf32>
+  return %0 : tensor<2x2x3x2xf32>
+}
+
+// CHECK-LABEL: func @reshape_outer_padded_comm_free
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<3x2xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"x":(1)4}, {"x":(4)2}]>})
+func.func @reshape_outer_padded_comm_free(
+    %arg0: tensor<3x2xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"x":(1)4}, {"x":(4)2}]>})
+    -> (tensor<6xf32> {sdy.sharding = #sdy.sharding<@mesh_y2_x8_z4, [{"x"}]>}) {
+  // CHECK-NOT: sdy.reshard
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %[[ARG0]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2_x8_z4, [{"x"}]>]>} : (tensor<3x2xf32>) -> tensor<6xf32>
+  // CHECK-NEXT: return %[[RESHAPE]] : tensor<6xf32>
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2_x8_z4, [{"x"}]>]>} : (tensor<3x2xf32>) -> tensor<6xf32>
+  return %0 : tensor<6xf32>
 }
 
 

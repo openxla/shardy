@@ -684,6 +684,13 @@ TEST_F(DialectTest, DimensionShardingAttrGetShardedSize) {
 
   EXPECT_EQ(dimShardings[0].getShardedSize(mesh), 8);
   EXPECT_EQ(dimShardings[1].getShardedSize(mesh), 3);
+
+  auto largeMesh =
+      MeshAttr::get(&context, {MeshAxisAttr::get(&context, "x", 65536),
+                               MeshAxisAttr::get(&context, "y", 65536)});
+  DimensionShardingAttr largeDimSharding =
+      createDimSharding({createAxis("x"), createAxis("y")});
+  EXPECT_EQ(largeDimSharding.getShardedSize(largeMesh), int64_t{4294967296});
 }
 
 TEST_F(DialectTest, TensorMappingAttrContainsFactor) {

@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <cassert>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -67,12 +66,6 @@ namespace mlir {
 namespace sdy {
 
 namespace {
-
-// Returns whether two double-precision floating point numbers are nearly equal
-// within a small epsilon tolerance.
-bool isNear(double a, double b, double epsilon = 1e-6) {
-  return std::abs(a - b) < epsilon;
-}
 
 using func::CallOp;
 using func::FuncOp;
@@ -157,16 +150,16 @@ bool isScalar(Value value) {
 }
 
 int64_t getTotalAxesSize(ArrayRef<MeshAxisAttr> axes) {
-  return std::accumulate(
-      axes.begin(), axes.end(), 1,
-      [](int64_t cur, MeshAxisAttr axis) { return cur * axis.getSize(); });
+  return llvm::accumulate(axes, int64_t{1}, [](int64_t cur, MeshAxisAttr axis) {
+    return cur * axis.getSize();
+  });
 }
 
 int64_t getTotalAxesSize(ArrayRef<AxisRefAttr> axes, MeshAttr mesh) {
-  return std::accumulate(axes.begin(), axes.end(), 1,
-                         [mesh](int64_t cur, AxisRefAttr axis) {
-                           return cur * axis.getSize(mesh);
-                         });
+  return llvm::accumulate(axes, int64_t{1},
+                          [mesh](int64_t cur, AxisRefAttr axis) {
+                            return cur * axis.getSize(mesh);
+                          });
 }
 
 MeshOp getMeshOp(Operation* op, SymbolRefAttr meshSymName) {
@@ -1503,47 +1496,94 @@ namespace {
 
 struct AxisStrideInfo {
   AxisRefAttr axis;
-  double stride;
-  int64_t prefixSize;
-  int64_t dimSize;
+  int64_t stride;
 };
 
-int64_t getPrefixSize(RankedTensorType type, int64_t dim) {
-  int64_t size = 1;
-  for (int64_t d = 0; d < dim; ++d) {
-    size *= type.getDimSize(d);
+struct ExactGroupStrides {
+  int64_t paddedVolume;
+  SmallVector<AxisStrideInfo> axisStrides;
+};
+
+struct GroupAxisInfo {
+  AxisRefAttr axis;
+  int64_t localPrefixSize;
+  // Remaining divisor of dimSize after strictly preceding major axes on the
+  // same dimension, or 0 if dimSize is not divisible by those axes.
+  int64_t remainingDimSize;
+  bool isOversharded;
+  bool isMerged = false;
+};
+
+// Computes the product of axis sizes in axes under mesh, returning std::nullopt
+// if any axis size is non-positive or the product overflows int64_t.
+std::optional<int64_t> getCheckedAxesSize(ArrayRef<AxisRefAttr> axes,
+                                          MeshAttr mesh) {
+  int64_t totalSize = 1;
+  for (AxisRefAttr axis : axes) {
+    int64_t axisSize = axis.getSize(mesh);
+    if (axisSize <= 0 || llvm::MulOverflow(totalSize, axisSize, totalSize)) {
+      return std::nullopt;
+    }
   }
-  return size;
+  return totalSize;
 }
 
-// Calculates linear stride for every axis in the sharding.
-SmallVector<AxisStrideInfo> getAxisStrides(TensorShardingAttr sharding,
-                                           RankedTensorType type, MeshAttr mesh,
-                                           bool allowNonDivisible) {
+// Computes the group padded volume and group-local linear strides for exact
+// (divisible) reshape equivalence over dimensions [startDim, lastDim), or
+// returns std::nullopt if padding a non-leading dimension creates an interior
+// padding hole or if padded sizes/strides overflow int64_t.
+std::optional<ExactGroupStrides> getGroupExactAxisStrides(
+    TensorShardingAttr sharding, RankedTensorType type, MeshAttr mesh,
+    int64_t startDim, int64_t lastDim) {
+  int64_t prefixPadded = 1;
+  for (int64_t d = startDim; d < lastDim; ++d) {
+    int64_t dimSize = type.getDimSize(d);
+    std::optional<int64_t> shardedSize =
+        getCheckedAxesSize(sharding.getDimShardings()[d].getAxes(), mesh);
+    if (dimSize <= 0 || !shardedSize) {
+      return std::nullopt;
+    }
+    int64_t tileSize = llvm::divideCeil(dimSize, *shardedSize);
+    int64_t padded = 0;
+    if (llvm::MulOverflow(tileSize, *shardedSize, padded)) {
+      return std::nullopt;
+    }
+    // Any padding after an earlier dimension whose padded size exceeds 1
+    // introduces interior padding holes within the flattened group.
+    if (padded != dimSize && prefixPadded > 1) {
+      return std::nullopt;
+    }
+    if (llvm::MulOverflow(prefixPadded, padded, prefixPadded)) {
+      return std::nullopt;
+    }
+  }
+
   SmallVector<AxisStrideInfo> axisStrides;
-  double cumulativeDimSize = 1.0;
-  for (int64_t i = type.getRank() - 1; i >= 0; --i) {
+  int64_t cumulativeDimSize = 1;
+  for (int64_t i = lastDim - 1; i >= startDim; --i) {
     ArrayRef<AxisRefAttr> axes = sharding.getDimShardings()[i].getAxes();
-    int64_t totalAxesSize = 1;
-    for (AxisRefAttr axis : axes) {
-      totalAxesSize *= axis.getSize(mesh);
+    int64_t dimSize = type.getDimSize(i);
+    std::optional<int64_t> totalAxesSize = getCheckedAxesSize(axes, mesh);
+    if (dimSize <= 0 || !totalAxesSize) {
+      return std::nullopt;
     }
-    double currentAxisStride =
-        cumulativeDimSize *
-        (allowNonDivisible
-             ? static_cast<double>(type.getDimSize(i)) / totalAxesSize
-             : static_cast<double>(
-                   llvm::divideCeil(type.getDimSize(i), totalAxesSize)));
-    int64_t basePrefixSize = getPrefixSize(type, i);
-    int64_t precedingAxesSize = totalAxesSize;
+    int64_t tileSize = llvm::divideCeil(dimSize, *totalAxesSize);
+    int64_t padded = 0;
+    int64_t currentAxisStride = 0;
+    if (llvm::MulOverflow(tileSize, *totalAxesSize, padded) ||
+        llvm::MulOverflow(cumulativeDimSize, tileSize, currentAxisStride)) {
+      return std::nullopt;
+    }
     for (int64_t j = static_cast<int64_t>(axes.size()) - 1; j >= 0; --j) {
-      precedingAxesSize /= axes[j].getSize(mesh);
-      axisStrides.push_back({axes[j], currentAxisStride,
-                             basePrefixSize * precedingAxesSize,
-                             type.getDimSize(i)});
-      currentAxisStride *= axes[j].getSize(mesh);
+      axisStrides.push_back({axes[j], currentAxisStride});
+      if (j > 0 && llvm::MulOverflow(currentAxisStride, axes[j].getSize(mesh),
+                                     currentAxisStride)) {
+        return std::nullopt;
+      }
     }
-    cumulativeDimSize *= type.getDimSize(i);
+    if (llvm::MulOverflow(cumulativeDimSize, padded, cumulativeDimSize)) {
+      return std::nullopt;
+    }
   }
   llvm::stable_sort(axisStrides, [](const auto& a, const auto& b) {
     return a.stride < b.stride;
@@ -1552,27 +1592,104 @@ SmallVector<AxisStrideInfo> getAxisStrides(TensorShardingAttr sharding,
   for (const auto& entry : axisStrides) {
     if (!merged.empty()) {
       auto& back = merged.back();
-      AxisRefAttr prevAxis = back.axis;
-      AxisRefAttr currAxis = entry.axis;
-      if (prevAxis.getName() == currAxis.getName() &&
-          currAxis.getSubAxisPreSize() * currAxis.getSize(mesh) ==
-              prevAxis.getSubAxisPreSize() &&
-          (allowNonDivisible
-               ? (back.prefixSize == entry.prefixSize ||
-                  (back.prefixSize == entry.prefixSize * entry.dimSize &&
-                   entry.axis.getSize(mesh) == entry.dimSize))
-               : isNear(entry.stride, back.stride * prevAxis.getSize(mesh)))) {
-        int64_t minPreSize = std::min(prevAxis.getSubAxisPreSize(),
-                                      currAxis.getSubAxisPreSize());
-        int64_t size = prevAxis.getSize(mesh) * currAxis.getSize(mesh);
-        int64_t fullSize = mesh.getAxisSize(prevAxis.getName());
-        AxisRefAttr combined =
-            (minPreSize == 1 && size == fullSize)
-                ? AxisRefAttr::get(mesh.getContext(), prevAxis.getName())
-                : AxisRefAttr::get(mesh.getContext(), prevAxis.getName(),
-                                   minPreSize, size);
-        back.axis = combined;
-        back.prefixSize = std::min(back.prefixSize, entry.prefixSize);
+      int64_t mergedStride = 0;
+      if (entry.axis.canMerge(back.axis) &&
+          !llvm::MulOverflow(back.stride, back.axis.getSize(mesh),
+                             mergedStride) &&
+          entry.stride == mergedStride) {
+        back.axis = entry.axis.merge(back.axis, mesh);
+        continue;
+      }
+    }
+    merged.push_back(entry);
+  }
+  return ExactGroupStrides{prefixPadded, std::move(merged)};
+}
+
+// Returns whether a non-passthrough reshape group has identical exact
+// group-local padded volume and linear axis strides without interior holes.
+bool isExactGroupEquivalent(const ReshapeGroupInfo& group,
+                            TensorShardingAttr s1, RankedTensorType rt1,
+                            TensorShardingAttr s2, RankedTensorType rt2,
+                            MeshAttr mesh) {
+  std::optional<ExactGroupStrides> strides1 = getGroupExactAxisStrides(
+      s1, rt1, mesh, group.inStartDim, group.inLastDim);
+  std::optional<ExactGroupStrides> strides2 = getGroupExactAxisStrides(
+      s2, rt2, mesh, group.outStartDim, group.outLastDim);
+  if (!strides1 || !strides2 ||
+      strides1->paddedVolume != strides2->paddedVolume ||
+      strides1->axisStrides.size() != strides2->axisStrides.size()) {
+    return false;
+  }
+  for (auto [a, b] :
+       llvm::zip_equal(strides1->axisStrides, strides2->axisStrides)) {
+    if (a.axis != b.axis || a.stride != b.stride) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Extracts minor-to-major axis alignment infos within a non-passthrough reshape
+// group [startDim, lastDim) for allowNonDivisible=true, returning std::nullopt
+// if any axis is preceded by axes that already exhaust its dimension size.
+std::optional<SmallVector<GroupAxisInfo>> getGroupNonDivisibleAxes(
+    TensorShardingAttr sharding, RankedTensorType type, MeshAttr mesh,
+    int64_t startDim, int64_t lastDim) {
+  SmallVector<int64_t> baseLocalPrefixes(lastDim - startDim, 1);
+  for (int64_t d = startDim + 1; d < lastDim; ++d) {
+    baseLocalPrefixes[d - startDim] =
+        baseLocalPrefixes[d - 1 - startDim] * type.getDimSize(d - 1);
+  }
+
+  SmallVector<GroupAxisInfo> axisInfos;
+  for (int64_t d = lastDim - 1; d >= startDim; --d) {
+    ArrayRef<AxisRefAttr> axes = sharding.getDimShardings()[d].getAxes();
+    if (axes.empty()) {
+      continue;
+    }
+    int64_t dimSize = type.getDimSize(d);
+    int64_t baseLocalPrefix = baseLocalPrefixes[d - startDim];
+    std::optional<int64_t> checkedAxesSize = getCheckedAxesSize(axes, mesh);
+    if (dimSize <= 0 || !checkedAxesSize) {
+      return std::nullopt;
+    }
+    int64_t axesUpToJ = *checkedAxesSize;
+    for (int64_t j = static_cast<int64_t>(axes.size()) - 1; j >= 0; --j) {
+      int64_t axisSize = axes[j].getSize(mesh);
+      int64_t strictlyPreceding = axesUpToJ / axisSize;
+      // Exhausting dimSize strictly before an axis leaves non-zero coordinates
+      // all padding (or shards a size-1 dim inside a non-passthrough group).
+      if (strictlyPreceding >= dimSize) {
+        return std::nullopt;
+      }
+      axisInfos.push_back(
+          {axes[j], baseLocalPrefix * strictlyPreceding,
+           dimSize % strictlyPreceding == 0 ? dimSize / strictlyPreceding : 0,
+           axesUpToJ > dimSize});
+      axesUpToJ = strictlyPreceding;
+    }
+  }
+
+  SmallVector<GroupAxisInfo> merged;
+  for (const GroupAxisInfo& entry : axisInfos) {
+    if (!merged.empty()) {
+      GroupAxisInfo& back = merged.back();
+      // Block merges across an oversharded minor sub-axis (which leaves an
+      // interior padding hole so explicit resharding trims to the divisible
+      // sub-axis prefix rather than falling back to full replication) or
+      // non-contiguous gaps between dimensions. Distinct multi-axis shardings
+      // are not merged here and remain safe because resolve-permutation-factors
+      // still validates HALO/replication fallback.
+      int64_t expectedBackPrefix = 0;
+      if (entry.axis.canMerge(back.axis) && !back.isOversharded &&
+          entry.remainingDimSize == entry.axis.getSize(mesh) &&
+          !llvm::MulOverflow(entry.localPrefixSize, entry.remainingDimSize,
+                             expectedBackPrefix) &&
+          back.localPrefixSize == expectedBackPrefix) {
+        back.axis = entry.axis.merge(back.axis, mesh);
+        back.localPrefixSize = entry.localPrefixSize;
+        back.isMerged = true;
         continue;
       }
     }
@@ -1581,7 +1698,247 @@ SmallVector<AxisStrideInfo> getAxisStrides(TensorShardingAttr sharding,
   return merged;
 }
 
+// Returns whether a passthrough reshape group has equivalent shardings.
+// Requires exact per-dimension size and axis matches when group lengths match,
+// or requires all size-1 dimensions to be unsharded and the single non-trivial
+// dimension (if any) to have identical axes.
+bool isPassthroughGroupEquivalent(const ReshapeGroupInfo& group,
+                                  TensorShardingAttr s1, RankedTensorType rt1,
+                                  TensorShardingAttr s2, RankedTensorType rt2) {
+  int64_t inLen = group.inLastDim - group.inStartDim;
+  int64_t outLen = group.outLastDim - group.outStartDim;
+  if (inLen == outLen) {
+    bool allMatch = true;
+    for (int64_t k = 0; k < inLen; ++k) {
+      int64_t inDim = group.inStartDim + k;
+      int64_t outDim = group.outStartDim + k;
+      if (rt1.getDimSize(inDim) != rt2.getDimSize(outDim) ||
+          s1.getDimShardings()[inDim].getAxes() !=
+              s2.getDimShardings()[outDim].getAxes()) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      return true;
+    }
+  }
+
+  auto getSingleNontrivialAxes =
+      [](int64_t startDim, int64_t lastDim, TensorShardingAttr sharding,
+         RankedTensorType type) -> std::optional<ArrayRef<AxisRefAttr>> {
+    ArrayRef<AxisRefAttr> nontrivialAxes;
+    for (int64_t d = startDim; d < lastDim; ++d) {
+      ArrayRef<AxisRefAttr> axes = sharding.getDimShardings()[d].getAxes();
+      if (type.getDimSize(d) == 1) {
+        if (!axes.empty()) {
+          return std::nullopt;
+        }
+      } else {
+        nontrivialAxes = axes;
+      }
+    }
+    return nontrivialAxes;
+  };
+  std::optional<ArrayRef<AxisRefAttr>> inAxes =
+      getSingleNontrivialAxes(group.inStartDim, group.inLastDim, s1, rt1);
+  std::optional<ArrayRef<AxisRefAttr>> outAxes =
+      getSingleNontrivialAxes(group.outStartDim, group.outLastDim, s2, rt2);
+  return inAxes && outAxes && *inAxes == *outAxes;
+}
+
 }  // namespace
+
+bool ReshapeGroupInfo::hasIndivisibility(ArrayRef<int64_t> paddedInputShape,
+                                         ArrayRef<int64_t> paddedOutputShape,
+                                         RankedTensorType inType,
+                                         RankedTensorType outType) const {
+  auto checkDims = [&](int64_t startDim, int64_t lastDim,
+                       ArrayRef<int64_t> paddedShape, RankedTensorType type) {
+    for (int64_t d = startDim; d < lastDim; ++d) {
+      if (paddedShape[d] != type.getDimSize(d)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkDims(inStartDim, inLastDim, paddedInputShape, inType) ||
+         checkDims(outStartDim, outLastDim, paddedOutputShape, outType);
+}
+
+bool ReshapeGroupInfo::hasIndivisibility(TensorShardingAttr inSharding,
+                                         TensorShardingAttr outSharding,
+                                         MeshAttr mesh, RankedTensorType inType,
+                                         RankedTensorType outType) const {
+  if (!mesh || mesh.isSingleDevice()) {
+    return false;
+  }
+  auto checkDims = [&](int64_t startDim, int64_t lastDim,
+                       TensorShardingAttr sharding, RankedTensorType type) {
+    for (int64_t d = startDim; d < lastDim; ++d) {
+      std::optional<int64_t> sc =
+          getCheckedAxesSize(sharding.getDimShardings()[d].getAxes(), mesh);
+      if (!sc) {
+        return true;
+      }
+      if (*sc > 1 && type.getDimSize(d) % *sc != 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkDims(inStartDim, inLastDim, inSharding, inType) ||
+         checkDims(outStartDim, outLastDim, outSharding, outType);
+}
+
+SmallVector<AxisRefAttr> ReshapeGroupInfo::getAllAxisRefs(
+    TensorShardingAttr inSharding, TensorShardingAttr outSharding) const {
+  SmallVector<AxisRefAttr> axisRefs;
+  for (int64_t d = inStartDim; d < inLastDim; ++d) {
+    for (AxisRefAttr axis : inSharding.getDimShardings()[d].getAxes()) {
+      axisRefs.push_back(axis);
+    }
+  }
+  for (int64_t d = outStartDim; d < outLastDim; ++d) {
+    for (AxisRefAttr axis : outSharding.getDimShardings()[d].getAxes()) {
+      axisRefs.push_back(axis);
+    }
+  }
+  return axisRefs;
+}
+
+int64_t ReshapeGroupInfo::getInVolume(ArrayRef<int64_t> shape) const {
+  return std::accumulate(shape.begin() + inStartDim, shape.begin() + inLastDim,
+                         1LL, std::multiplies<int64_t>());
+}
+
+int64_t ReshapeGroupInfo::getOutVolume(ArrayRef<int64_t> shape) const {
+  return std::accumulate(shape.begin() + outStartDim,
+                         shape.begin() + outLastDim, 1LL,
+                         std::multiplies<int64_t>());
+}
+
+SmallVector<ReshapeGroupInfo> buildReshapeGroupInfos(RankedTensorType inType,
+                                                     RankedTensorType outType) {
+  SmallVector<ReshapeGroupInfo> groups;
+  int64_t inRank = inType.getRank();
+  int64_t outRank = outType.getRank();
+
+  int64_t inDim = 0;
+  int64_t outDim = 0;
+
+  auto countNonOneDims = [](RankedTensorType type, int64_t start,
+                            int64_t last) {
+    int64_t count = 0;
+    for (int64_t d = start; d < last; ++d) {
+      if (type.getDimSize(d) != 1) {
+        count++;
+      }
+    }
+    return count;
+  };
+
+  if (!inType.hasStaticShape() || !outType.hasStaticShape() ||
+      inType.getNumElements() != outType.getNumElements() ||
+      inType.getNumElements() == 0) {
+    ReshapeGroupInfo g;
+    g.inStartDim = 0;
+    g.inLastDim = inRank;
+    g.outStartDim = 0;
+    g.outLastDim = outRank;
+    g.numInNontrivialDims = countNonOneDims(inType, 0, inRank);
+    g.numOutNontrivialDims = countNonOneDims(outType, 0, outRank);
+    return {g};
+  }
+
+  while (inDim < inRank || outDim < outRank) {
+    int64_t inStart = inDim;
+    int64_t outStart = outDim;
+
+    int64_t inProd = inDim < inRank ? inType.getDimSize(inDim++) : 1;
+    int64_t outProd = outDim < outRank ? outType.getDimSize(outDim++) : 1;
+
+    while (inProd != outProd) {
+      if (inProd < outProd) {
+        SDY_CHECK(inDim < inRank);
+        inProd *= inType.getDimSize(inDim++);
+      } else {
+        SDY_CHECK(outDim < outRank);
+        outProd *= outType.getDimSize(outDim++);
+      }
+    }
+
+    ReshapeGroupInfo g;
+    g.inStartDim = inStart;
+    g.inLastDim = inDim;
+    g.outStartDim = outStart;
+    g.outLastDim = outDim;
+    g.numInNontrivialDims = countNonOneDims(inType, inStart, inDim);
+    g.numOutNontrivialDims = countNonOneDims(outType, outStart, outDim);
+
+    if (inDim - inStart > 1) {
+      SDY_CHECK(inType.getDimSize(inDim - 1) != 1);
+    }
+    if (outDim - outStart > 1) {
+      SDY_CHECK(outType.getDimSize(outDim - 1) != 1);
+    }
+
+    groups.push_back(g);
+  }
+
+  return groups;
+}
+
+bool isReshapeGroupEquivalent(const ReshapeGroupInfo& group,
+                              TensorShardingAttr s1, RankedTensorType rt1,
+                              TensorShardingAttr s2, RankedTensorType rt2,
+                              MeshAttr mesh, bool allowNonDivisible) {
+  if (!s1 || !s2 || !mesh || !rt1.hasStaticShape() || !rt2.hasStaticShape() ||
+      rt1.getEncoding() || rt2.getEncoding() ||
+      rt1.getNumElements() != rt2.getNumElements()) {
+    return false;
+  }
+  if (mesh.isSingleDevice()) {
+    return s1 == s2;
+  }
+  if (s1.getRank() != rt1.getRank() || s2.getRank() != rt2.getRank()) {
+    return false;
+  }
+  if (rt1.getNumElements() == 0) {
+    return (s1 == s2 && rt1 == rt2) ||
+           (isFullyReplicated(s1) && isFullyReplicated(s2));
+  }
+  if (group.isPassthrough()) {
+    return isPassthroughGroupEquivalent(group, s1, rt1, s2, rt2);
+  }
+  if (isExactGroupEquivalent(group, s1, rt1, s2, rt2, mesh)) {
+    return true;
+  }
+  if (!allowNonDivisible) {
+    return false;
+  }
+
+  std::optional<SmallVector<GroupAxisInfo>> axes1 = getGroupNonDivisibleAxes(
+      s1, rt1, mesh, group.inStartDim, group.inLastDim);
+  std::optional<SmallVector<GroupAxisInfo>> axes2 = getGroupNonDivisibleAxes(
+      s2, rt2, mesh, group.outStartDim, group.outLastDim);
+  if (!axes1 || !axes2 || axes1->size() != axes2->size()) {
+    return false;
+  }
+  for (auto [a, b] : llvm::zip_equal(*axes1, *axes2)) {
+    // Keep an oversharded full/unmerged axis distinct from merged sub-axes
+    // so indivisible sub-axis splits trigger prefix resharding instead of
+    // passing through as equivalent. Distinct multi-axis shardings do not
+    // merge and are handled safely downstream by resolve-permutation-factors.
+    bool overshardedVsMerged =
+        (a.isOversharded && b.isMerged) || (b.isOversharded && a.isMerged);
+    if (a.axis != b.axis || a.localPrefixSize != b.localPrefixSize ||
+        overshardedVsMerged) {
+      return false;
+    }
+  }
+  return true;
+}
 
 bool isShardingEquivalentAcrossReshapes(TensorShardingAttr s1, Type t1,
                                         TensorShardingAttr s2, Type t2,
@@ -1605,8 +1962,13 @@ bool isShardingEquivalentAcrossReshapes(TensorShardingAttr s1, Type t1,
   }
 
   // Skip optimization if there is an explicit layout in the tensors.
-  // The linear stride calculation below assumes a default row-major layout.
+  // The group stride calculation below assumes a default row-major layout.
   if (rt1.getEncoding() || rt2.getEncoding()) {
+    return false;
+  }
+
+  if (!rt1.hasStaticShape() || !rt2.hasStaticShape() ||
+      rt1.getNumElements() != rt2.getNumElements()) {
     return false;
   }
 
@@ -1615,21 +1977,21 @@ bool isShardingEquivalentAcrossReshapes(TensorShardingAttr s1, Type t1,
     return false;
   }
 
-  auto strides1 = getAxisStrides(s1, rt1, mesh, allowNonDivisible);
-  auto strides2 = getAxisStrides(s2, rt2, mesh, allowNonDivisible);
-  if (strides1.size() != strides2.size()) {
+  if (mesh.isSingleDevice()) {
+    return s1 == s2;
+  }
+
+  if (s1.getRank() != rt1.getRank() || s2.getRank() != rt2.getRank()) {
     return false;
   }
 
-  for (size_t i = 0; i < strides1.size(); ++i) {
-    if (strides1[i].axis != strides2[i].axis) {
-      return false;
-    }
-    if (allowNonDivisible) {
-      if (strides1[i].prefixSize != strides2[i].prefixSize) {
-        return false;
-      }
-    } else if (!isNear(strides1[i].stride, strides2[i].stride)) {
+  if (rt1.getNumElements() == 0) {
+    return isFullyReplicated(s1) && isFullyReplicated(s2);
+  }
+
+  for (const ReshapeGroupInfo& group : buildReshapeGroupInfos(rt1, rt2)) {
+    if (!isReshapeGroupEquivalent(group, s1, rt1, s2, rt2, mesh,
+                                  allowNonDivisible)) {
       return false;
     }
   }

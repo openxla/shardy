@@ -4016,15 +4016,13 @@ LogicalResult handleReshapeOpReplicate(stablehlo::ReshapeOp reshapeOp,
   auto origInputType = mlir::cast<RankedTensorType>(operand.getType());
   MeshAttr mesh = inSharding.getMesh(state.symbolTable);
 
-  // Find the sharding axes for which we want to remove indivisibility through
-  // replication.
+  // Find the sharding axes to replicate: any group whose input/output
+  // shardings are not communication-free (exact) across the reshape.
   SmallVector<AxisRefAttr> toRemoveAxisRefs;
   for (const ReshapeGroupInfo& g : reshapeGroups) {
-    if (g.isPassthrough()) {
-      continue;
-    }
-    if (g.hasIndivisibility(inSharding, outSharding, mesh, origInputType,
-                            resultType)) {
+    if (!isReshapeGroupEquivalent(g, inSharding, origInputType, outSharding,
+                                  resultType, mesh,
+                                  /*allowNonDivisible=*/false)) {
       SmallVector<AxisRefAttr> groupAxes =
           g.getAllAxisRefs(inSharding, outSharding);
       toRemoveAxisRefs.append(groupAxes.begin(), groupAxes.end());

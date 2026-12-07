@@ -32,6 +32,7 @@ limitations under the License.
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
@@ -241,6 +242,77 @@ bool isFullyReplicatedWithoutUnreducedAxes(TensorShardingAttr sharding);
 bool isSingleDeviceSharding(TensorShardingAttr sharding,
                             const SymbolTable& symbolTable);
 bool isSingleDeviceSharding(TensorShardingAttr sharding, Operation* op);
+
+// Information about an independent contiguous group of dimensions in a reshape
+// whose input and output volumes match. Classifies the sub-transform as
+// pass-through, split, or combine to determine communication and padding needs.
+struct ReshapeGroupInfo {
+  int64_t inStartDim = 0;
+  int64_t inLastDim = 0;
+  int64_t outStartDim = 0;
+  int64_t outLastDim = 0;
+  int64_t numInNontrivialDims = 0;
+  int64_t numOutNontrivialDims = 0;
+
+  int64_t getInIndivisibleDim() const { return inLastDim - 1; }
+  int64_t getOutIndivisibleDim() const { return outLastDim - 1; }
+
+  bool isSplit() const {
+    return numInNontrivialDims <= 1 && numOutNontrivialDims > 1;
+  }
+  bool isCombine() const {
+    return numInNontrivialDims > 1 && numOutNontrivialDims <= 1;
+  }
+  bool isPassthrough() const {
+    return numInNontrivialDims <= 1 && numOutNontrivialDims <= 1;
+  }
+  bool isNeither() const {
+    return numInNontrivialDims > 1 && numOutNontrivialDims > 1;
+  }
+
+  // Returns whether any dimension in this group is indivisible based on padded
+  // shapes.
+  bool hasIndivisibility(ArrayRef<int64_t> paddedInputShape,
+                         ArrayRef<int64_t> paddedOutputShape,
+                         RankedTensorType inType,
+                         RankedTensorType outType) const;
+
+  // Returns whether any dimension in this group is indivisible based on
+  // sharding.
+  bool hasIndivisibility(TensorShardingAttr inSharding,
+                         TensorShardingAttr outSharding, MeshAttr mesh,
+                         RankedTensorType inType,
+                         RankedTensorType outType) const;
+
+  // Returns all axis references across input and output dimensions in this
+  // group.
+  SmallVector<AxisRefAttr> getAllAxisRefs(TensorShardingAttr inSharding,
+                                          TensorShardingAttr outSharding) const;
+
+  // Returns the volume (product of dimension sizes) for input dimensions in
+  // this group.
+  int64_t getInVolume(ArrayRef<int64_t> shape) const;
+
+  // Returns the volume (product of dimension sizes) for output dimensions in
+  // this group.
+  int64_t getOutVolume(ArrayRef<int64_t> shape) const;
+};
+
+// Builds ReshapeGroupInfo instances based on cumulative shape prefix products.
+SmallVector<ReshapeGroupInfo> buildReshapeGroupInfos(RankedTensorType inType,
+                                                     RankedTensorType outType);
+
+// Checks whether the input and output shardings of group are equivalent
+// across the reshape sub-transform under mesh.
+//
+// Assumes group was built by buildReshapeGroupInfos for static row-major types
+// rt1 and rt2 with equal element counts, and that s1 and s2 are non-null
+// shardings with matching mesh, replicated axes, unreduced axes, and reduction
+// op.
+bool isReshapeGroupEquivalent(const ReshapeGroupInfo& group,
+                              TensorShardingAttr s1, RankedTensorType rt1,
+                              TensorShardingAttr s2, RankedTensorType rt2,
+                              MeshAttr mesh, bool allowNonDivisible = false);
 
 // Given two shardings for a reshape between two types, returns whether the
 // shardings are equivalent:
@@ -483,7 +555,6 @@ void inlineRegionAndConvertTerminatorOp(Region& src, Region& dst) {
     returnOp->erase();
   }
 }
-
 
 // Gets the enclosing `OpTy` of the given `op`. If the `op` is already of type
 // `OpTy`, returns it.
