@@ -49,18 +49,6 @@ namespace mlir {
 namespace sdy {
 
 namespace {
-bool hasShardedPermutationFactors(
-    const TensorFactorShardings& tensorFactorSharding,
-    OpShardingRuleAttr shardingRule) {
-  return llvm::any_of(tensorFactorSharding.factorIndexToSharding,
-                      [&](const auto& factorIndexAndSharding) {
-                        const auto& [factorIndex, factorSharding] =
-                            factorIndexAndSharding;
-                        return shardingRule.isPermutationFactor(factorIndex) &&
-                               !factorSharding.axisRefs.empty();
-                      });
-}
-
 // Returns the common axes per factor if the factor sharding is compatible.
 // Otherwise, returns empty AxesPerFactor.
 //
@@ -618,7 +606,8 @@ AxesPerFactor findCommonAxesHeuristic(
 // by the following criteria in order:
 // 1. The tensor without sharded permutation factors.
 // 2. The tensor with a larger size.
-// 3. The tensor with a larger sharding size.
+// 3. The tensor without sharded need-replication factors.
+// 4. The tensor with a larger sharding size on non-need-replication factors.
 std::pair<int64_t, int64_t> sortedTensorIndicesOnUnaryOperation(
     const ShardingProjection& shardingProjection,
     OpShardingRuleAttr shardingRule, ArrayRef<int64_t> tensorSizes,
@@ -626,13 +615,31 @@ std::pair<int64_t, int64_t> sortedTensorIndicesOnUnaryOperation(
   SmallVector<int64_t> tensorIndices = shardingRule.getNonScalarTensorIndices();
   const int64_t lhs = tensorIndices[0];
   const int64_t rhs = tensorIndices[1];
+  MeshAttr mesh = meshOp.getMesh();
 
   auto getPreferenceTuple =
-      [&](int64_t tensorIndex) -> std::tuple<bool, int64_t, int64_t> {
+      [&](int64_t tensorIndex) -> std::tuple<bool, int64_t, bool, int64_t> {
     const TensorFactorShardings& tensor =
         shardingProjection.getTensor(tensorIndex);
-    return {!hasShardedPermutationFactors(tensor, shardingRule),
-            tensorSizes[tensorIndex], tensor.getShardingSize(meshOp.getMesh())};
+    bool hasShardedPerm = false;
+    bool hasShardedNeedRep = false;
+    int64_t effectiveShardingSize = 1;
+    for (const auto& [factorIndex, factorSharding] :
+         tensor.factorIndexToSharding) {
+      if (factorSharding.axisRefs.empty()) {
+        continue;
+      }
+      if (shardingRule.isPermutationFactor(factorIndex)) {
+        hasShardedPerm = true;
+      } else if (shardingRule.isNeedReplicationFactor(factorIndex)) {
+        hasShardedNeedRep = true;
+        continue;
+      }
+      effectiveShardingSize *=
+          AxisListRef(factorSharding.axisRefs).getShardingSize(mesh);
+    }
+    return {!hasShardedPerm, tensorSizes[tensorIndex], !hasShardedNeedRep,
+            effectiveShardingSize};
   };
 
   if (getPreferenceTuple(lhs) >= getPreferenceTuple(rhs)) {
@@ -642,7 +649,8 @@ std::pair<int64_t, int64_t> sortedTensorIndicesOnUnaryOperation(
 }
 
 // Assumes that:
-// 1. Either tensor does not have factors that need replication.
+// 1. Any factors that need replication are single-sided size-1 factors (whose
+//    axes are always cleared rather than distributed to batching factors).
 // 2. Both tensors have the same mesh but may have different device orders.
 // 3. The factor shardings are not compatible.
 //
@@ -662,12 +670,18 @@ AxesPerFactor findCommonAxesOnUnaryOperation(
   AxesPerFactor factorAxisRefs(shardingRule.getNumFactors());
   SmallVector<AxisRefAttr> axesInPreferredTensor;
   for (const auto& [factorIndex, factorSharding] : preferredFactorSharding) {
+    if (shardingRule.isNeedReplicationFactor(factorIndex)) {
+      continue;
+    }
     factorAxisRefs[factorIndex] = factorSharding.axisRefs;
     axesInPreferredTensor.append(factorSharding.axisRefs.begin(),
                                  factorSharding.axisRefs.end());
   }
 
   for (const auto& [factorIndex, factorSharding] : otherFactorSharding) {
+    if (shardingRule.isNeedReplicationFactor(factorIndex)) {
+      continue;
+    }
     if (!preferredFactorSharding.contains(factorIndex)) {
       factorAxisRefs[factorIndex] = factorSharding.axisRefs;
       truncateAxesByRemovingOverlaps(factorAxisRefs[factorIndex],
@@ -799,10 +813,17 @@ AxesPerFactor findCommonAxes(const ShardingProjection& shardingProjection,
     return compatibleFactorShardings;
   }
 
-  // Handle the special case of unary operations without factors that need
-  // replication. Reshard only one of the tensors.
+  // Handle the special case of unary operations where any factors that need
+  // replication are single-sided size-1 factors (which cannot be distributed
+  // to batching factors and are simply replicated). Reshard only one of the
+  // tensors when possible.
+  auto isSingleSidedSizeOneFactor = [&](int64_t factorIndex) {
+    return shardingRule.getFactorSizes()[factorIndex] == 1 &&
+           !shardingRule.isFactorInAllNonScalarTensors(factorIndex);
+  };
   if (shardingRule.getNonScalarTensorIndices().size() == 2 &&
-      shardingRule.getNeedReplicationFactors().empty() &&
+      llvm::all_of(shardingRule.getNeedReplicationFactors(),
+                   isSingleSidedSizeOneFactor) &&
       !shardingRule.hasDimensionsWithMultipleFactors()) {
     return findCommonAxesOnUnaryOperation(shardingProjection, shardingRule,
                                           tensorSizes, meshOp);

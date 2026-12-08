@@ -24,6 +24,8 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -219,6 +221,52 @@ OpShardingRuleAttr buildCholeskyShardingRule(Operation* op,
     return d < n ? FactorType::kPassThrough : FactorType::kNeedReplication;
   };
   return OpShardingRuleBuilder(op).addPointwise(shape, getFactorType).build();
+}
+
+// Returns the reduction dimension for an ApproxTopK custom call if it is a
+// non-boolean integer in [0, rank). Reads from backend_config first and falls
+// back to mhlo.backend_config when backend_config is absent, is not a
+// dictionary, or does not contain reduction_dim.
+std::optional<int64_t> getApproxTopKReductionDim(
+    stablehlo::CustomCallOp customCall, int64_t rank) {
+  auto backendConfig =
+      dyn_cast_or_null<DictionaryAttr>(customCall.getBackendConfigAttr());
+  if (!backendConfig || !backendConfig.contains("reduction_dim")) {
+    backendConfig =
+        customCall->getAttrOfType<DictionaryAttr>("mhlo.backend_config");
+  }
+  if (!backendConfig) {
+    return std::nullopt;
+  }
+  auto dimAttr = backendConfig.getAs<IntegerAttr>("reduction_dim");
+  if (!dimAttr || isa<BoolAttr>(dimAttr)) {
+    return std::nullopt;
+  }
+  std::optional<int64_t> val = dimAttr.getValue().trySExtValue();
+  if (!val || *val < 0 || *val >= rank) {
+    return std::nullopt;
+  }
+  return *val;
+}
+
+// Infers the reduction dimension of an ApproxTopK custom call when
+// reduction_dim is absent or invalid by returning the unique dimension whose
+// input and output sizes differ.
+std::optional<int64_t> inferUniqueMismatchedDim(ArrayRef<int64_t> inShape,
+                                                ArrayRef<int64_t> outShape) {
+  std::optional<int64_t> mismatchDim;
+  for (auto [dim, dimSizes] :
+       llvm::enumerate(llvm::zip_equal(inShape, outShape))) {
+    auto [inDimSize, outDimSize] = dimSizes;
+    if (inDimSize == outDimSize) {
+      continue;
+    }
+    if (mismatchDim.has_value()) {
+      return std::nullopt;
+    }
+    mismatchDim = dim;
+  }
+  return mismatchDim;
 }
 
 }  // namespace
@@ -436,7 +484,8 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
             int64_t inDimSize = inType.getDimSize(inDim);
             if (inDimSize == 1 && outDimSize != 1) {
               // `inDim` is expanded in-place in `outDim`.
-              builder.addFactor(inDim, kNullDim, 1);
+              builder.addFactor(inDim, kNullDim, 1,
+                                FactorType::kNeedReplication);
               inDim = kNullDim;
             } else {
               // `inDim` and `outDim` are identical, thus they should be
@@ -525,10 +574,18 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
         }
 
         // Add the per-group batch size factor.
-        builder.addFactor(
-            {dimNums.getInputBatchDimension(), kNullDim},
-            dimNums.getOutputBatchDimension(),
-            outType.getDimSize(dimNums.getOutputBatchDimension()));
+        int64_t outBatchSize =
+            outType.getDimSize(dimNums.getOutputBatchDimension());
+        if (conv.getBatchGroupCount() > 1 && outBatchSize == 1) {
+          // Input batch is already mapped to the batch group count factor, so
+          // output batch is a standalone size-1 factor that needs replication.
+          builder.addFactor({kNullDim, kNullDim},
+                            dimNums.getOutputBatchDimension(), outBatchSize,
+                            FactorType::kNeedReplication);
+        } else {
+          builder.addFactor({dimNums.getInputBatchDimension(), kNullDim},
+                            dimNums.getOutputBatchDimension(), outBatchSize);
+        }
 
         if (!conservativePropagation) {
           // Only add a factor for spatial dimensions if we are not in
@@ -633,12 +690,21 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
         }
 
         // Add the per-group input feature size factor.
-        builder.addFactor(
-            {dimNums.getInputFeatureDimension(),
-             dimNums.getKernelInputFeatureDimension()},
-            kNullDim,
-            rhsType.getDimSize(dimNums.getKernelInputFeatureDimension()),
-            FactorType::kReduction);
+        int64_t kernelInputFeatureSize =
+            rhsType.getDimSize(dimNums.getKernelInputFeatureDimension());
+        if (conv.getFeatureGroupCount() > 1 && kernelInputFeatureSize == 1) {
+          // Input feature is already mapped to the feature group count factor,
+          // so kernel input feature is a standalone size-1 factor that needs
+          // replication rather than reduction.
+          builder.addFactor(
+              {kNullDim, dimNums.getKernelInputFeatureDimension()}, kNullDim,
+              kernelInputFeatureSize, FactorType::kNeedReplication);
+        } else {
+          builder.addFactor({dimNums.getInputFeatureDimension(),
+                             dimNums.getKernelInputFeatureDimension()},
+                            kNullDim, kernelInputFeatureSize,
+                            FactorType::kReduction);
+        }
 
         // Add the output feature size factor.
         if (int64_t outputFeatureSize =
@@ -804,13 +870,14 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
           //
           // Operands: [operand (array like)]
           // Results: [values, indices]
-          return OpShardingRuleBuilder(customCall)
-              .addPointwiseWithDiffTypeForMismatch(
-                  getTensorShape(customCall.getOperand(0)),
-                  getTensorShape(customCall.getResult(0)),
-                  FactorType::kNeedReplication,
-                  /*mismatchFactorIsBlocked=*/true)
-              .build();
+          ArrayRef<int64_t> inShape = getTensorShape(customCall.getOperand(0));
+          OpShardingRuleBuilder builder(customCall);
+          if (!inShape.empty()) {
+            builder.addPointwise(inShape.drop_back())
+                .addFactor(inShape.size() - 1, inShape.back(),
+                           FactorType::kNeedReplication, /*isBlocked=*/true);
+          }
+          return builder.build();
         }
         if (callTargetName == "ApproxTopK") {
           assert(customCall.getNumOperands() == 4 &&
@@ -819,21 +886,41 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
           //
           // Operands: [operand, iota, init_val (scalar), init_arg (scalar)]
           // Results: [values, indices]
+          ArrayRef<int64_t> inShape = getTensorShape(customCall.getOperand(0));
+          ArrayRef<int64_t> outShape = getTensorShape(customCall.getResult(0));
+          if (inShape.size() != outShape.size()) {
+            return OpShardingRuleAttr();
+          }
+          std::optional<int64_t> reductionDim = getApproxTopKReductionDim(
+              customCall, static_cast<int64_t>(inShape.size()));
+          if (!reductionDim) {
+            reductionDim = inferUniqueMismatchedDim(inShape, outShape);
+          }
+          if (!reductionDim) {
+            return OpShardingRuleAttr();
+          }
           OpShardingRuleBuilder builder(customCall);
-          for (auto [dim, dimSizes] : llvm::enumerate(
-                   llvm::zip_equal(getTensorShape(customCall.getOperand(0)),
-                                   getTensorShape(customCall.getResult(0))))) {
+          for (auto [dim, dimSizes] :
+               llvm::enumerate(llvm::zip_equal(inShape, outShape))) {
             auto [inDimSize, outDimSize] = dimSizes;
-            if (inDimSize == outDimSize) {
-              builder.addFactor(dim, inDimSize);
+            int64_t dimIndex = dim;
+            if (dimIndex != *reductionDim) {
+              if (inDimSize != outDimSize) {
+                return OpShardingRuleAttr();
+              }
+              builder.addFactor(dimIndex, inDimSize);
             } else {
-              // Reduction dimension.
-              int64_t rDim = dim;
-              builder.addFactor({rDim, rDim, kNullDim, kNullDim},
-                                {kNullDim, kNullDim}, inDimSize);
-              builder.addFactor(
-                  {kNullDim, kNullDim, kNullDim, kNullDim}, {rDim, rDim},
-                  outDimSize, FactorType::kNeedReplication, /*isBlocked=*/true);
+              // A size-1 reduction dimension on the input requires replication
+              // so that InsertExplicitReshardsPass does not leave it sharded on
+              // an operand-only factor.
+              builder.addFactor({dimIndex, dimIndex, kNullDim, kNullDim},
+                                {kNullDim, kNullDim}, inDimSize,
+                                inDimSize == 1 ? FactorType::kNeedReplication
+                                               : FactorType::kPassThrough);
+              builder.addFactor({kNullDim, kNullDim, kNullDim, kNullDim},
+                                {dimIndex, dimIndex}, outDimSize,
+                                FactorType::kNeedReplication,
+                                /*isBlocked=*/true);
             }
           }
           return builder.build();

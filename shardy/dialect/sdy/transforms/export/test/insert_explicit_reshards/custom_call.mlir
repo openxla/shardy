@@ -197,6 +197,50 @@ func.func @custom_call_top2_of_2d_all_same_sharding(%arg0: tensor<16x8xf32> {sdy
   return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xi32>
 }
 
+// CHECK-LABEL: func @custom_call_topk_k_equals_last_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
+func.func @custom_call_topk_k_equals_last_dim(
+    %arg0: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
+    -> (tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+        tensor<16x8xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) {
+  // CHECK-NEXT: %[[RESHARD1:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{"x", "y"}, {}]> : tensor<16x8xf32>
+  // CHECK-NEXT: %[[CUSTOM_CALL:.*]]:2 = stablehlo.custom_call @mhlo.topk(%[[RESHARD1]])
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x", "y"}, {}]>, <@mesh, [{"x", "y"}, {}]>]>}
+  // CHECK-NEXT: %[[RESHARD2:.*]] = sdy.reshard %[[CUSTOM_CALL]]#0 <@mesh, [{"x"}, {"y"}]> : tensor<16x8xf32>
+  // CHECK-NEXT: %[[RESHARD3:.*]] = sdy.reshard %[[CUSTOM_CALL]]#1 <@mesh, [{"x"}, {"y"}]> : tensor<16x8xi32>
+  // CHECK-NEXT: return %[[RESHARD2]], %[[RESHARD3]] : tensor<16x8xf32>, tensor<16x8xi32>
+  %0:2 = stablehlo.custom_call @mhlo.topk(%arg0) {
+    mhlo.attributes = {
+        k = 8 : i64,
+        largest = true},
+    mhlo.version = 1 : i64,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>, <@mesh, [{"x"}, {"y"}]>]>}
+    : (tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>)
+  return %0#0, %0#1 : tensor<16x8xf32>, tensor<16x8xi32>
+}
+
+// CHECK-LABEL: func @custom_call_topk_1d_k_equals_last_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+func.func @custom_call_topk_1d_k_equals_last_dim(
+    %arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+    -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+        tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) {
+  // CHECK-NEXT: %[[RESHARD1:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}]> : tensor<8xf32>
+  // CHECK-NEXT: %[[CUSTOM_CALL:.*]]:2 = stablehlo.custom_call @mhlo.topk(%[[RESHARD1]])
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>, <@mesh, [{}]>]>}
+  // CHECK-NEXT: %[[RESHARD2:.*]] = sdy.reshard %[[CUSTOM_CALL]]#0 <@mesh, [{"x"}]> : tensor<8xf32>
+  // CHECK-NEXT: %[[RESHARD3:.*]] = sdy.reshard %[[CUSTOM_CALL]]#1 <@mesh, [{"x"}]> : tensor<8xi32>
+  %0:2 = stablehlo.custom_call @mhlo.topk(%arg0) {
+    mhlo.attributes = {
+        k = 8 : i64,
+        largest = true},
+    mhlo.version = 1 : i64,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>, <@mesh, [{"x"}]>]>}
+    : (tensor<8xf32>) -> (tensor<8xf32>, tensor<8xi32>)
+  // CHECK-NEXT: return %[[RESHARD2]], %[[RESHARD3]] : tensor<8xf32>, tensor<8xi32>
+  return %0#0, %0#1 : tensor<8xf32>, tensor<8xi32>
+}
+
 // CHECK-LABEL: func @custom_call_approx_topk
 func.func @custom_call_approx_topk(%arg0: tensor<16x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}, %arg1: tensor<16x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x":(2)2}]>}, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(1)2}, {"y"}]>}, tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x":(1)2}]>}) {
   // NOTE: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=2} need_replication={k} blocked_propagation={k}>}
@@ -236,6 +280,64 @@ func.func @custom_call_approx_topk_majority_does_not_fit_all_factors(%arg0: tens
     called_computations = [@top_k_gt_f32_comparator], sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x":(1)2}]>, <@mesh, [{}, {"y"}]>]>} :
     (tensor<16x4xf32>, tensor<16x4xf32>, tensor<f32>, tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xf32>)
   return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xf32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_k_equals_reduction_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<16x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<16x4xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+// CHECK-SAME:  %[[ARG2:.*]]: tensor<f32>, %[[ARG3:.*]]: tensor<i32>)
+func.func @custom_call_approx_topk_k_equals_reduction_dim(
+    %arg0: tensor<16x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %arg1: tensor<16x4xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %arg2: tensor<f32>, %arg3: tensor<i32>)
+    -> (tensor<16x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+        tensor<16x4xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) {
+  // CHECK-NEXT: %[[APPROX_TOPK:.*]]:2 = stablehlo.custom_call @ApproxTopK(%[[ARG0]], %[[ARG1]], %[[ARG2]], %[[ARG3]])
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>, <@mesh, [{"x"}, {}]>]>
+  // CHECK-NEXT: %[[RESHARD0:.*]] = sdy.reshard %[[APPROX_TOPK]]#0 <@mesh, [{"x"}, {"y"}]> : tensor<16x4xf32>
+  // CHECK-NEXT: %[[RESHARD1:.*]] = sdy.reshard %[[APPROX_TOPK]]#1 <@mesh, [{"x"}, {"y"}]> : tensor<16x4xi32>
+  // CHECK-NEXT: return %[[RESHARD0]], %[[RESHARD1]] : tensor<16x4xf32>, tensor<16x4xi32>
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 1 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 4 : i64},
+    called_computations = [@top_k_gt_f32_comparator],
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>, <@mesh, [{"x"}, {"y"}]>]>} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x4xf32>, tensor<16x4xi32>)
+  return %0#0, %0#1 : tensor<16x4xf32>, tensor<16x4xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_reduction_dim_size_one
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<16x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<16x1xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+// CHECK-SAME:  %[[ARG2:.*]]: tensor<f32>, %[[ARG3:.*]]: tensor<i32>)
+func.func @custom_call_approx_topk_reduction_dim_size_one(
+    %arg0: tensor<16x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %arg1: tensor<16x1xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %arg2: tensor<f32>, %arg3: tensor<i32>)
+    -> (tensor<16x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+        tensor<16x1xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) {
+  // CHECK-NEXT: %[[RESHARD_IN0:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{"x"}, {}]> : tensor<16x1xf32>
+  // CHECK-NEXT: %[[RESHARD_IN1:.*]] = sdy.reshard %[[ARG1]] <@mesh, [{"x"}, {}]> : tensor<16x1xi32>
+  // CHECK-NEXT: %[[APPROX_TOPK:.*]]:2 = stablehlo.custom_call @ApproxTopK(%[[RESHARD_IN0]], %[[RESHARD_IN1]], %[[ARG2]], %[[ARG3]])
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>, <@mesh, [{"x"}, {}]>]>
+  // CHECK-NEXT: %[[RESHARD_OUT0:.*]] = sdy.reshard %[[APPROX_TOPK]]#0 <@mesh, [{"x"}, {"y"}]> : tensor<16x1xf32>
+  // CHECK-NEXT: %[[RESHARD_OUT1:.*]] = sdy.reshard %[[APPROX_TOPK]]#1 <@mesh, [{"x"}, {"y"}]> : tensor<16x1xi32>
+  // CHECK-NEXT: return %[[RESHARD_OUT0]], %[[RESHARD_OUT1]] : tensor<16x1xf32>, tensor<16x1xi32>
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 1 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 1 : i64},
+    called_computations = [@top_k_gt_f32_comparator],
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>, <@mesh, [{"x"}, {"y"}]>]>} :
+    (tensor<16x1xf32>, tensor<16x1xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x1xf32>, tensor<16x1xi32>)
+  return %0#0, %0#1 : tensor<16x1xf32>, tensor<16x1xi32>
 }
 
 // CHECK-LABEL: func @unregistered_custom_call_with_existing_rule
