@@ -39,14 +39,14 @@ namespace sdy {
 
 namespace {
 
-// Creates a vector of `TensorMappingAttr` corresponding to the given vector of
-// `TensorMapping`.
+// Creates a vector of TensorMappingAttr corresponding to the given vector of
+// TensorMapping.
 //
-// In addition, adds a factor of size 1 to all dimensions that don't have a
-// factor.
+// In addition, adds a need-replication factor of size 1 to all dimensions that
+// don't have a factor.
 SmallVector<TensorMappingAttr> buildTensorMappingAttrList(
     ArrayRef<TensorMapping> tensorMappings, SmallVector<int64_t>& factorSizes,
-    MLIRContext* context) {
+    SmallVector<int64_t>& needReplicationFactors, MLIRContext* context) {
   SmallVector<TensorMappingAttr> tensorMappingAttrs;
   tensorMappingAttrs.reserve(tensorMappings.size());
   for (const TensorMapping& tensorMapping : tensorMappings) {
@@ -54,8 +54,10 @@ SmallVector<TensorMappingAttr> buildTensorMappingAttrList(
     dimMappings.reserve(tensorMapping.size());
     for (const DimMapping& dimMapping : tensorMapping) {
       if (dimMapping.factorIndices.empty()) {
-        dimMappings.push_back(DimMappingAttr::get(context, factorSizes.size()));
+        int64_t factorIndex = factorSizes.size();
+        dimMappings.push_back(DimMappingAttr::get(context, factorIndex));
         factorSizes.push_back(1);
+        needReplicationFactors.push_back(factorIndex);
       } else {
         dimMappings.push_back(
             DimMappingAttr::get(context, dimMapping.factorIndices));
@@ -142,13 +144,16 @@ OpShardingRuleBuilder::OpShardingRuleBuilder(
                             op->getContext(), reserveNumFactors) {}
 
 OpShardingRuleAttr OpShardingRuleBuilder::build() {
-  // NOTE: `factorSizes` might be modified by `buildTensorMappingAttrList`,
-  // therefore we can't inline these variables.
+  // NOTE: factorSizes and needReplicationFactors might be modified by
+  // buildTensorMappingAttrList, therefore we can't inline these variables.
   int64_t originalNumFactors = factorSizes.size();
+  int64_t originalNumNeedReplicationFactors = needReplicationFactors.size();
   SmallVector<TensorMappingAttr> operandMappingAttrs =
-      buildTensorMappingAttrList(operandMappings, factorSizes, context);
+      buildTensorMappingAttrList(operandMappings, factorSizes,
+                                 needReplicationFactors, context);
   SmallVector<TensorMappingAttr> resultMappingAttrs =
-      buildTensorMappingAttrList(resultMappings, factorSizes, context);
+      buildTensorMappingAttrList(resultMappings, factorSizes,
+                                 needReplicationFactors, context);
 
   auto result = OpShardingRuleAttr::get(
       context, factorSizes, operandMappingAttrs, resultMappingAttrs,
@@ -158,6 +163,7 @@ OpShardingRuleAttr OpShardingRuleBuilder::build() {
   // Erase all added factors, to return the builder to its original state before
   // calling this method.
   factorSizes.resize(originalNumFactors);
+  needReplicationFactors.resize(originalNumNeedReplicationFactors);
   return result;
 }
 
