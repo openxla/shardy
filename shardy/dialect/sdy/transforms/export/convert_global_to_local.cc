@@ -27,6 +27,7 @@ limitations under the License.
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
@@ -123,6 +124,7 @@ void buildReduceComputation(OpWithComputation opWithComputation,
 
 struct ConversionState {
   llvm::DenseSet<Operation*> toConvertOps;
+  llvm::DenseMap<Operation*, SmallVector<AxisRefAttr>> opToManualAxes;
   int64_t nextChannelId = 0;
   int64_t replicaCount = 1;
   int64_t partitionCount = 1;
@@ -1232,6 +1234,12 @@ class CollectivePermuteOpPattern
             [&](AxisRefAttr axis) { allAxisRefs.push_back(axis); });
       }
     }
+    ArrayRef<AxisRefAttr> manualAxes;
+    if (auto it = conversionState.opToManualAxes.find(op);
+        it != conversionState.opToManualAxes.end()) {
+      manualAxes = it->second;
+    }
+    llvm::append_range(allAxisRefs, manualAxes);
     // Use outMesh as the reference for axis ordering.
     SmallVector<AxisRefAttr> allOrderedAxes = getOrderedAxisRefs(
         AxisRefListAttr::get(getContext(), allAxisRefs), outMesh);
@@ -1241,6 +1249,13 @@ class CollectivePermuteOpPattern
     // a unique logical ID in the space defined by these sharding axes.
     auto getShardingAxes = [&](TensorShardingAttr sharding) {
       SmallVector<AxisRefAttr> axes;
+      // Keep enclosing manual axes at identical positions across input and
+      // output shardings so collective permute stays within each manual shard.
+      for (AxisRefAttr atomic : allOrderedAxes) {
+        if (overlaps(atomic, manualAxes)) {
+          axes.push_back(atomic);
+        }
+      }
       for (DimensionShardingAttr dimSharding : sharding.getDimShardings()) {
         for (AxisRefAttr axis : dimSharding.getAxes()) {
           for (AxisRefAttr atomic : allOrderedAxes) {
@@ -4107,6 +4122,119 @@ void recordMainFuncShardingsOnModule(ModuleOp module, func::FuncOp mainFunc,
                                               ctx, outputShardings)));
 }
 
+// Collects enclosing manual axes for CollectivePermuteOps before conversion
+// inlines and erases ManualComputationOps, propagating across function calls.
+// Only functions that directly or transitively contain a CollectivePermuteOp
+// are tracked so shared helpers without CollectivePermuteOps are unaffected.
+LogicalResult recordManualAxes(ModuleOp module, const SymbolTable& symbolTable,
+                               ConversionState& conversionState) {
+  llvm::DenseSet<Operation*> funcsReachingCollectivePermute;
+  llvm::DenseMap<Operation*, SmallVector<Operation*>> calleeToCallers;
+  SmallVector<Operation*> reachWorklist;
+  for (func::FuncOp funcOp : module.getOps<func::FuncOp>()) {
+    funcOp.walk([&](Operation* op) {
+      if (isa<CollectivePermuteOp>(op)) {
+        if (funcsReachingCollectivePermute.insert(funcOp).second) {
+          reachWorklist.push_back(funcOp);
+        }
+      } else if (auto call = dyn_cast<func::CallOp>(op)) {
+        if (func::FuncOp callee =
+                symbolTable.lookup<func::FuncOp>(call.getCallee())) {
+          calleeToCallers[callee].push_back(funcOp);
+        }
+      }
+    });
+  }
+  while (!reachWorklist.empty()) {
+    Operation* callee = reachWorklist.pop_back_val();
+    if (auto it = calleeToCallers.find(callee); it != calleeToCallers.end()) {
+      for (Operation* caller : it->second) {
+        if (funcsReachingCollectivePermute.insert(caller).second) {
+          reachWorklist.push_back(caller);
+        }
+      }
+    }
+  }
+  if (funcsReachingCollectivePermute.empty()) {
+    return success();
+  }
+
+  llvm::DenseMap<Operation*, SmallVector<AxisRefAttr>> funcToManualAxes;
+  SmallVector<func::FuncOp> worklist;
+  auto drainWorklist = [&]() -> LogicalResult {
+    for (size_t i = 0; i < worklist.size(); ++i) {
+      func::FuncOp funcOp = worklist[i];
+      const SmallVector<AxisRefAttr> funcAxes = funcToManualAxes[funcOp];
+      bool hasConflict = false;
+      funcOp.walk([&](Operation* op) {
+        auto call = dyn_cast<func::CallOp>(op);
+        func::FuncOp callee;
+        if (call) {
+          callee = symbolTable.lookup<func::FuncOp>(call.getCallee());
+          if (!callee || !funcsReachingCollectivePermute.contains(callee)) {
+            return WalkResult::advance();
+          }
+        } else if (!isa<CollectivePermuteOp>(op)) {
+          return WalkResult::advance();
+        }
+        SmallVector<AxisRefAttr> axes = funcAxes;
+        for (auto m = op->getParentOfType<ManualComputationOp>(); m;
+             m = m->getParentOfType<ManualComputationOp>()) {
+          llvm::append_range(axes, m.getManualAxes());
+        }
+        if (call) {
+          llvm::sort(axes);
+          if (auto it = funcToManualAxes.find(callee);
+              it == funcToManualAxes.end()) {
+            funcToManualAxes.try_emplace(callee, std::move(axes));
+            worklist.push_back(callee);
+          } else if (it->second != axes) {
+            call.emitOpError() << "calls @" << call.getCallee()
+                               << " with conflicting enclosing manual axes";
+            hasConflict = true;
+            return WalkResult::interrupt();
+          }
+          return WalkResult::advance();
+        }
+        if (!axes.empty()) {
+          conversionState.opToManualAxes[op] = std::move(axes);
+        }
+        return WalkResult::advance();
+      });
+      if (hasConflict) {
+        return failure();
+      }
+    }
+    worklist.clear();
+    return success();
+  };
+
+  // Seed from entry functions (no callers in module) first so call cycles
+  // entered from an outer manual_computation inherit its axes.
+  for (func::FuncOp funcOp : module.getOps<func::FuncOp>()) {
+    if (funcsReachingCollectivePermute.contains(funcOp) &&
+        !calleeToCallers.contains(funcOp)) {
+      funcToManualAxes.try_emplace(funcOp);
+      worklist.push_back(funcOp);
+    }
+  }
+  if (failed(drainWorklist())) {
+    return failure();
+  }
+  // Handle any remaining unvisited functions (e.g., unreachable call cycles).
+  for (func::FuncOp funcOp : module.getOps<func::FuncOp>()) {
+    if (funcsReachingCollectivePermute.contains(funcOp) &&
+        !funcToManualAxes.contains(funcOp)) {
+      funcToManualAxes.try_emplace(funcOp);
+      worklist.push_back(funcOp);
+      if (failed(drainWorklist())) {
+        return failure();
+      }
+    }
+  }
+  return success();
+}
+
 // This pass converts a Shardy module with consistent sharding notations and
 // global tensor types to a module with local tensor types.
 //
@@ -4174,6 +4302,10 @@ struct ConvertGlobalToLocalPass
       conversionState.addToConvertOp(op);
     });
     conversionState.nextChannelId = getNextChannelId(module);
+
+    if (failed(recordManualAxes(module, symbolTable, conversionState))) {
+      return signalPassFailure();
+    }
 
     RewritePatternSet patterns(&getContext());
     populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(
