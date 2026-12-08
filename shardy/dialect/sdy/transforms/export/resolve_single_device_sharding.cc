@@ -244,21 +244,25 @@ LogicalResult resolveSingleDeviceOp(Operation* op, int64_t targetDeviceId,
     }
     TensorShardingAttr replicatedSharding =
         getGlobalReplicatedSharding(rankedType.getRank(), globalMeshOp);
+    RankedTensorType reduceType = getZeroMaskedSumType(rankedType, rewriter);
+    Value reduceInput = bitcastToType(loc, maskedResult, reduceType, rewriter);
     auto allReduceOp =
-        AllReduceOp::create(rewriter, loc, maskedResult, allReduceAxes,
+        AllReduceOp::create(rewriter, loc, reduceInput, allReduceAxes,
                             ReductionOp::SUM, replicatedSharding);
+    Value broadcastResult = bitcastToType(
+        loc, allReduceOp.getResult(), rankedType, rewriter, replicatedSharding);
     for (OpOperand& use : llvm::make_early_inc_range(result.getUses())) {
       if (use.getOwner() == maskedResult.getDefiningOp()) {
         continue;
       }
       if (auto reshardOp = dyn_cast<ReshardOp>(use.getOwner())) {
         if (reshardOp.getSharding() == replicatedSharding) {
-          reshardOp.replaceAllUsesWith(allReduceOp.getResult());
+          reshardOp.replaceAllUsesWith(broadcastResult);
           rewriter.eraseOp(reshardOp);
           continue;
         }
       }
-      use.set(allReduceOp.getResult());
+      use.set(broadcastResult);
     }
   }
 

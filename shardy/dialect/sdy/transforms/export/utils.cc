@@ -840,6 +840,30 @@ Attribute getReductionIdentityAttr(Type elementType, ReductionOp reductionOp,
   SDY_CHECK(false) << "Unsupported element type for reduction identity";
 }
 
+RankedTensorType getZeroMaskedSumType(RankedTensorType type,
+                                      OpBuilder& builder) {
+  if (auto floatType = dyn_cast<FloatType>(type.getElementType());
+      floatType &&
+      !getReductionIdentityAttr(floatType, ReductionOp::SUM, builder)) {
+    return type.clone(
+        builder.getIntegerType(floatType.getWidth(), /*isSigned=*/false));
+  }
+  return type;
+}
+
+Value bitcastToType(Location loc, Value value, Type targetType,
+                    OpBuilder& builder, TensorShardingAttr sharding) {
+  if (value.getType() == targetType) {
+    return value;
+  }
+  Value bitcast =
+      stablehlo::BitcastConvertOp::create(builder, loc, targetType, value);
+  if (sharding) {
+    setSharding(bitcast, sharding);
+  }
+  return bitcast;
+}
+
 bool shardyGeneratesDeviceCode(bool avoidExportForPartitioning,
                                bool enablePerInstructionPartitioning,
                                PartitionerStage partitionerStage) {

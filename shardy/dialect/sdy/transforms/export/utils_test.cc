@@ -37,6 +37,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/testing_utils.h"
+#include "shardy/dialect/sdy/ir/utils.h"
 #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -895,6 +896,43 @@ TEST_F(ExportUtilsTest, GlobalReplicatedShardingHelpers) {
       TensorShardingAttr::getFullyReplicated(&context, /*rank=*/2, "other_mesh",
                                              /*isClosed=*/true),
       globalMeshOp));
+}
+
+TEST_F(ExportUtilsTest, ZeroMaskedSumTypeAndBitcastToType) {
+  OpBuilder builder(moduleOp.get().getBodyRegion());
+  Location loc = moduleOp.get().getLoc();
+  Type f8E8M0Type = Float8E8M0FNUType::get(&context);
+  Type ui8Type = builder.getIntegerType(8, /*isSigned=*/false);
+
+  auto f8Tensor = RankedTensorType::get({4, 8}, f8E8M0Type);
+  auto ui8Tensor = RankedTensorType::get({4, 8}, ui8Type);
+  auto f32Tensor = RankedTensorType::get({4, 8}, f32Type);
+  auto i32Tensor = RankedTensorType::get({4, 8}, builder.getI32Type());
+
+  EXPECT_EQ(getZeroMaskedSumType(f8Tensor, builder), ui8Tensor);
+  EXPECT_EQ(getZeroMaskedSumType(f32Tensor, builder), f32Tensor);
+  EXPECT_EQ(getZeroMaskedSumType(i32Tensor, builder), i32Tensor);
+
+  Value zeroF8 = createZeroConstant(loc, f8Tensor, builder);
+  TensorShardingAttr sharding = TensorShardingAttr::getFullyReplicated(
+      &context, /*rank=*/2, "mesh", /*isClosed=*/true);
+
+  // Same type is a no-op and does not attach sharding.
+  Value unchanged = bitcastToType(loc, zeroF8, f8Tensor, builder, sharding);
+  EXPECT_EQ(unchanged, zeroF8);
+  EXPECT_FALSE(getSharding(unchanged));
+
+  // Different type emits a BitcastConvertOp without sharding when null.
+  Value toUi8 = bitcastToType(loc, zeroF8, ui8Tensor, builder);
+  ASSERT_NE(toUi8.getDefiningOp<stablehlo::BitcastConvertOp>(), nullptr);
+  EXPECT_EQ(toUi8.getType(), ui8Tensor);
+  EXPECT_FALSE(getSharding(toUi8));
+
+  // Different type attaches sharding when non-null.
+  Value backToF8 = bitcastToType(loc, toUi8, f8Tensor, builder, sharding);
+  ASSERT_NE(backToF8.getDefiningOp<stablehlo::BitcastConvertOp>(), nullptr);
+  EXPECT_EQ(backToF8.getType(), f8Tensor);
+  EXPECT_EQ(getSharding(backToF8), sharding);
 }
 }  // namespace
 }  // namespace sdy

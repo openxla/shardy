@@ -1006,3 +1006,59 @@ func.func @boundary_size_one_tuple_single_device(
   } : (tensor<8x16xf32>) -> tuple<tensor<8x16xf32>>
   return %0 : tuple<tensor<8x16xf32>>
 }
+
+// CHECK-LABEL: func @f8e8m0fnu_single_device_if
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
+// CHECK-SAME: -> (tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
+func.func @f8e8m0fnu_single_device_if(
+    %arg0: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
+    -> (tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
+  // CHECK-NEXT: %[[PART_ID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<ui32>
+  // CHECK-NEXT: %[[IS_DEV0:.*]] = stablehlo.compare EQ, %[[PART_ID]], %[[C0]] : (tensor<ui32>, tensor<ui32>) -> tensor<i1>
+  // CHECK-NEXT: %[[IF_RES:.*]] = "stablehlo.if"(%[[IS_DEV0]]) ({
+  // CHECK-NEXT:   %[[EXEC:.*]] = stablehlo.custom_call @SomeCustomCall(%[[ARG0]]) : (tensor<8x16xf8E8M0FNU>) -> tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT:   stablehlo.return %[[EXEC]] : tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT: }, {
+  // CHECK-NEXT:   %[[ZEROS:.*]] = stablehlo.constant dense<5.877470e-39> : tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT:   stablehlo.return %[[ZEROS]] : tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT: }) : (tensor<i1>) -> tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT: %[[TO_UI8:.*]] = stablehlo.bitcast_convert %[[IF_RES]] : (tensor<8x16xf8E8M0FNU>) -> tensor<8x16xui8>
+  // CHECK-NEXT: %[[ALL_REDUCE:.*]] = sdy.all_reduce {"x"} %[[TO_UI8]] out_sharding=<@mesh, [{}, {}]> : tensor<8x16xui8>
+  // CHECK-NEXT: %[[FROM_UI8:.*]] = stablehlo.bitcast_convert %[[ALL_REDUCE]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} : (tensor<8x16xui8>) -> tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT: return %[[FROM_UI8]] : tensor<8x16xf8E8M0FNU>
+  %0 = sdy.reshard %arg0 <@single_dev_0, []> : tensor<8x16xf8E8M0FNU>
+  %1 = stablehlo.custom_call @SomeCustomCall(%0) {
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@single_dev_0, []>]>
+  } : (tensor<8x16xf8E8M0FNU>) -> tensor<8x16xf8E8M0FNU>
+  %2 = sdy.reshard %1 <@mesh, [{}, {}]> : tensor<8x16xf8E8M0FNU>
+  return %2 : tensor<8x16xf8E8M0FNU>
+}
+
+// CHECK-LABEL: func @f8e8m0fnu_single_device_recv
+// CHECK-SAME: (%[[TOKEN:.*]]: !stablehlo.token {sdy.sharding = #sdy.sharding<@mesh, []>})
+// CHECK-SAME: -> (tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+// CHECK-SAME:     !stablehlo.token {sdy.sharding = #sdy.sharding<@mesh, []>}) {
+func.func @f8e8m0fnu_single_device_recv(
+    %token: !stablehlo.token {sdy.sharding = #sdy.sharding<@mesh, []>})
+    -> (tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+        !stablehlo.token {sdy.sharding = #sdy.sharding<@mesh, []>}) {
+  // CHECK-NEXT: %[[RECV:.*]]:2 = "stablehlo.recv"(%[[TOKEN]])
+  // CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@single_dev_0, []>, <@single_dev_0, []>]>}
+  // CHECK-NEXT: %[[PART_ID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<ui32>
+  // CHECK-NEXT: %[[IS_DEV0:.*]] = stablehlo.compare EQ, %[[PART_ID]], %[[C0]] : (tensor<ui32>, tensor<ui32>) -> tensor<i1>
+  // CHECK-NEXT: %[[ZEROS:.*]] = stablehlo.constant dense<5.877470e-39> : tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT: %[[SEL:.*]] = stablehlo.select %[[IS_DEV0]], %[[RECV]]#0, %[[ZEROS]] : tensor<i1>, tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT: %[[TO_UI8:.*]] = stablehlo.bitcast_convert %[[SEL]] : (tensor<8x16xf8E8M0FNU>) -> tensor<8x16xui8>
+  // CHECK-NEXT: %[[ALL_REDUCE:.*]] = sdy.all_reduce {"x"} %[[TO_UI8]] out_sharding=<@mesh, [{}, {}]> : tensor<8x16xui8>
+  // CHECK-NEXT: %[[FROM_UI8:.*]] = stablehlo.bitcast_convert %[[ALL_REDUCE]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} : (tensor<8x16xui8>) -> tensor<8x16xf8E8M0FNU>
+  // CHECK-NEXT: return %[[FROM_UI8]], %[[RECV]]#1 : tensor<8x16xf8E8M0FNU>, !stablehlo.token
+  %0:2 = "stablehlo.recv"(%token) <{
+    channel_handle = #stablehlo.channel_handle<handle = 2, type = 3>,
+    is_host_transfer = true
+  }> {
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@single_dev_0, []>, #sdy.sharding<@single_dev_0, []>]>
+  } : (!stablehlo.token) -> (tensor<8x16xf8E8M0FNU>, !stablehlo.token)
+  return %0#0, %0#1 : tensor<8x16xf8E8M0FNU>, !stablehlo.token
+}

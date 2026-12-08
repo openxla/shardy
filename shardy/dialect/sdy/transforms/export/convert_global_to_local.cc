@@ -3071,16 +3071,10 @@ class StablehloGatherOpPattern
     ReductionOp reductionOp =
         resSharding ? resSharding.getReductionOp() : ReductionOp::SUM;
 
-    // Zeroless float types (e.g. f8E8M0FNU) have no additive zero; bitcast to
-    // unsigned integer so 0 masks out unselected shards for SUM reduction.
     RankedTensorType origType = resultType;
-    if (auto fTy = dyn_cast<FloatType>(origType.getElementType());
-        !introducesPartialResult && fTy &&
-        !getReductionIdentityAttr(fTy, reductionOp, rewriter)) {
-      resultType = origType.clone(
-          rewriter.getIntegerType(fTy.getWidth(), /*isSigned=*/false));
-      result = stablehlo::BitcastConvertOp::create(rewriter, loc, resultType,
-                                                   result);
+    if (!introducesPartialResult && reductionOp == ReductionOp::SUM) {
+      resultType = getZeroMaskedSumType(origType, rewriter);
+      result = bitcastToType(loc, result, resultType, rewriter);
     }
 
     // Fill the out-of-bounds positions with the reduction identity.
@@ -3102,10 +3096,7 @@ class StablehloGatherOpPattern
                                           operandSharding.getMeshOrRef(),
                                           enableRGV3, conversionState, rewriter)
               .front();
-      if (resultType != origType) {
-        result = stablehlo::BitcastConvertOp::create(rewriter, loc, origType,
-                                                     result);
-      }
+      result = bitcastToType(loc, result, origType, rewriter);
     }
 
     rewriter.replaceOp(op, result);
@@ -3842,19 +3833,9 @@ class AllGatherAndSliceViaAllReducePattern
     }
 
     Location loc = op.getLoc();
-    Type reduceElemTy = elemTy;
-    RankedTensorType reduceType = localResultType;
-    Value reduceInput = agInput;
-    // Zeroless float types (e.g. f8E8M0FNU) have no additive zero; bitcast to
-    // unsigned integer so 0 masks out non-leader shards for SUM reduction.
-    if (auto fTy = dyn_cast<FloatType>(elemTy);
-        fTy && !getReductionIdentityAttr(fTy, ReductionOp::SUM, rewriter)) {
-      reduceElemTy =
-          rewriter.getIntegerType(fTy.getWidth(), /*isSigned=*/false);
-      reduceType = localResultType.clone(reduceElemTy);
-      reduceInput = stablehlo::BitcastConvertOp::create(rewriter, loc,
-                                                        reduceType, agInput);
-    }
+    RankedTensorType reduceType =
+        getZeroMaskedSumType(localResultType, rewriter);
+    Value reduceInput = bitcastToType(loc, agInput, reduceType, rewriter);
     Value masked = maskNonLeaderShardsToZero(
         loc, reduceInput, mesh, axes, conversionState, rewriter,
         /*deviceId=*/nullptr,
@@ -3864,12 +3845,10 @@ class AllGatherAndSliceViaAllReducePattern
         shloAllGather.getReplicaGroupsAttr(),
         shloAllGather.getChannelHandleAttr(),
         shloAllGather.getUseGlobalDeviceIds());
-    buildReduceComputation(allReduce, reduceElemTy, ReductionOp::SUM, rewriter);
-    Value result = allReduce.getResult(0);
-    if (reduceType != localResultType) {
-      result = stablehlo::BitcastConvertOp::create(rewriter, loc,
-                                                   localResultType, result);
-    }
+    buildReduceComputation(allReduce, reduceType.getElementType(),
+                           ReductionOp::SUM, rewriter);
+    Value result =
+        bitcastToType(loc, allReduce.getResult(0), localResultType, rewriter);
     rewriter.replaceOp(op, result);
     rewriter.eraseOp(shloAllGather);
     conversionState.removeToConvertOp(op);

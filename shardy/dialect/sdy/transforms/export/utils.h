@@ -298,6 +298,18 @@ std::optional<ReductionOp> getReductionType(Operation* op);
 Attribute getReductionIdentityAttr(Type elementType, ReductionOp reductionOp,
                                    OpBuilder& builder);
 
+// Returns `type` cloned with an equal-width unsigned integer element type if
+// its element type is a zeroless FloatType (no SUM identity, e.g. f8E8M0FNU);
+// otherwise returns `type` unchanged.
+RankedTensorType getZeroMaskedSumType(RankedTensorType type,
+                                      OpBuilder& builder);
+
+// Bitcasts `value` to `targetType` if its type differs (no-op otherwise), and
+// attaches `sharding` to the new BitcastConvertOp if non-null.
+Value bitcastToType(Location loc, Value value, Type targetType,
+                    OpBuilder& builder,
+                    TensorShardingAttr sharding = nullptr);
+
 // Zero-pads an ElementsAttr from `origType` to `paddedType`. Handles splat
 // attributes, dense attributes, and all element types (float, int, complex).
 ElementsAttr padElementsAttr(ElementsAttr elementsAttr,
