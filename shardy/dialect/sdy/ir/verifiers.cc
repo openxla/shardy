@@ -18,7 +18,6 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <functional>
-#include <numeric>
 #include <optional>
 #include <tuple>
 #include <utility>
@@ -33,6 +32,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -768,9 +768,15 @@ LogicalResult MeshAttr::verify(
   // Verify that the product of axis sizes matches the number of explicit device
   // ids.
   int64_t totalDeviceIds = deviceIds.size();
-  int64_t totalProductOfAxes = std::accumulate(
-      axes.begin(), axes.end(), 1,
-      [](int64_t cur, MeshAxisAttr axis) { return cur * axis.getSize(); });
+  int64_t totalProductOfAxes = 1;
+  for (MeshAxisAttr axis : axes) {
+    if (llvm::MulOverflow(totalProductOfAxes, axis.getSize(),
+                          totalProductOfAxes)) {
+      return emitError() << "total product of axis sizes overflows int64_t "
+                            "and cannot match total number of device ids: "
+                         << totalDeviceIds;
+    }
+  }
 
   if (totalProductOfAxes != totalDeviceIds) {
     return emitError() << "total product of axis sizes must match total number "

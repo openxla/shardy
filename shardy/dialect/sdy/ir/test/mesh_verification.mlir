@@ -32,3 +32,15 @@ sdy.mesh @mesh_duplicated_device_ids = <["a"=2], device_ids=[1, 1]>
 // -----
 // expected-error @+1 {{custom op 'sdy.mesh' sorted device ids must be iota(product(axes)), got: 1, 2}}
 sdy.mesh @mesh_out_if_bound_device_ids = <["a"=2], device_ids=[2, 1]>
+
+// -----
+// expected-error @+1 {{total product of axis sizes must match total number of device ids, got: 4294967298 != 2}}
+sdy.mesh @mesh_32bit_wrap = <["a"=4294967298, "b"=1], device_ids=[1, 0]>
+
+// -----
+// expected-error @+1 {{total product of axis sizes overflows int64_t and cannot match total number of device ids: 2}}
+sdy.mesh @mesh_overflow_explicit_device_ids = <["a"=4611686018427387904, "b"=4], device_ids=[1, 0]>
+
+// -----
+// expected-error @+1 {{total product of axis sizes overflows int64_t and cannot match total number of device ids: 4}}
+sdy.mesh @mesh_overflow_wrapped_iota_device_ids = <["a"=4611686018427387905, "b"=4], device_ids=[0, 1, 2, 3]>

@@ -97,9 +97,21 @@ def Sdy_Mesh : AttrDef<Sdy_Dialect, "Mesh"> {
     // We override the default builder to discard `device_ids` if they are iota.
     AttrBuilder<(ins "mlir::ArrayRef<MeshAxisAttr>":$axes,
                      "mlir::ArrayRef<int64_t>":$device_ids), [{
-      bool isIota = !axes.empty() &&
-                    llvm::equal(device_ids,
-                                llvm::seq<int64_t>(0, getTotalAxesSize(axes)));
+      bool isIota = false;
+      if (!axes.empty() && !device_ids.empty()) {
+        int64_t totalAxesSize = 1;
+        bool overflow = false;
+        for (MeshAxisAttr axis : axes) {
+          if (axis.getSize() <= 0 ||
+              llvm::MulOverflow(totalAxesSize, axis.getSize(), totalAxesSize)) {
+            overflow = true;
+            break;
+          }
+        }
+        isIota = !overflow &&
+                 totalAxesSize == static_cast<int64_t>(device_ids.size()) &&
+                 llvm::equal(device_ids, llvm::seq<int64_t>(0, totalAxesSize));
+      }
       return $_get($_ctxt, axes, isIota ? ArrayRef<int64_t>() : device_ids);
     }]>,
     AttrBuilder<(ins "mlir::ArrayRef<MeshAxisAttr>":$axes), [{
