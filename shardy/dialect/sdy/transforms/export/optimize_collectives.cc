@@ -15,18 +15,23 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // IWYU pragma: keep
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/IR/Types.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
+#include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "shardy/dialect/sdy/ir/dialect.h"  // IWYU pragma: keep
@@ -140,14 +145,25 @@ class BinaryOpOfAllReducePattern : public OpRewritePattern<BinaryOpTy> {
 
     Value lhsTensor = lhsAllReduce.getTensor();
     Value rhsTensor = rhsAllReduce.getTensor();
+    Type elemType = getElementTypeOrSelf(lhsTensor.getType());
     if (lhsTensor.getType() != rhsTensor.getType() ||
         lhsTensor.getType() != binaryOp.getType() ||
         hasNonSdyDiscardableAttrs(binaryOp) ||
         hasNonSdyDiscardableAttrs(lhsAllReduce) ||
         hasNonSdyDiscardableAttrs(rhsAllReduce) ||
-        (kReductionOp == ReductionOp::SUM &&
-         getElementTypeOrSelf(lhsTensor.getType()).isInteger(1))) {
+        (kReductionOp == ReductionOp::SUM && elemType.isInteger(1))) {
       return failure();
+    }
+    if constexpr (std::is_same_v<BinaryOpTy, stablehlo::SubtractOp>) {
+      if (auto floatType = dyn_cast<FloatType>(elemType)) {
+        const llvm::fltSemantics& sem = floatType.getFloatSemantics();
+        // Per shard differences can be negative or zero even when the global
+        // difference is positive, producing NaN on unsigned or zeroless floats.
+        if (!APFloat::semanticsHasSignedRepr(sem) ||
+            !APFloat::semanticsHasZero(sem)) {
+          return failure();
+        }
+      }
     }
 
     if (getSharding(lhsTensor) != getSharding(rhsTensor)) {

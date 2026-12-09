@@ -335,3 +335,65 @@ func.func @both_all_reduces_with_matching_non_sdy_attr_not_folded(
   %2 = stablehlo.maximum %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xbf16>
   return %2 : tensor<8x16xbf16>
 }
+
+// CHECK-LABEL: func @subtract_of_two_f8e8m0fnu_all_reduces_not_folded
+// CHECK-SAME:    %arg0: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+// CHECK-SAME:    %arg1: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E8M0FNU>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E8M0FNU>
+// CHECK-NEXT:  %[[SUB:.*]] = stablehlo.subtract %[[AR0]], %[[AR1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E8M0FNU>
+// CHECK-NEXT:  return %[[SUB]] : tensor<8x16xf8E8M0FNU>
+func.func @subtract_of_two_f8e8m0fnu_all_reduces_not_folded(
+    %arg0: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg1: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<8x16xf8E8M0FNU> {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E8M0FNU>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E8M0FNU>
+  %2 = stablehlo.subtract %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E8M0FNU>
+  return %2 : tensor<8x16xf8E8M0FNU>
+}
+
+// CHECK-LABEL: func @add_of_two_f8e8m0fnu_all_reduces
+// CHECK-SAME:    %arg0: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+// CHECK-SAME:    %arg1: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}
+// CHECK-NEXT:  %[[ADD:.*]] = stablehlo.add %arg0, %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E8M0FNU>
+// CHECK-NEXT:  %[[AR:.*]] = sdy.all_reduce {"x"} %[[ADD]] out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E8M0FNU>
+// CHECK-NEXT:  return %[[AR]] : tensor<8x16xf8E8M0FNU>
+func.func @add_of_two_f8e8m0fnu_all_reduces(
+    %arg0: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg1: tensor<8x16xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<8x16xf8E8M0FNU> {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E8M0FNU>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E8M0FNU>
+  %2 = stablehlo.add %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E8M0FNU>
+  return %2 : tensor<8x16xf8E8M0FNU>
+}
+
+// CHECK-LABEL: func @subtract_of_two_f8e4m3fn_all_reduces
+// CHECK-SAME:    %arg0: tensor<8x16xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+// CHECK-SAME:    %arg1: tensor<8x16xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}
+// CHECK-NEXT:  %[[SUB:.*]] = stablehlo.subtract %arg0, %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E4M3FN>
+// CHECK-NEXT:  %[[AR:.*]] = sdy.all_reduce {"x"} %[[SUB]] out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E4M3FN>
+// CHECK-NEXT:  return %[[AR]] : tensor<8x16xf8E4M3FN>
+func.func @subtract_of_two_f8e4m3fn_all_reduces(
+    %arg0: tensor<8x16xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg1: tensor<8x16xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<8x16xf8E4M3FN> {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E4M3FN>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E4M3FN>
+  %2 = stablehlo.subtract %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E4M3FN>
+  return %2 : tensor<8x16xf8E4M3FN>
+}
+
+// CHECK-LABEL: func @subtract_of_two_f8e5m3fnu_all_reduces_not_folded
+// CHECK-SAME:    %arg0: tensor<8x16xf8E5M3FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+// CHECK-SAME:    %arg1: tensor<8x16xf8E5M3FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E5M3FNU>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E5M3FNU>
+// CHECK-NEXT:  %[[SUB:.*]] = stablehlo.subtract %[[AR0]], %[[AR1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E5M3FNU>
+// CHECK-NEXT:  return %[[SUB]] : tensor<8x16xf8E5M3FNU>
+func.func @subtract_of_two_f8e5m3fnu_all_reduces_not_folded(
+    %arg0: tensor<8x16xf8E5M3FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg1: tensor<8x16xf8E5M3FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<8x16xf8E5M3FNU> {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E5M3FNU>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{"y"}, {}]> : tensor<8x16xf8E5M3FNU>
+  %2 = stablehlo.subtract %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xf8E5M3FNU>
+  return %2 : tensor<8x16xf8E5M3FNU>
+}
