@@ -22,7 +22,6 @@ from typing import Any
 from absl import logging
 import jax
 from jax.experimental import layout as jax_layout
-from jax.extend.mlir import ir
 from jax.interpreters import mlir
 from jaxlib import _sdy_mpmd as jaxlib_mpmd
 import jaxtyping
@@ -345,7 +344,7 @@ class MpmdGspmdTraced(jax.stages.Traced):
       self,
       mlir_module: mlir.ir.Module,
       partitioning_args: _MpmdPartitioningArgs,
-  ) -> tuple[ir.Module, _MpmdPartitioningArgs]:
+  ) -> tuple[mlir.ir.Module, _MpmdPartitioningArgs]:
     if self._mpmd_config.pipeline_schedule is None:
       raise ValueError('Pipeline schedule is not defined')
 
