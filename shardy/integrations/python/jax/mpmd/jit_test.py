@@ -769,8 +769,6 @@ class SdyPropagationTest(parameterized.TestCase):
     )
 
   def test_donate_with_closed_over_constants(self):
-    if not jax.config.jax_use_simplified_jaxpr_constants:
-      self.skipTest('Requires jax_use_simplified_jaxpr_constants=True')
     const_weight = np.ones((4, 4), dtype=np.float32)
 
     def fn(x, unused, y):
