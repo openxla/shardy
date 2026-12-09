@@ -69,3 +69,19 @@ func.func @convolution_batch_group_count_factor_is_not_fully_sharded(%arg0: tens
       sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [{"y"}, {"z"}, {}, {}]>]>} : (tensor<8x224x224x192xf32>, tensor<3x3x192x256xf32>) -> tensor<2x112x112x256xf32>
   return %0 : tensor<2x112x112x256xf32>
 }
+
+// CHECK-LABEL: func @convolution_size_one_spatial_dim
+func.func @convolution_size_one_spatial_dim(%arg0: tensor<2x4x1x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}, {}]>}, %arg1: tensor<1x1x8x4xf32>) -> (tensor<2x4x1x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {}, {}]>}) {
+  // CHECK: %[[CONVOLUTION:.*]] = stablehlo.convolution(%arg0, %arg1)
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}, {}]>]>}
+  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[CONVOLUTION]] <@mesh, [{}, {"y"}, {}, {}]> : tensor<2x4x1x4xf32>
+  // CHECK-NEXT: return %[[RESHARD]] : tensor<2x4x1x4xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f],
+    window = {stride = [1, 1], pad = [[0, 0], [0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {}, {}]>]>
+    } : (tensor<2x4x1x8xf32>, tensor<1x1x8x4xf32>) -> tensor<2x4x1x4xf32>
+  return %0 : tensor<2x4x1x4xf32>
+}

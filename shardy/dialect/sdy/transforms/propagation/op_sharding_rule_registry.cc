@@ -571,17 +571,24 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
                                        lhsDilation, rhsDilation)
                     ? FactorType::kPassThrough
                     : FactorType::kPermutation;
+            // Map every spatial dimension explicitly so OpShardingRuleBuilder
+            // never synthesizes an unlinked size 1 kPassThrough factor.
+            bool lhsMapped = false;
             auto addSpatialFactor = [&, lhsDim = lhsDim, rhsDim = rhsDim,
                                      outDim = outDim](int64_t factorSize,
                                                       bool isContracting) {
-              if (remainingLhsSize == 1 && factorSize > 1) {
-                // Create a single-sided kPermutation factor.
+              if ((remainingLhsSize <= 1 || factorSize <= 1) &&
+                  (isContracting || lhsMapped ||
+                   nonContractingFactorType != FactorType::kPassThrough)) {
+                // Create a single sided kPermutation or kNeedReplication
+                // factor.
                 builder.addFactor({kNullDim, isContracting ? rhsDim : kNullDim},
                                   isContracting ? kNullDim : outDim, factorSize,
-                                  FactorType::kPermutation);
-              } else if (int64_t lhsFactorSize =
-                             std::min(remainingLhsSize, factorSize);
-                         lhsFactorSize > 1) {
+                                  factorSize > 1
+                                      ? FactorType::kPermutation
+                                      : FactorType::kNeedReplication);
+              } else {
+                int64_t lhsFactorSize = std::min(remainingLhsSize, factorSize);
                 // TODO(tomnatan): A sharded spatial dimension that needs
                 // reduction also needs permutation (halo-swap), so perhaps we
                 // should add combined type or allow having both types.
@@ -590,7 +597,10 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
                                   lhsFactorSize,
                                   isContracting ? FactorType::kReduction
                                                 : nonContractingFactorType);
-                remainingLhsSize /= lhsFactorSize;
+                if (lhsFactorSize > 1) {
+                  remainingLhsSize /= lhsFactorSize;
+                }
+                lhsMapped = true;
               }
             };
             auto addNumWindowsFactor = [&]() {
@@ -605,6 +615,10 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
             } else {
               addWindowSizeFactor();
               addNumWindowsFactor();
+            }
+            if (!lhsMapped) {
+              builder.addFactor({lhsDim, kNullDim}, kNullDim, remainingLhsSize,
+                                FactorType::kNeedReplication);
             }
           }
         }
@@ -630,7 +644,8 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
         if (int64_t outputFeatureSize =
                 (outType.getDimSize(dimNums.getOutputFeatureDimension()) /
                  (conv.getBatchGroupCount() * conv.getFeatureGroupCount()));
-            outputFeatureSize > 1) {
+            outputFeatureSize > 1 || (conv.getBatchGroupCount() == 1 &&
+                                      conv.getFeatureGroupCount() == 1)) {
           builder.addFactor(
               {kNullDim, dimNums.getKernelOutputFeatureDimension()},
               dimNums.getOutputFeatureDimension(), outputFeatureSize);

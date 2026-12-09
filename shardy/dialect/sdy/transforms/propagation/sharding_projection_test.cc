@@ -1390,6 +1390,63 @@ TEST_F(ShardingProjectionBuildTest, CholeskyAndEighCustomCallNeedReplication) {
             "need_replication={j, k}>");
 }
 
+TEST_F(ShardingProjectionBuildTest,
+       ConvolutionSizeOneSpatialAndOutputFeatureFactors) {
+  constexpr StringRef kProgram = R"mlir(
+    func.func @main(%arg0: tensor<2x4x1x8xf32>, %arg1: tensor<1x1x8x4xf32>,
+                    %arg2: tensor<2x1x8xf32>, %arg3: tensor<3x8x4xf32>,
+                    %arg4: tensor<2x4x8xf32>, %arg5: tensor<1x8x4xf32>,
+                    %arg6: tensor<1x8x1xf32>) -> tensor<2x4x1x4xf32> {
+      %0 = stablehlo.convolution(%arg0, %arg1)
+          dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f],
+          window = {stride = [1, 1], pad = [[0, 0], [0, 0]]}
+          {batch_group_count = 1 : i64, feature_group_count = 1 : i64}
+          : (tensor<2x4x1x8xf32>, tensor<1x1x8x4xf32>) -> tensor<2x4x1x4xf32>
+      %1 = stablehlo.convolution(%arg2, %arg3)
+          dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+          window = {stride = [1], pad = [[1, 1]]}
+          {batch_group_count = 1 : i64, feature_group_count = 1 : i64}
+          : (tensor<2x1x8xf32>, tensor<3x8x4xf32>) -> tensor<2x1x4xf32>
+      %2 = stablehlo.convolution(%arg4, %arg5)
+          dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+          window = {stride = [4], pad = [[0, 0]]}
+          {batch_group_count = 1 : i64, feature_group_count = 1 : i64}
+          : (tensor<2x4x8xf32>, tensor<1x8x4xf32>) -> tensor<2x1x4xf32>
+      %3 = stablehlo.convolution(%arg4, %arg6)
+          dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+          window = {stride = [1], pad = [[0, 0]]}
+          {batch_group_count = 1 : i64, feature_group_count = 1 : i64}
+          : (tensor<2x4x8xf32>, tensor<1x8x1xf32>) -> tensor<2x4x1xf32>
+      return %0 : tensor<2x4x1x4xf32>
+    })mlir";
+
+  OwningOpRef<ModuleOp> module =
+      parseSourceString<ModuleOp>(kProgram, &context);
+  ASSERT_TRUE(module);
+  SmallVector<stablehlo::ConvolutionOp> convOps(
+      cast<func::FuncOp>(module->lookupSymbol("main"))
+          .getBody()
+          .front()
+          .getOps<stablehlo::ConvolutionOp>());
+  ASSERT_EQ(convOps.size(), 4);
+  constexpr StringRef kExpected[] = {
+      "<([i, j, l, n], [k, m, n, o])->([i, j, l, o]) "
+      "{i=2, j=4, k=1, l=1, m=1, n=8, o=4} reduction={n} "
+      "need_replication={k, m}>",
+      "<([i, l, m], [j, m, n])->([i, k, n]) {i=2, j=3, k=1, l=1, m=8, n=4} "
+      "reduction={m} need_replication={k, l} permutation={j}>",
+      "<([i, l, m], [k, m, n])->([i, j, n]) {i=2, j=1, k=1, l=4, m=8, n=4} "
+      "reduction={m} need_replication={j, k, l}>",
+      "<([i, j, l], [k, l, m])->([i, j, m]) {i=2, j=4, k=1, l=8, m=1} "
+      "reduction={l} need_replication={k}>",
+  };
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(strippedAttrString(getOrCreateShardingRule(convOps[i]),
+                                 /*stripMnemonic=*/true),
+              kExpected[i]);
+  }
+}
+
 }  // namespace
 }  // namespace sdy
 }  // namespace mlir
