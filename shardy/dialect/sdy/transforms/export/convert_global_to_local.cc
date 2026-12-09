@@ -247,6 +247,39 @@ class GlobalToLocalTypeConverter : public TypeConverter {
   llvm::DenseMap<Value, TensorShardingAttr> argShardings;
 };
 
+// Returns the sharding axes along 'dim', or empty if 'sharding' is null,
+// 'dim' is negative, or 'dim' exceeds its rank (for example, a rank-0
+// single-device sharding).
+ArrayRef<AxisRefAttr> getDimAxes(TensorShardingAttr sharding, int64_t dim) {
+  return (sharding && dim >= 0 && dim < sharding.getRank())
+             ? sharding.getDimShardings()[dim].getAxes()
+             : ArrayRef<AxisRefAttr>();
+}
+
+// Returns whether all 'shardings' are fully replicated (including null or
+// rank-0 single-device shardings).
+bool areAllFullyReplicated(ArrayRef<TensorShardingAttr> shardings) {
+  return llvm::all_of(shardings, [](TensorShardingAttr sharding) {
+    return isFullyReplicated(sharding);
+  });
+}
+
+// Verifies that 'inAxes' and 'outAxes' match for 'dim', emitting an op error
+// otherwise.
+LogicalResult verifyMatchingDimAxes(Operation* op, int64_t dim,
+                                    ArrayRef<AxisRefAttr> inAxes,
+                                    ArrayRef<AxisRefAttr> outAxes) {
+  if (inAxes != outAxes) {
+    return op->emitOpError()
+           << "dimension " << dim << " has mismatched sharding axes ("
+           << strippedAttrsString(inAxes) << " vs "
+           << strippedAttrsString(outAxes)
+           << "). This requires a reshard which should have been handled "
+              "by previous passes.";
+  }
+  return success();
+}
+
 Operation* createLocalGenericOp(Operation* op, ValueRange operands,
                                 const GlobalToLocalTypeConverter* typeConverter,
                                 ConversionPatternRewriter& rewriter) {
@@ -472,11 +505,14 @@ std::pair<Attribute, int64_t> getReplicaGroupsAndSize(
 // We assume if an op that can introduce partial result and produce multiple
 // results, all of its results should be sharded the same way. This is the case
 // with the current StableHLO ops.
+//
+// Precondition: 'mesh' must be non-null.
 bool doesOpIntroducePartialResult(Operation* op,
                                   ArrayRef<AxisRefAttr> reductionAxes,
-                                  StringRef opName,
+                                  StringRef opName, MeshAttr mesh,
                                   const GlobalToLocalTypeConverter* converter) {
-  auto containsReductionAxes = [&](ArrayRef<AxisRefAttr> axes, MeshAttr mesh) {
+  SDY_CHECK(mesh);
+  auto containsReductionAxes = [&](ArrayRef<AxisRefAttr> axes) {
     if (axes.empty()) {
       return false;
     }
@@ -499,9 +535,7 @@ bool doesOpIntroducePartialResult(Operation* op,
   // so we only need to inspect the first result.
   Value res = op->getResult(0);
   TensorShardingAttr resSharding = converter->getSharding(res);
-  const SymbolTable& symbolTable = converter->getSymbolTable();
-  if (resSharding && containsReductionAxes(resSharding.getUnreducedAxes(),
-                                           resSharding.getMesh(symbolTable))) {
+  if (resSharding && containsReductionAxes(resSharding.getUnreducedAxes())) {
     return true;
   }
 
@@ -510,18 +544,14 @@ bool doesOpIntroducePartialResult(Operation* op,
   // passes forgot to properly annotate the result with unreduced axes.
   return llvm::any_of(res.getUsers(), [&](Operation* user) {
     if (auto allReduce = dyn_cast<sdy::AllReduceOp>(user)) {
-      return containsReductionAxes(
-          allReduce.getReductionAxes(),
-          allReduce.getOutSharding().getMesh(symbolTable));
+      return containsReductionAxes(allReduce.getReductionAxes());
     }
     if (auto reduceScatter = dyn_cast<sdy::ReduceScatterOp>(user)) {
       SmallVector<AxisRefAttr> reduceScatterAxes;
       for (AxisRefListAttr axesList : reduceScatter.getReduceScatterAxes()) {
         llvm::append_range(reduceScatterAxes, axesList.getValue());
       }
-      return containsReductionAxes(
-          reduceScatterAxes,
-          reduceScatter.getOutSharding().getMesh(symbolTable));
+      return containsReductionAxes(reduceScatterAxes);
     }
     return false;
   });
@@ -1878,25 +1908,29 @@ class StablehloConcatenateOpPattern
     auto* converter =
         static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
     TensorShardingAttr outSharding = converter->getSharding(op.getResult());
+    SmallVector<TensorShardingAttr> operandShardings = llvm::map_to_vector(
+        op.getOperands(), [&](Value v) { return converter->getSharding(v); });
+    if (isFullyReplicated(outSharding) &&
+        areAllFullyReplicated(operandShardings)) {
+      return localizeGenericOp(op, adaptor.getOperands(), converter,
+                               conversionState, rewriter);
+    }
+
     int64_t concatDim = op.getDimension();
+    int64_t rank = op.getType().getRank();
 
     // While Shardy sharding rules make concatenating dims as kReduction
     // in some cases, and allow such dimensions to be sharded, we expected
     // previous passes to have resharded the operands to concatenate along a
     // replicated dimension.
-    if (outSharding &&
-        !outSharding.getDimShardings()[concatDim].getAxes().empty()) {
+    if (!getDimAxes(outSharding, concatDim).empty()) {
       return op.emitOpError()
              << "dimension " << concatDim
              << " is sharded but the concatenation is on this dimension.";
     }
 
-    for (auto [index, operand] : llvm::enumerate(op.getOperands())) {
-      TensorShardingAttr inSharding = converter->getSharding(operand);
-      if (isFullyReplicated(inSharding)) {
-        continue;
-      }
-      if (!inSharding.getDimShardings()[concatDim].getAxes().empty()) {
+    for (auto [index, inSharding] : llvm::enumerate(operandShardings)) {
+      if (!getDimAxes(inSharding, concatDim).empty()) {
         return op.emitOpError() << "operand " << index
                                 << " is sharded on concatenation dimension "
                                 << concatDim << ". This is not supported.";
@@ -1904,24 +1938,20 @@ class StablehloConcatenateOpPattern
 
       // Verify that sharding on all other dimensions is consistent across the
       // op.
-      for (int64_t i = 0; i < inSharding.getRank(); ++i) {
+      for (int64_t i = 0; i < rank; ++i) {
         if (i == concatDim) {
           continue;
         }
-        ArrayRef<AxisRefAttr> inAxes =
-            inSharding.getDimShardings()[i].getAxes();
-        ArrayRef<AxisRefAttr> outAxes =
-            outSharding ? outSharding.getDimShardings()[i].getAxes()
-                        : ArrayRef<AxisRefAttr>();
-        if (inAxes != outAxes) {
-          return op.emitOpError()
-                 << "dimension " << i << " has mismatched sharding axes ("
-                 << strippedAttrsString(inAxes) << " vs "
-                 << strippedAttrsString(outAxes)
-                 << "). This requires a reshard which should have been handled "
-                    "by previous passes.";
+        if (failed(verifyMatchingDimAxes(op, i, getDimAxes(inSharding, i),
+                                         getDimAxes(outSharding, i)))) {
+          return failure();
         }
       }
+    }
+
+    if (!getCommonMesh(operandShardings, {outSharding},
+                       converter->getSymbolTable())) {
+      return op.emitOpError("failed to resolve mesh");
     }
 
     // Since the concat dimension is replicated and others are consistent,
@@ -1975,10 +2005,10 @@ class StablehloConvolutionOpPattern
                                conversionState, rewriter);
     }
 
-    MeshAttr mesh;
-    for (auto sharding : {lhsSharding, rhsSharding, resultSharding}) {
-      if (sharding && (mesh = sharding.getMesh(symbolTable))) break;
-    }
+    Attribute meshOrRef = getCommonMeshOrRef({lhsSharding, rhsSharding},
+                                             {resultSharding}, symbolTable);
+    MeshAttr mesh =
+        meshOrRef ? getMeshOrLookup(symbolTable, meshOrRef) : nullptr;
     if (!mesh) {
       return op.emitOpError("failed to resolve mesh");
     }
@@ -1986,19 +2016,11 @@ class StablehloConvolutionOpPattern
     // Verify that sharding of reduction axes are handled by an sdy.all_reduce.
     SmallVector<AxisRefAttr> reductionAxes;
     auto addRhsReductionAxes = [&](int64_t dim) {
-      if (rhsSharding) {
-        for (auto axis : rhsSharding.getDimShardings()[dim].getAxes()) {
-          if (!llvm::is_contained(reductionAxes, axis)) {
-            reductionAxes.push_back(axis);
-          }
+      for (auto axis : getDimAxes(rhsSharding, dim)) {
+        if (!llvm::is_contained(reductionAxes, axis)) {
+          reductionAxes.push_back(axis);
         }
       }
-    };
-
-    auto getAxes = [&](TensorShardingAttr sharding, int64_t dim) {
-      return (sharding && dim < sharding.getRank())
-                 ? sharding.getDimShardings()[dim].getAxes()
-                 : ArrayRef<AxisRefAttr>();
     };
 
     stablehlo::ConvDimensionNumbersAttr dimNums = op.getDimensionNumbers();
@@ -2020,8 +2042,9 @@ class StablehloConvolutionOpPattern
                              dimNums.getOutputSpatialDimensions()))) {
       auto [lhsDim, rhsDim, outDim] = dims;
       if (isBatchAsSpatialDim(op, i) &&
-          getAxes(lhsSharding, lhsDim) == getAxes(rhsSharding, rhsDim) &&
-          getAxes(resultSharding, outDim) == getAxes(rhsSharding, rhsDim)) {
+          getDimAxes(lhsSharding, lhsDim) == getDimAxes(rhsSharding, rhsDim) &&
+          getDimAxes(resultSharding, outDim) ==
+              getDimAxes(rhsSharding, rhsDim)) {
         int64_t localB = localLhsType.getDimSize(lhsDim);
         if (localB > 0 && localB != op.getLhs().getType().getDimSize(lhsDim) &&
             localB == localRhsType.getDimSize(rhsDim)) {
@@ -2046,7 +2069,7 @@ class StablehloConvolutionOpPattern
     if (!reductionAxes.empty()) {
       sortAndMergeAxes(reductionAxes, mesh);
       introducesPartialResult = doesOpIntroducePartialResult(
-          op, reductionAxes, "convolution", converter);
+          op, reductionAxes, "convolution", mesh, converter);
     }
 
     // feature_group_count constrains the input feature dimension (LHS) and the
@@ -2055,13 +2078,14 @@ class StablehloConvolutionOpPattern
     // sharded the same way.
     int64_t localFeatureGroupCount = getLocalGroupCount(
         op.getFeatureGroupCount(),
-        getAxes(rhsSharding, dimNums.getKernelOutputFeatureDimension()), mesh);
+        getDimAxes(rhsSharding, dimNums.getKernelOutputFeatureDimension()),
+        mesh);
     // batch_group_count constrains the input batch dimension (LHS) and the
     // kernel output feature dimension (RHS). We only inspect the LHS batch
     // dimension for the same reason.
     int64_t localBatchGroupCount = getLocalGroupCount(
         op.getBatchGroupCount(),
-        getAxes(lhsSharding, dimNums.getInputBatchDimension()), mesh);
+        getDimAxes(lhsSharding, dimNums.getInputBatchDimension()), mesh);
 
     DenseI64ArrayAttr windowStridesAttr =
         updatedWindowAttrs ? rewriter.getDenseI64ArrayAttr(newWindowStrides)
@@ -2078,8 +2102,6 @@ class StablehloConvolutionOpPattern
 
     ValueRange results = localConv->getResults();
     if (!reductionAxes.empty() && !introducesPartialResult) {
-      Attribute meshOrRef =
-          rhsSharding ? rhsSharding.getMeshOrRef() : lhsSharding.getMeshOrRef();
       results = createAllReduceForUnreducedAxes(
           op.getLoc(), results, reductionAxes, mesh, meshOrRef, enableRGV3,
           conversionState, rewriter);
@@ -2138,7 +2160,7 @@ class StablehloDotOpPattern : public OpConversionPattern<stablehlo::DotOp> {
 
         // Verify that an AllReduce has been inserted by a previous pass unless
         // the result is explicitly unreduced.
-        if (!doesOpIntroducePartialResult(op, contractingAxes, "dot",
+        if (!doesOpIntroducePartialResult(op, contractingAxes, "dot", mesh,
                                           converter)) {
           Operation* localDot = createLocalGenericOp(op, adaptor.getOperands(),
                                                      converter, rewriter);
@@ -2211,7 +2233,7 @@ class StablehloDotGeneralOpPattern
         // Verify that an AllReduce has been inserted by a previous pass unless
         // the result is explicitly unreduced.
         if (!doesOpIntroducePartialResult(op, reductionAxes, "dot_general",
-                                          converter)) {
+                                          mesh, converter)) {
           Operation* localDotGeneral = createLocalGenericOp(
               op, adaptor.getOperands(), converter, rewriter);
           ValueRange results = createAllReduceForUnreducedAxes(
@@ -2259,32 +2281,27 @@ class StablehloDynamicSliceOpPattern
     auto localResultType =
         cast<RankedTensorType>(converter->convertType(op.getResult()));
     MeshAttr mesh =
-        inSharding ? inSharding.getMesh(converter->getSymbolTable()) : nullptr;
+        getCommonMesh({inSharding}, {outSharding}, converter->getSymbolTable());
 
     for (int64_t i = 0; i < globalInputType.getRank(); ++i) {
-      ArrayRef<AxisRefAttr> inAxes =
-          inSharding ? inSharding.getDimShardings()[i].getAxes()
-                     : ArrayRef<AxisRefAttr>();
-      ArrayRef<AxisRefAttr> outAxes =
-          outSharding ? outSharding.getDimShardings()[i].getAxes()
-                      : ArrayRef<AxisRefAttr>();
-
-      if (inAxes != outAxes) {
-        return op.emitOpError()
-               << "dimension " << i << " has mismatched sharding axes ("
-               << strippedAttrsString(inAxes) << " vs "
-               << strippedAttrsString(outAxes)
-               << "). This requires a reshard which should have been handled "
-                  "by previous passes.";
+      ArrayRef<AxisRefAttr> inAxes = getDimAxes(inSharding, i);
+      if (failed(verifyMatchingDimAxes(op, i, inAxes,
+                                       getDimAxes(outSharding, i)))) {
+        return failure();
+      }
+      if (inAxes.empty()) {
+        continue;
+      }
+      if (!mesh) {
+        return op.emitOpError("failed to resolve mesh");
       }
 
       int64_t globalSliceSize = op.getSliceSizes()[i];
-      if (!inAxes.empty() && globalSliceSize != globalInputType.getDimSize(i)) {
-        if (!mesh || inSharding.getDimShardings()[i].getShardedSize(mesh) > 1) {
-          return op.emitOpError() << "dimension " << i
-                                  << " is sharded but the slice is not a full "
-                                     "slice and requires device communication.";
-        }
+      if (globalSliceSize != globalInputType.getDimSize(i) &&
+          inSharding.getDimShardings()[i].getShardedSize(mesh) > 1) {
+        return op.emitOpError() << "dimension " << i
+                                << " is sharded but the slice is not a full "
+                                   "slice and requires device communication.";
       }
     }
 
@@ -2572,7 +2589,8 @@ class StablehloReduceOpPattern
     }
 
     if (!reductionAxes.empty() &&
-        !doesOpIntroducePartialResult(op, reductionAxes, "reduce", converter)) {
+        !doesOpIntroducePartialResult(op, reductionAxes, "reduce", mesh,
+                                      converter)) {
       auto localReduceOp = cast<stablehlo::ReduceOp>(
           createLocalGenericOp(op, adaptor.getOperands(), converter, rewriter));
       Operation* finalOp = nullptr;
@@ -3066,8 +3084,8 @@ class StablehloGatherOpPattern
         mask, bcastDims);
 
     TensorShardingAttr resSharding = getSharding(op.getResult());
-    bool introducesPartialResult =
-        doesOpIntroducePartialResult(op, reductionAxes, "gather", converter);
+    bool introducesPartialResult = doesOpIntroducePartialResult(
+        op, reductionAxes, "gather", mesh, converter);
     ReductionOp reductionOp =
         resSharding ? resSharding.getReductionOp() : ReductionOp::SUM;
 
@@ -3120,14 +3138,14 @@ class StablehloIotaOpPattern : public OpConversionPattern<stablehlo::IotaOp> {
   LogicalResult matchAndRewrite(
       stablehlo::IotaOp op, OpAdaptor,
       ConversionPatternRewriter& rewriter) const override {
-    TensorShardingAttr sharding = getSharding(op->getResult(0));
+    auto* converter =
+        static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
+    TensorShardingAttr sharding = converter->getSharding(op->getResult(0));
     if (isFullyReplicated(sharding)) {
       conversionState.removeToConvertOp(op);
       return success();
     }
 
-    auto* converter =
-        static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
     MeshAttr mesh = sharding.getMesh(converter->getSymbolTable());
     if (!mesh) {
       return op.emitOpError("failed to resolve mesh");
@@ -3315,23 +3333,26 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
         static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
     TensorShardingAttr inSharding = converter->getSharding(op.getOperand());
     TensorShardingAttr outSharding = converter->getSharding(op.getResult());
-    if (isFullyReplicated(inSharding)) {
-      // If input is fully replicated, output must also be fully replicated or
-      // else the pad op should have been converted to a pad followed by a
-      // collective to reshard its result.
-      SDY_CHECK(isFullyReplicated(outSharding));
+    if (isFullyReplicated(inSharding) && isFullyReplicated(outSharding)) {
       return localizeGenericOp(op, adaptor.getOperands(), converter,
                                conversionState, rewriter);
-    }
-    const SymbolTable& symbolTable = converter->getSymbolTable();
-    MeshAttr mesh = inSharding.getMesh(symbolTable);
-    if (!mesh) {
-      return op.emitOpError("failed to resolve mesh");
     }
 
     auto globalInputType = op.getOperand().getType();
     auto globalResultType = op.getType();
     int64_t rank = globalInputType.getRank();
+    MeshAttr mesh =
+        getCommonMesh({inSharding}, {outSharding}, converter->getSymbolTable());
+    for (int64_t i = 0; i < rank; ++i) {
+      if (failed(verifyMatchingDimAxes(op, i, getDimAxes(inSharding, i),
+                                       getDimAxes(outSharding, i)))) {
+        return failure();
+      }
+    }
+    if (!mesh) {
+      return op.emitOpError("failed to resolve mesh");
+    }
+
     int64_t numDevices = mesh.getTotalSize();
     ArrayRef<int64_t> edgePaddingLow = op.getEdgePaddingLow();
     ArrayRef<int64_t> interiorPaddingAttr = op.getInteriorPadding();
@@ -3341,32 +3362,24 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
     // Whether all devices have the same offset for a given dimension.
     BitVector isDimUniform(rank, true);
     for (int64_t i = 0; i < rank; ++i) {
-      ArrayRef<AxisRefAttr> inAxes = inSharding.getDimShardings()[i].getAxes();
-      ArrayRef<AxisRefAttr> outAxes =
-          outSharding.getDimShardings()[i].getAxes();
-      SDY_CHECK(inAxes == outAxes)
-          << "dimension " << i << " has mismatched sharding axes ("
-          << strippedAttrsString(inAxes) << " vs "
-          << strippedAttrsString(outAxes)
-          << "). This requires a reshard collective which should have been "
-             "handled "
-          << "by previous passes.";
-
+      ArrayRef<AxisRefAttr> inAxes = getDimAxes(inSharding, i);
       int64_t pLow = edgePaddingLow[i];
+      if (inAxes.empty()) {
+        llvm::fill(allOffsets[i], pLow);
+        continue;
+      }
+
       int64_t pInt = interiorPaddingAttr[i];
       int64_t totalAxesSize = getTotalAxesSize(inAxes, mesh);
-      // The input slice size per device.
-      int64_t sIn =
-          globalInputType.getDimSize(i) / (inAxes.empty() ? 1 : totalAxesSize);
-      // The output slice size per device.
-      int64_t sOut = globalResultType.getDimSize(i) /
-                     (outAxes.empty() ? 1 : totalAxesSize);
+      // The input and output slice sizes per device.
+      int64_t sIn = globalInputType.getDimSize(i) / totalAxesSize;
+      int64_t sOut = globalResultType.getDimSize(i) / totalAxesSize;
 
       for (int64_t devId = 0; devId < numDevices; ++devId) {
-        int64_t kIn = getShardIndex(devId, mesh, inAxes);
-        int64_t kOut = getShardIndex(devId, mesh, outAxes);
-        // offset = (GlobalStartOfInputData)−(GlobalStartOfOutputShard)
-        allOffsets[i][devId] = (kIn * sIn) * (pInt + 1) + pLow - (kOut * sOut);
+        int64_t shardIndex = getShardIndex(devId, mesh, inAxes);
+        // offset = (GlobalStartOfInputData) - (GlobalStartOfOutputShard)
+        //        = shardIndex * sIn * (pInt + 1) + pLow - shardIndex * sOut
+        allOffsets[i][devId] = shardIndex * (sIn * (pInt + 1) - sOut) + pLow;
         if (allOffsets[i][devId] != allOffsets[i][0]) {
           isDimUniform[i] = false;
         }
@@ -3613,20 +3626,27 @@ class StablehloScatterOpPattern
       ConversionPatternRewriter& rewriter) const override {
     auto* converter =
         static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
-    Value input = op.getInputs().front();
-    Value update = op.getUpdates().front();
-    TensorShardingAttr inputSharding = converter->getSharding(input);
-    TensorShardingAttr updateSharding = converter->getSharding(update);
-    if (isFullyReplicated(inputSharding) && isFullyReplicated(updateSharding)) {
+    SmallVector<TensorShardingAttr> operandShardings = llvm::map_to_vector(
+        op->getOperands(), [&](Value v) { return converter->getSharding(v); });
+    SmallVector<TensorShardingAttr> resultShardings = llvm::map_to_vector(
+        op->getResults(), [&](Value v) { return converter->getSharding(v); });
+    if (areAllFullyReplicated(operandShardings) &&
+        areAllFullyReplicated(resultShardings)) {
       return localizeGenericOp(op, adaptor.getOperands(), converter,
                                conversionState, rewriter);
     }
 
+    Value input = op.getInputs().front();
+    Value update = op.getUpdates().front();
+    TensorShardingAttr inputSharding = converter->getSharding(input);
+    TensorShardingAttr updateSharding = converter->getSharding(update);
     const SymbolTable& symbolTable = converter->getSymbolTable();
-    MeshAttr mesh = inputSharding ? inputSharding.getMesh(symbolTable)
-                                  : updateSharding.getMesh(symbolTable);
+    Attribute meshOrRef =
+        getCommonMeshOrRef(operandShardings, resultShardings, symbolTable);
+    MeshAttr mesh =
+        meshOrRef ? getMeshOrLookup(symbolTable, meshOrRef) : nullptr;
     if (!mesh) {
-      return op.emitError("failed to resolve mesh.");
+      return op.emitOpError("failed to resolve mesh");
     }
 
     SmallVector<AxisRefAttr> reductionAxes =
@@ -3733,10 +3753,8 @@ class StablehloScatterOpPattern
 
     ValueRange results = localScatter.getResults();
     if (!reductionAxes.empty() &&
-        !doesOpIntroducePartialResult(op, reductionAxes, "scatter",
+        !doesOpIntroducePartialResult(op, reductionAxes, "scatter", mesh,
                                       converter)) {
-      Attribute meshOrRef = inputSharding ? inputSharding.getMeshOrRef()
-                                          : updateSharding.getMeshOrRef();
       results = createAllReduceForUnreducedAxes(
           loc, results, localScatter.getUpdateComputation(), reductionAxes,
           mesh, meshOrRef, enableRGV3, conversionState, rewriter);
@@ -3886,18 +3904,14 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
     int64_t rank = globalInputType.getRank();
     newStartIndices.reserve(rank);
     newLimitIndices.reserve(rank);
+    MeshAttr mesh =
+        getCommonMesh({inSharding}, {outSharding}, converter->getSymbolTable());
 
     for (int64_t i = 0; i < rank; ++i) {
-      auto inAxes = inSharding.getDimShardings()[i].getAxes();
-      auto outAxes = outSharding.getDimShardings()[i].getAxes();
-
-      if (inAxes != outAxes) {
-        return op.emitOpError()
-               << "dimension " << i << " has mismatched sharding axes ("
-               << strippedAttrsString(inAxes) << " vs "
-               << strippedAttrsString(outAxes)
-               << "). This requires a reshard which should have been handled "
-                  "by previous passes.";
+      ArrayRef<AxisRefAttr> inAxes = getDimAxes(inSharding, i);
+      if (failed(verifyMatchingDimAxes(op, i, inAxes,
+                                       getDimAxes(outSharding, i)))) {
+        return failure();
       }
 
       int64_t globalStart = op.getStartIndices()[i];
@@ -3907,7 +3921,9 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
         newStartIndices.push_back(globalStart);
         newLimitIndices.push_back(globalLimit);
       } else {
-        MeshAttr mesh = inSharding.getMesh(converter->getSymbolTable());
+        if (!mesh) {
+          return op.emitOpError("failed to resolve mesh");
+        }
         int64_t localOutDimSize = localResultType.getDimSize(i);
         // Sharded -> Sharded. Expect a full slice or communication-free slice.
         // A communication-free [0:1] slice on a sharded dimension has its
@@ -3965,8 +3981,7 @@ class StablehloWindowedOpPattern : public OpConversionPattern<OpTy> {
     TensorShardingAttr inSharding = converter->getSharding(input);
 
     if (inSharding && !isFullyReplicated(inSharding)) {
-      const SymbolTable& symbolTable = converter->getSymbolTable();
-      MeshAttr mesh = inSharding.getMesh(symbolTable);
+      MeshAttr mesh = inSharding.getMesh(converter->getSymbolTable());
       if (!mesh) {
         return op.emitOpError("failed to resolve mesh");
       }

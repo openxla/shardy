@@ -1,5 +1,5 @@
 
-// RUN: sdy_opt %s --sdy-convert-global-to-local | FileCheck %s
+// RUN: sdy_opt %s --sdy-convert-global-to-local -split-input-file -verify-diagnostics | FileCheck %s
 
 // CHECK: sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
 sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
@@ -133,4 +133,50 @@ func.func @pad_negative_edges_interior_sharded_dim(%arg0: tensor<16x4xf32> {sdy.
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_4, [{"x"}, {}]>]>} : (tensor<16x4xf32>, tensor<f32>) -> tensor<26x4xf32>
   // CHECK: return %[[RES]] : tensor<13x4xf32>
   return %0 : tensor<26x4xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+
+func.func @mismatched_missing_in_sharding(%arg0: tensor<16x16xf32>)
+    -> (tensor<16x24xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>}) {
+  %pv = stablehlo.constant dense<0.0> : tensor<f32>
+  // expected-error @+2 {{'stablehlo.pad' op dimension 0 has mismatched sharding axes ([] vs [axis_ref"x"]). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.pad' that was explicitly marked illegal}}
+  %0 = stablehlo.pad %arg0, %pv, low=[0, 4], high=[0, 4], interior=[0, 0]
+    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_4, [{"x"}, {}]>]>} : (tensor<16x16xf32>, tensor<f32>) -> tensor<16x24xf32>
+  return %0 : tensor<16x24xf32>
+}
+
+// -----
+
+sdy.mesh @single_dev = <[], device_ids=[0]>
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+
+func.func @mismatched_single_device_out_sharding(
+    %arg0: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>})
+    -> (tensor<16x24xf32> {sdy.sharding = #sdy.sharding<@single_dev, []>}) {
+  %pv = stablehlo.constant dense<0.0> : tensor<f32>
+  // expected-error @+2 {{'stablehlo.pad' op dimension 0 has mismatched sharding axes ([axis_ref"x"] vs []). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.pad' that was explicitly marked illegal}}
+  %0 = stablehlo.pad %arg0, %pv, low=[0, 4], high=[0, 4], interior=[0, 0]
+    {sdy.sharding = #sdy.sharding_per_value<[<@single_dev, []>]>} : (tensor<16x16xf32>, tensor<f32>) -> tensor<16x24xf32>
+  return %0 : tensor<16x24xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_mesh_pad(
+    %arg0: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>})
+    -> (tensor<16x24xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) {
+  %pv = stablehlo.constant dense<0.0> : tensor<f32>
+  // expected-error @+2 {{'stablehlo.pad' op failed to resolve mesh}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.pad' that was explicitly marked illegal}}
+  %0 = stablehlo.pad %arg0, %pv, low=[0, 4], high=[0, 4], interior=[0, 0]
+    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<16x16xf32>, tensor<f32>) -> tensor<16x24xf32>
+  return %0 : tensor<16x24xf32>
 }

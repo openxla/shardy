@@ -1,4 +1,4 @@
-// RUN: sdy_opt %s --sdy-convert-global-to-local | FileCheck %s
+// RUN: sdy_opt %s --sdy-convert-global-to-local -split-input-file -verify-diagnostics | FileCheck %s
 
 // CHECK: sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
 sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
@@ -684,5 +684,115 @@ func.func @scatter_complex_mul_sharded_batch_dim(
     sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_4, [{}, {}]>]>
   } : (tensor<4x2xcomplex<f32>>, tensor<4x1xi32>, tensor<4x2xcomplex<f32>>) -> tensor<4x2xcomplex<f32>>
   return %0 : tensor<4x2xcomplex<f32>>
+}
+
+// -----
+
+sdy.mesh @empty = <[]>
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+
+// CHECK-LABEL: func @empty_mesh_input_with_sharded_update
+// CHECK:       %[[SCATTER:.*]] = "stablehlo.scatter"
+// CHECK:       "stablehlo.all_reduce"(%[[SCATTER]])
+// CHECK-SAME:    replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @mesh_2_4, axes = [#stablehlo.axis_ref<name = "x">]>
+func.func @empty_mesh_input_with_sharded_update(
+    %arg0: tensor<3x4x2xf32> {sdy.sharding = #sdy.sharding<@empty, [{}, {}, {}]>},
+    %arg1: tensor<2x3x2xi64> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {}]>},
+    %arg2: tensor<2x3x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {}]>})
+    -> tensor<3x4x2xf32> {
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) ({
+  ^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):
+    %1 = stablehlo.add %arg3, %arg4 : tensor<f32>
+    stablehlo.return %1 : tensor<f32>
+  }) {
+    scatter_dimension_numbers = #stablehlo.scatter<
+      update_window_dims = [2],
+      inserted_window_dims = [0, 1],
+      scatter_dims_to_operand_dims = [0, 1],
+      index_vector_dim = 2>,
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_4, [{}, {}, {}]>]>
+  } : (tensor<3x4x2xf32>, tensor<2x3x2xi64>, tensor<2x3x1xf32>) -> tensor<3x4x2xf32>
+  return %0 : tensor<3x4x2xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_mesh_scatter(
+    %arg0: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
+    %arg1: tensor<4x1xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>},
+    %arg2: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>})
+    -> tensor<4x2xf32> {
+  // expected-error @+2 {{'stablehlo.scatter' op failed to resolve mesh}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.scatter' that was explicitly marked illegal}}
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) ({
+  ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+    %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+    stablehlo.return %sum : tensor<f32>
+  }) {
+    scatter_dimension_numbers = #stablehlo.scatter<
+      update_window_dims = [1],
+      inserted_window_dims = [0],
+      scatter_dims_to_operand_dims = [0],
+      index_vector_dim = 1>,
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_4, [{}, {}]>]>
+  } : (tensor<4x2xf32>, tensor<4x1xi32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+  return %0 : tensor<4x2xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_result_mesh_scatter(
+    %arg0: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
+    %arg1: tensor<4x1xi32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {}]>},
+    %arg2: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {}]>})
+    -> (tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) {
+  // expected-error @+2 {{'stablehlo.scatter' op failed to resolve mesh}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.scatter' that was explicitly marked illegal}}
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) ({
+  ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+    %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+    stablehlo.return %sum : tensor<f32>
+  }) {
+    scatter_dimension_numbers = #stablehlo.scatter<
+      update_window_dims = [1],
+      inserted_window_dims = [0],
+      scatter_dims_to_operand_dims = [0],
+      index_vector_dim = 1>,
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_4_2, [{"x"}, {}]>]>
+  } : (tensor<4x2xf32>, tensor<4x1xi32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+  return %0 : tensor<4x2xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_indices_mesh_scatter(
+    %arg0: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
+    %arg1: tensor<4x1xi32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>},
+    %arg2: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {}]>})
+    -> (tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>}) {
+  // expected-error @+2 {{'stablehlo.scatter' op failed to resolve mesh}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.scatter' that was explicitly marked illegal}}
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) ({
+  ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+    %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+    stablehlo.return %sum : tensor<f32>
+  }) {
+    scatter_dimension_numbers = #stablehlo.scatter<
+      update_window_dims = [1],
+      inserted_window_dims = [0],
+      scatter_dims_to_operand_dims = [0],
+      index_vector_dim = 1>,
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_4, [{"x"}, {}]>]>
+  } : (tensor<4x2xf32>, tensor<4x1xi32>, tensor<4x2xf32>) -> tensor<4x2xf32>
+  return %0 : tensor<4x2xf32>
 }
 

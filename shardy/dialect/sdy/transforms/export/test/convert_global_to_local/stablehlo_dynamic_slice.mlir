@@ -78,3 +78,61 @@ func.func @slicing_dim_sharded_non_full_slice(
   %0 = stablehlo.dynamic_slice %arg0, %arg1, %arg2, sizes = [4, 32] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<16x32xf32>, tensor<i32>, tensor<i32>) -> tensor<4x32xf32>
   return %0 : tensor<4x32xf32>
 }
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_missing_in_sharding(
+    %arg0: tensor<16x32xf32>, %arg1: tensor<i32>, %arg2: tensor<i32>)
+    -> (tensor<4x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) {
+  // expected-error @+2 {{'stablehlo.dynamic_slice' op dimension 0 has mismatched sharding axes ([] vs [axis_ref"x"]). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.dynamic_slice' that was explicitly marked illegal}}
+  %0 = stablehlo.dynamic_slice %arg0, %arg1, %arg2, sizes = [4, 32] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<16x32xf32>, tensor<i32>, tensor<i32>) -> tensor<4x32xf32>
+  return %0 : tensor<4x32xf32>
+}
+
+// -----
+
+sdy.mesh @single_dev = <[], device_ids=[0]>
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_single_device_in_sharding(
+    %arg0: tensor<16x32xf32> {sdy.sharding = #sdy.sharding<@single_dev, []>},
+    %arg1: tensor<i32>, %arg2: tensor<i32>)
+    -> (tensor<4x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) {
+  // expected-error @+2 {{'stablehlo.dynamic_slice' op dimension 0 has mismatched sharding axes ([] vs [axis_ref"x"]). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.dynamic_slice' that was explicitly marked illegal}}
+  %0 = stablehlo.dynamic_slice %arg0, %arg1, %arg2, sizes = [4, 32] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<16x32xf32>, tensor<i32>, tensor<i32>) -> tensor<4x32xf32>
+  return %0 : tensor<4x32xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+
+func.func @mismatched_mesh_full_slice(
+    %arg0: tensor<16x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>},
+    %arg1: tensor<i32>, %arg2: tensor<i32>)
+    -> (tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>}) {
+  // expected-error @+2 {{'stablehlo.dynamic_slice' op failed to resolve mesh}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.dynamic_slice' that was explicitly marked illegal}}
+  %0 = stablehlo.dynamic_slice %arg0, %arg1, %arg2, sizes = [16, 8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_4, [{"x"}, {}]>]>} : (tensor<16x32xf32>, tensor<i32>, tensor<i32>) -> tensor<16x8xf32>
+  return %0 : tensor<16x8xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+
+func.func @mismatched_mesh_partial_slice(
+    %arg0: tensor<16x32xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>},
+    %arg1: tensor<i32>, %arg2: tensor<i32>)
+    -> (tensor<4x32xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>}) {
+  // expected-error @+2 {{'stablehlo.dynamic_slice' op failed to resolve mesh}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.dynamic_slice' that was explicitly marked illegal}}
+  %0 = stablehlo.dynamic_slice %arg0, %arg1, %arg2, sizes = [4, 32] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_4, [{"x"}, {}]>]>} : (tensor<16x32xf32>, tensor<i32>, tensor<i32>) -> tensor<4x32xf32>
+  return %0 : tensor<4x32xf32>
+}

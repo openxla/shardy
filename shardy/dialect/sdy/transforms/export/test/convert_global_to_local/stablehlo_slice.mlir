@@ -1,4 +1,4 @@
-// RUN: sdy_opt %s -sdy-convert-global-to-local | FileCheck %s
+// RUN: sdy_opt %s -sdy-convert-global-to-local -split-input-file -verify-diagnostics | FileCheck %s
 
 sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
 sdy.mesh @mesh_1_2 = <["x"=1, "y"=2]>
@@ -354,4 +354,71 @@ func.func @all_gather_slice_to_1_complex(%arg0: tensor<2xcomplex<f32>> {sdy.shar
   %0 = sdy.all_gather [{"y"}] %arg0 out_sharding=<@mesh_1_2, [{}]> : tensor<2xcomplex<f32>>
   %1 = stablehlo.slice %0 [0:1] : (tensor<2xcomplex<f32>>) -> tensor<1xcomplex<f32>>
   return %1 : tensor<1xcomplex<f32>>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_missing_in_sharding(%arg0: tensor<32x16xf32>)
+    -> (tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>}) {
+  // expected-error @+2 {{'stablehlo.slice' op dimension 0 has mismatched sharding axes ([] vs [axis_ref"x"]). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [0:32:2, 0:16] {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>]>} : (tensor<32x16xf32>) -> tensor<16x16xf32>
+  return %0 : tensor<16x16xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_missing_out_sharding(
+    %arg0: tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+    -> tensor<16x16xf32> {
+  // expected-error @+2 {{'stablehlo.slice' op dimension 0 has mismatched sharding axes ([axis_ref"x"] vs []). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [0:32:2, 0:16] : (tensor<32x16xf32>) -> tensor<16x16xf32>
+  return %0 : tensor<16x16xf32>
+}
+
+// -----
+
+sdy.mesh @single_dev = <[], device_ids=[0]>
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_single_device_in_sharding(
+    %arg0: tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@single_dev, []>})
+    -> (tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>}) {
+  // expected-error @+2 {{'stablehlo.slice' op dimension 0 has mismatched sharding axes ([] vs [axis_ref"x"]). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [0:32:2, 0:16] {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>]>} : (tensor<32x16xf32>) -> tensor<16x16xf32>
+  return %0 : tensor<16x16xf32>
+}
+
+// -----
+
+sdy.mesh @single_dev = <[], device_ids=[0]>
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+func.func @mismatched_single_device_out_sharding(
+    %arg0: tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+    -> (tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@single_dev, []>}) {
+  // expected-error @+2 {{'stablehlo.slice' op dimension 0 has mismatched sharding axes ([axis_ref"x"] vs []). This requires a reshard which should have been handled by previous passes.}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [0:32:2, 0:16] {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@single_dev, []>]>} : (tensor<32x16xf32>) -> tensor<16x16xf32>
+  return %0 : tensor<16x16xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+
+func.func @mismatched_mesh_slice(
+    %arg0: tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
+    -> (tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {"y"}]>}) {
+  // expected-error @+2 {{'stablehlo.slice' op failed to resolve mesh}}
+  // expected-error @+1 {{failed to legalize operation 'stablehlo.slice' that was explicitly marked illegal}}
+  %0 = stablehlo.slice %arg0 [0:32, 0:16] {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_4, [{"x"}, {"y"}]>]>} : (tensor<32x16xf32>) -> tensor<32x16xf32>
+  return %0 : tensor<32x16xf32>
 }
