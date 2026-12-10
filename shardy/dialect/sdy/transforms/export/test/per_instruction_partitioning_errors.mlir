@@ -93,3 +93,23 @@ func.func @call_with_external_callee(
   %0 = func.call @external_callee_with_inlined_mesh(%arg0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<8x16xf32>) -> tensor<8x16xf32>
   return %0 : tensor<8x16xf32>
 }
+
+// -----
+
+sdy.mesh @mesh = <["x"=2]>
+sdy.mesh @mesh_0 = <["x"=2], device_ids=[1, 0]>
+
+func.func private @multi_mesh_callee_with_inlined_mesh(
+    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_0, [{"x"}, {}]>}) {
+  // expected-error@+1 {{'stablehlo.add' op unexpected inlined mesh #sdy.mesh<["x"=2]>; run -sdy-lift-inlined-meshes before export}}
+  %0 = stablehlo.add %arg0, %arg0 {sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=2]>, [{"x"}, {}]>]>} : tensor<8x16xf32>
+  return %0 : tensor<8x16xf32>
+}
+
+func.func @multi_mesh_call_with_inlined_mesh_in_callee(
+    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_0, [{"x"}, {}]>}) {
+  %0 = func.call @multi_mesh_callee_with_inlined_mesh(%arg0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_0, [{"x"}, {}]>]>} : (tensor<8x16xf32>) -> tensor<8x16xf32>
+  return %0 : tensor<8x16xf32>
+}

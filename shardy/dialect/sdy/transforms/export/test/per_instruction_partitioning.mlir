@@ -657,3 +657,29 @@ func.func @selective_indivisible_all_gather(
   %1 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh, [{}, {"y"}]> : tensor<1x4xf32>
   return %1 : tensor<1x4xf32>
 }
+
+// -----
+
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+sdy.mesh @mesh_0 = <["x"=2, "y"=2], device_ids=[1, 0, 3, 2]>
+
+// Cross-mesh sdy.reshard is skipped while same-mesh dot is partitioned.
+// CHECK-LABEL: func @cross_mesh_reshard_skipped
+// CHECK-SAME: (%[[LHS:.*]]: tensor<8x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}, %[[RHS:.*]]: tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh_0, [{}, {"y"}]>})
+func.func @cross_mesh_reshard_skipped(
+    %lhs: tensor<8x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+    %rhs: tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh_0, [{}, {"y"}]>})
+    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_0, [{"x"}, {"y"}]>}) {
+  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[LHS]] <@mesh_0, [{"x"}, {}]> : tensor<8x32xf32>
+  // CHECK-NEXT: %[[MANUAL:.*]] = sdy.manual_computation(%[[RESHARD]], %[[RHS]])
+  // CHECK-SAME:   in_shardings=[<@mesh_0, [{"x"}, {}]>, <@mesh_0, [{}, {"y"}]>]
+  // CHECK-SAME:   out_shardings=[<@mesh_0, [{"x"}, {"y"}]>]
+  // CHECK-SAME:   manual_axes={"x", "y"} (%arg2: tensor<4x32xf32>, %arg3: tensor<32x8xf32>) {
+  // CHECK-NEXT:   %[[LOCAL_DOT:.*]] = stablehlo.dot %arg2, %arg3 : (tensor<4x32xf32>, tensor<32x8xf32>) -> tensor<4x8xf32>
+  // CHECK-NEXT:   sdy.return %[[LOCAL_DOT]] : tensor<4x8xf32>
+  // CHECK-NEXT: } : (tensor<8x32xf32>, tensor<32x16xf32>) -> tensor<8x16xf32>
+  // CHECK-NEXT: return %[[MANUAL]] : tensor<8x16xf32>
+  %0 = sdy.reshard %lhs <@mesh_0, [{"x"}, {}]> : tensor<8x32xf32>
+  %1 = stablehlo.dot %0, %rhs {sdy.sharding = #sdy.sharding_per_value<[<@mesh_0, [{"x"}, {"y"}]>]>} : (tensor<8x32xf32>, tensor<32x16xf32>) -> tensor<8x16xf32>
+  return %1 : tensor<8x16xf32>
+}

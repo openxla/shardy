@@ -300,11 +300,14 @@ LogicalResult rejectInlinedMeshesInSubtree(Operation* rootOp) {
   return failure(hasInlinedMesh);
 }
 
-// Returns the common mesh symbol reference attached to any live-in value or
-// result of the operation, or nullptr if there is no common mesh or an
-// unexpected inlined mesh is encountered.
-FlatSymbolRefAttr getTargetMeshSym(ArrayRef<Value> liveInValues, Operation* op,
-                                   const SymbolTable& symbolTable) {
+// Validates that no sharding on live-in values, op, trailing all_reduce, nested
+// regions, or transitive callees uses an inlined mesh, and returns the common
+// mesh symbol reference shared across them (or nullptr if they span multiple
+// distinct symbol meshes). Returns failure if an inlined mesh is found.
+FailureOr<FlatSymbolRefAttr> getTargetMeshSym(
+    ArrayRef<Value> liveInValues, Operation* op,
+    sdy::AllReduceOp trailingAllReduce, ArrayRef<func::FuncOp> callees,
+    const SymbolTable& symbolTable) {
   auto collectShardings =
       [&](ValueRange values,
           SmallVectorImpl<TensorShardingAttr>& shardings) -> LogicalResult {
@@ -323,7 +326,21 @@ FlatSymbolRefAttr getTargetMeshSym(ArrayRef<Value> liveInValues, Operation* op,
   SmallVector<TensorShardingAttr> outShardings;
   if (failed(collectShardings(liveInValues, inShardings)) ||
       failed(collectShardings(op->getResults(), outShardings))) {
-    return nullptr;
+    return failure();
+  }
+  if (trailingAllReduce) {
+    if (failed(rejectIfInlinedMesh(trailingAllReduce,
+                                   trailingAllReduce.getOutSharding()))) {
+      return failure();
+    }
+    outShardings.push_back(trailingAllReduce.getOutSharding());
+  }
+  if (((op->getNumRegions() > 0 || op->getNumResults() == 0) &&
+       failed(rejectInlinedMeshesInSubtree(op))) ||
+      llvm::any_of(callees, [&](func::FuncOp callee) {
+        return failed(rejectInlinedMeshesInSubtree(callee));
+      })) {
+    return failure();
   }
   Attribute meshOrRef =
       getCommonMeshOrRef(inShardings, outShardings, symbolTable);
@@ -900,7 +917,7 @@ struct PerInstructionPartitioningPass
 
     // Partition the ops and wrap the device code with manual_computation.
     for (Operation* op : opsToPartition) {
-      if (!partitionAndWrapInstruction(op, symbolTable)) {
+      if (failed(partitionAndWrapInstruction(op, symbolTable))) {
         signalPassFailure();
         return;
       }
@@ -908,7 +925,8 @@ struct PerInstructionPartitioningPass
   }
 
  private:
-  bool partitionAndWrapInstruction(Operation* op, SymbolTable& symbolTable) {
+  LogicalResult partitionAndWrapInstruction(Operation* op,
+                                            SymbolTable& symbolTable) {
     MLIRContext* ctx = op->getContext();
     IRRewriter rewriter(ctx);
     rewriter.setInsertionPoint(op);
@@ -920,27 +938,19 @@ struct PerInstructionPartitioningPass
     SmallVector<func::FuncOp> callees;
     collectTransitiveCallees(op, symbolTable, callees);
 
-    FlatSymbolRefAttr targetMeshSym =
-        getTargetMeshSym(liveInValues, op, symbolTable);
-    if (!targetMeshSym) {
-      return false;
-    }
-
     sdy::AllReduceOp trailingAllReduce = getTrailingConvAllReduce(op);
-    if (trailingAllReduce &&
-        failed(rejectIfInlinedMesh(trailingAllReduce,
-                                   trailingAllReduce.getOutSharding()))) {
-      return false;
+    FailureOr<FlatSymbolRefAttr> targetMeshSym = getTargetMeshSym(
+        liveInValues, op, trailingAllReduce, callees, symbolTable);
+    if (failed(targetMeshSym)) {
+      return failure();
     }
-    if (((op->getNumRegions() > 0 || op->getNumResults() == 0) &&
-         failed(rejectInlinedMeshesInSubtree(op))) ||
-        llvm::any_of(callees, [&](func::FuncOp callee) {
-          return failed(rejectInlinedMeshesInSubtree(callee));
-        })) {
-      return false;
+    if (!*targetMeshSym) {
+      // Skip ops spanning multiple symbol meshes (for example, cross-mesh
+      // sdy.reshard), since sdy.manual_computation requires one common mesh.
+      return success();
     }
     InstructionShardingInfo shardingInfo = getInstructionShardingInfo(
-        op, liveInValues, targetMeshSym, symbolTable);
+        op, liveInValues, *targetMeshSym, symbolTable);
     if (trailingAllReduce) {
       shardingInfo.outShardings = {trailingAllReduce.getOutSharding()};
     }
@@ -961,7 +971,7 @@ struct PerInstructionPartitioningPass
         failed(runPartitionerPipeline(*tempModule, enableHaloExchange,
                                       replicaCount, partitionCount,
                                       rngBitGeneratorUnsafe))) {
-      return false;
+      return failure();
     }
 
     // Move partitioned helper functions from tempModule into parent module
@@ -983,12 +993,12 @@ struct PerInstructionPartitioningPass
     for (auto [oldSymName, newSymName] : renamedCallees) {
       if (failed(SymbolTable::replaceAllSymbolUses(oldSymName, newSymName,
                                                    outlinedFunc))) {
-        return false;
+        return failure();
       }
       for (func::FuncOp insertedFunc : insertedCallees) {
         if (failed(SymbolTable::replaceAllSymbolUses(oldSymName, newSymName,
                                                      insertedFunc))) {
-          return false;
+          return failure();
         }
       }
     }
@@ -1006,7 +1016,7 @@ struct PerInstructionPartitioningPass
       rewriter.eraseOp(trailingAllReduce);
     }
     rewriter.eraseOp(op);
-    return true;
+    return success();
   }
 };
 
