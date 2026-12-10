@@ -117,14 +117,14 @@ func.func @broadcast_in_dim_no_broadcast_dims(%arg0: tensor<f32>) -> tensor<2x1x
 
 // CHECK-LABEL: func @broadcast_in_dim_input_dim_expanded
 func.func @broadcast_in_dim_input_dim_expanded(%arg0: tensor<2x1x13xf32>) -> tensor<2x64x13xf32> {
-  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, l])->([i, k, l]) {i=2, j=1, k=64, l=13}>
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, l])->([i, k, l]) {i=2, j=1, k=64, l=13} need_replication={j}>
   %0 = stablehlo.broadcast_in_dim %arg0, dims = [0, 1, 2] : (tensor<2x1x13xf32>) -> tensor<2x64x13xf32>
   return %0 :  tensor<2x64x13xf32>
 }
 
 // CHECK-LABEL: func @broadcast_in_dim_all_dim_types_in_one
 func.func @broadcast_in_dim_all_dim_types_in_one(%arg0: tensor<2x3x5x1x7xf32>) -> tensor<2x5x3x11x7x13xf32> {
-  // CHECK: {sdy.sharding_rule = #sdy.op_sharding_rule<([i, k, j, l, n])->([i, j, k, m, n, o]) {i=2, j=5, k=3, l=1, m=11, n=7, o=13}>}
+  // CHECK: {sdy.sharding_rule = #sdy.op_sharding_rule<([i, k, j, l, n])->([i, j, k, m, n, o]) {i=2, j=5, k=3, l=1, m=11, n=7, o=13} need_replication={l}>}
   %0 = stablehlo.broadcast_in_dim %arg0, dims = [0, 2, 1, 3, 4] : (tensor<2x3x5x1x7xf32>) -> tensor<2x5x3x11x7x13xf32>
   return %0 :  tensor<2x5x3x11x7x13xf32>
 }
@@ -280,7 +280,7 @@ func.func @conv_batch_group_count(%arg0: tensor<8x224x224x192xf32>, %arg1: tenso
 
 // CHECK-LABEL: func @conv_per_group_batch_size_one
 func.func @conv_per_group_batch_size_one(%arg0: tensor<4x224x224x192xf32>, %arg1: tensor<3x3x192x256xf32>) -> tensor<1x112x112x256xf32> {
-  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, kl, mn, o], [l, n, o, ip])->([j, k, m, ip]) {i=4, j=1, k=112, l=2, m=112, n=2, o=192, p=64} reduction={l, n, o} permutation={k, m}>
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, kl, mn, o], [l, n, o, ip])->([j, k, m, ip]) {i=4, j=1, k=112, l=2, m=112, n=2, o=192, p=64} reduction={l, n, o} need_replication={j} permutation={k, m}>
   %0 = stablehlo.convolution(%arg0, %arg1)
     dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f],
     window = {stride = [2, 2], pad = [[0, 1], [0, 1]]} {
@@ -308,7 +308,7 @@ func.func @conv_feature_group_count(%arg0: tensor<8x224x224x192xf32>, %arg1: ten
 
 // CHECK-LABEL: func @conv_per_group_input_feature_size_one
 func.func @conv_per_group_input_feature_size_one(%arg0: tensor<8x224x224x16xf32>, %arg1: tensor<3x3x1x256xf32>) -> tensor<8x112x112x256xf32> {
-  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, jk, lm, n], [k, m, o, np])->([i, j, l, np]) {i=8, j=112, k=2, l=112, m=2, n=16, o=1, p=16} reduction={k, m, o} permutation={j, l}>
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, jk, lm, n], [k, m, o, np])->([i, j, l, np]) {i=8, j=112, k=2, l=112, m=2, n=16, o=1, p=16} reduction={k, m} need_replication={o} permutation={j, l}>
   %0 = stablehlo.convolution(%arg0, %arg1)
     dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f],
     window = {stride = [2, 2], pad = [[0, 1], [0, 1]]} {
@@ -318,6 +318,20 @@ func.func @conv_per_group_input_feature_size_one(%arg0: tensor<8x224x224x16xf32>
       rhs_dilations = dense<1> : tensor<2xi64>
     } : (tensor<8x224x224x16xf32>, tensor<3x3x1x256xf32>) -> tensor<8x112x112x256xf32>
   return %0 : tensor<8x112x112x256xf32>
+}
+
+// CHECK-LABEL: func @conv_ungrouped_batch_and_input_feature_size_one
+func.func @conv_ungrouped_batch_and_input_feature_size_one(%arg0: tensor<1x224x224x1xf32>, %arg1: tensor<3x3x1x64xf32>) -> tensor<1x112x112x64xf32> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, jk, lm, n], [k, m, n, o])->([i, j, l, o]) {i=1, j=112, k=2, l=112, m=2, n=1, o=64} reduction={k, m, n} permutation={j, l}>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f],
+    window = {stride = [2, 2], pad = [[0, 1], [0, 1]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      lhs_dilations = dense<1> : tensor<2xi64>,
+      rhs_dilations = dense<1> : tensor<2xi64>
+    } : (tensor<1x224x224x1xf32>, tensor<3x3x1x64xf32>) -> tensor<1x112x112x64xf32>
+  return %0 : tensor<1x112x112x64xf32>
 }
 
 // CHECK-LABEL: func @conv_output_feature_size_one
@@ -507,6 +521,18 @@ func.func @custom_call_top2_of_2d(%arg0: tensor<16x8xf32>) -> (tensor<16x2xf32>,
   return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xi32>
 }
 
+// CHECK-LABEL: func @custom_call_topk_k_equals_last_dim
+func.func @custom_call_topk_k_equals_last_dim(%arg0: tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>) {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, j], [i, j]) {i=16, j=8} need_replication={j} blocked_propagation={j}>
+  %0:2 = stablehlo.custom_call @mhlo.topk(%arg0) {
+    mhlo.attributes = {
+        k = 8 : i64,
+        largest = true},
+    mhlo.version = 1 : i64}
+    : (tensor<16x8xf32>) -> (tensor<16x8xf32>, tensor<16x8xi32>)
+  return %0#0, %0#1 : tensor<16x8xf32>, tensor<16x8xi32>
+}
+
 // CHECK-LABEL: func @custom_call_approx_topk
 func.func @custom_call_approx_topk(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xf32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xf32>) {
   // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=2} need_replication={k} blocked_propagation={k}>}
@@ -520,6 +546,161 @@ func.func @custom_call_approx_topk(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xf
     called_computations = [@top_k_gt_f32_comparator]} :
     (tensor<16x4xf32>, tensor<16x4xf32>, tensor<f32>, tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xf32>)
   return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xf32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_k_equals_reduction_dim
+func.func @custom_call_approx_topk_k_equals_reduction_dim(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x4xf32>, tensor<16x4xi32>) {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=4} need_replication={k} blocked_propagation={k}>}
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 1 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 4 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x4xf32>, tensor<16x4xi32>)
+  return %0#0, %0#1 : tensor<16x4xf32>, tensor<16x4xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_typed_ffi_backend_config
+func.func @custom_call_approx_topk_typed_ffi_backend_config(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x4xf32>, tensor<16x4xi32>) {
+  // CHECK-NEXT: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=4} need_replication={k} blocked_propagation={k}>}
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    api_version = 4 : i32,
+    backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 1 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 4 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x4xf32>, tensor<16x4xi32>)
+  return %0#0, %0#1 : tensor<16x4xf32>, tensor<16x4xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_reduction_dim_size_one
+func.func @custom_call_approx_topk_reduction_dim_size_one(%arg0: tensor<16x1xf32>, %arg1: tensor<16x1xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x1xf32>, tensor<16x1xi32>) {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=1, k=1} need_replication={j, k} blocked_propagation={k}>}
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 1 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 1 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x1xf32>, tensor<16x1xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x1xf32>, tensor<16x1xi32>)
+  return %0#0, %0#1 : tensor<16x1xf32>, tensor<16x1xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_reduction_dim_zero_k_equals_dim
+func.func @custom_call_approx_topk_reduction_dim_zero_k_equals_dim(%arg0: tensor<4x16xf32>, %arg1: tensor<4x16xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<4x16xf32>, tensor<4x16xi32>) {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, k], [i, k], [], [])->([j, k], [j, k]) {i=4, j=4, k=16} need_replication={j} blocked_propagation={j}>}
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 0 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 4 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<4x16xf32>, tensor<4x16xi32>, tensor<f32>, tensor<i32>) -> (tensor<4x16xf32>, tensor<4x16xi32>)
+  return %0#0, %0#1 : tensor<4x16xf32>, tensor<4x16xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_invalid_reduction_dim_fallback
+func.func @custom_call_approx_topk_invalid_reduction_dim_fallback(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>) {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=2} need_replication={k} blocked_propagation={k}>}
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = -1 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 2 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>)
+  return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_out_of_range_reduction_dim_fallback
+func.func @custom_call_approx_topk_out_of_range_reduction_dim_fallback(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>) {
+  // CHECK-NEXT: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=2} need_replication={k} blocked_propagation={k}>}
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 2 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 2 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>)
+  return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_bool_reduction_dim_fallback
+func.func @custom_call_approx_topk_bool_reduction_dim_fallback(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>) {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [i, j], [], [])->([i, k], [i, k]) {i=16, j=4, k=2} need_replication={k} blocked_propagation={k}>}
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = false,
+      reduction_input_size_override = -1 : i64,
+      top_k = 2 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>)
+  return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_contradictory_reduction_dim
+func.func @custom_call_approx_topk_contradictory_reduction_dim(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>) {
+  // CHECK-NEXT: stablehlo.custom_call @ApproxTopK
+  // CHECK-NOT: sdy.sharding_rule
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_dim = 0 : i64,
+      reduction_input_size_override = -1 : i64,
+      top_k = 2 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x2xf32>, tensor<16x2xi32>)
+  // CHECK-NEXT: return
+  return %0#0, %0#1 : tensor<16x2xf32>, tensor<16x2xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_equal_shape_missing_reduction_dim
+func.func @custom_call_approx_topk_equal_shape_missing_reduction_dim(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<16x4xf32>, tensor<16x4xi32>) {
+  // CHECK-NEXT: stablehlo.custom_call @ApproxTopK
+  // CHECK-NOT: sdy.sharding_rule
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_input_size_override = -1 : i64,
+      top_k = 4 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<16x4xf32>, tensor<16x4xi32>)
+  // CHECK-NEXT: return
+  return %0#0, %0#1 : tensor<16x4xf32>, tensor<16x4xi32>
+}
+
+// CHECK-LABEL: func @custom_call_approx_topk_multiple_mismatched_dims_missing_reduction_dim
+func.func @custom_call_approx_topk_multiple_mismatched_dims_missing_reduction_dim(%arg0: tensor<16x4xf32>, %arg1: tensor<16x4xi32>, %arg2: tensor<f32>, %arg3: tensor<i32>) -> (tensor<8x2xf32>, tensor<8x2xi32>) {
+  // CHECK-NEXT: stablehlo.custom_call @ApproxTopK
+  // CHECK-NOT: sdy.sharding_rule
+  %0:2 = stablehlo.custom_call @ApproxTopK(%arg0, %arg1, %arg2, %arg3) {
+    mhlo.backend_config = {
+      aggregate_to_topk = true,
+      recall_target = 0.9 : f32,
+      reduction_input_size_override = -1 : i64,
+      top_k = 2 : i64},
+    called_computations = [@top_k_gt_f32_comparator]} :
+    (tensor<16x4xf32>, tensor<16x4xi32>, tensor<f32>, tensor<i32>) -> (tensor<8x2xf32>, tensor<8x2xi32>)
+  // CHECK-NEXT: return
+  return %0#0, %0#1 : tensor<8x2xf32>, tensor<8x2xi32>
 }
 
 // CHECK-LABEL: func @unregisterd_custom_call_with_existing_rule

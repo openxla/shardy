@@ -527,4 +527,53 @@ func.func @reshape_outer_padded_comm_free(
   return %0 : tensor<6xf32>
 }
 
+// CHECK-LABEL: func @reshape_squeeze_size_one_sharded_larger_axis
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+func.func @reshape_squeeze_size_one_sharded_larger_axis(
+    %arg0: tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>})
+    -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>}) {
+  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {"y"}]> : tensor<1x8xf32>
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %[[RESHARD]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<1x8xf32>) -> tensor<8xf32>
+  // CHECK-NEXT: return %[[RESHAPE]] : tensor<8xf32>
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<1x8xf32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+
+// CHECK-LABEL: func @reshape_squeeze_size_one_sharded_and_other_dim_sharded
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>})
+func.func @reshape_squeeze_size_one_sharded_and_other_dim_sharded(
+    %arg0: tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>})
+    -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>}) {
+  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {"y"}]> : tensor<1x8xf32>
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %[[RESHARD]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<1x8xf32>) -> tensor<8xf32>
+  // CHECK-NEXT: return %[[RESHAPE]] : tensor<8xf32>
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<1x8xf32>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+
+// CHECK-LABEL: func @reshape_unsqueeze_size_one_sharded_larger_axis
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>})
+func.func @reshape_unsqueeze_size_one_sharded_larger_axis(
+    %arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>})
+    -> (tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %[[ARG0]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<8xf32>) -> tensor<1x8xf32>
+  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[RESHAPE]] <@mesh, [{"x"}, {}]> : tensor<1x8xf32>
+  // CHECK-NEXT: return %[[RESHARD]] : tensor<1x8xf32>
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<8xf32>) -> tensor<1x8xf32>
+  return %0 : tensor<1x8xf32>
+}
+
+// CHECK-LABEL: func @reshape_both_sides_size_one_sharded_effective_sharding_size
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [{"x", "z"}, {}]>})
+func.func @reshape_both_sides_size_one_sharded_effective_sharding_size(
+    %arg0: tensor<1x8xf32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [{"x", "z"}, {}]>})
+    -> (tensor<8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [{"y"}, {"x"}]>}) {
+  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh_xyz, [{}, {"y"}]> : tensor<1x8xf32>
+  // CHECK-NEXT: %[[RESHAPE:.*]] = stablehlo.reshape %[[RESHARD_IN]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [{"y"}, {}]>]>} : (tensor<1x8xf32>) -> tensor<8x1xf32>
+  // CHECK-NEXT: %[[RESHARD_OUT:.*]] = sdy.reshard %[[RESHAPE]] <@mesh_xyz, [{"y"}, {"x"}]> : tensor<8x1xf32>
+  // CHECK-NEXT: return %[[RESHARD_OUT]] : tensor<8x1xf32>
+  %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [{"y"}, {"x"}]>]>} : (tensor<1x8xf32>) -> tensor<8x1xf32>
+  return %0 : tensor<8x1xf32>
+}
+
 
