@@ -525,10 +525,18 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
         }
 
         // Add the per-group batch size factor.
-        builder.addFactor(
-            {dimNums.getInputBatchDimension(), kNullDim},
-            dimNums.getOutputBatchDimension(),
-            outType.getDimSize(dimNums.getOutputBatchDimension()));
+        int64_t outBatchSize =
+            outType.getDimSize(dimNums.getOutputBatchDimension());
+        if (conv.getBatchGroupCount() > 1 && outBatchSize == 1) {
+          // Input batch is already mapped to the batch group count factor, so
+          // output batch is a standalone size-1 factor that needs replication.
+          builder.addFactor({kNullDim, kNullDim},
+                            dimNums.getOutputBatchDimension(), outBatchSize,
+                            FactorType::kNeedReplication);
+        } else {
+          builder.addFactor({dimNums.getInputBatchDimension(), kNullDim},
+                            dimNums.getOutputBatchDimension(), outBatchSize);
+        }
 
         if (!conservativePropagation) {
           // Only add a factor for spatial dimensions if we are not in
@@ -633,12 +641,21 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
         }
 
         // Add the per-group input feature size factor.
-        builder.addFactor(
-            {dimNums.getInputFeatureDimension(),
-             dimNums.getKernelInputFeatureDimension()},
-            kNullDim,
-            rhsType.getDimSize(dimNums.getKernelInputFeatureDimension()),
-            FactorType::kReduction);
+        int64_t kernelInputFeatureSize =
+            rhsType.getDimSize(dimNums.getKernelInputFeatureDimension());
+        if (conv.getFeatureGroupCount() > 1 && kernelInputFeatureSize == 1) {
+          // Input feature is already mapped to the feature group count factor,
+          // so kernel input feature is a standalone size-1 factor that needs
+          // replication rather than reduction.
+          builder.addFactor(
+              {kNullDim, dimNums.getKernelInputFeatureDimension()}, kNullDim,
+              kernelInputFeatureSize, FactorType::kNeedReplication);
+        } else {
+          builder.addFactor({dimNums.getInputFeatureDimension(),
+                             dimNums.getKernelInputFeatureDimension()},
+                            kNullDim, kernelInputFeatureSize,
+                            FactorType::kReduction);
+        }
 
         // Add the output feature size factor.
         if (int64_t outputFeatureSize =
