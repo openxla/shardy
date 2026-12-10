@@ -254,18 +254,23 @@ def named_computation_partir_lowering(
 
   flat_args, _ = jax_mlir.ir_tree_registry.flatten(args)
   named_comp_op = mpmd.NamedComputationOp(
-      flat_output_types, flat_args, origin
+      flat_output_types, [*flat_args, *ctx.dim_var_values], origin
   )
 
-  block = named_comp_op.region.blocks.append(*flat_input_types)
+  block = named_comp_op.region.blocks.append(
+      *flat_input_types, *(v.type for v in ctx.dim_var_values)
+  )
   # Passing empty list as constants, as we expect call_jaxpr.constvars to be
   # empty.
   constants = []
   assert not call_jaxpr.constvars
   with ir.InsertionPoint(block):
+    num_regular_args = len(flat_input_types)
+    regular_block_args = block.arguments[:num_regular_args]
+    inner_dim_var_values = list(block.arguments[num_regular_args:])
     sharded_args = [
         jex.mlir.lower_with_sharding_in_types(ctx, arg, aval)
-        for arg, aval in zip(block.arguments, in_avals)
+        for arg, aval in zip(regular_block_args, in_avals, strict=True)
     ]
     const_lowering = {
         id(c): c_arg
@@ -278,8 +283,8 @@ def named_computation_partir_lowering(
         ctx.name_stack.extend(name),
         ctx.tokens_in,
         constants,
-        *sharded_args[len(const_args):],
-        dim_var_values=ctx.dim_var_values,
+        *sharded_args[len(const_args) :],
+        dim_var_values=inner_dim_var_values,
         const_lowering=const_lowering,
         outer_traceback=ctx.traceback,
     )
@@ -481,7 +486,16 @@ def call_mpmd_jit_lowering(
     call_counter: int | None,
     orig_callable: Callable[..., Any],
 ) -> Sequence[ir.Value]:
-  """Lowers a call primitive when mpmd.jit'ing a function."""
+  """Lowers a call primitive when mpmd.jit'ing a function.
+
+  Raises:
+    NotImplementedError: If lowering with symbolic shapes (`ctx.dim_var_values`
+      is non-empty).
+  """
+  if ctx.dim_var_values:
+    raise NotImplementedError(
+        'mpmd.call does not yet support shape-polymorphic lowering.'
+    )
   mpmd.register_dialect(ctx.module_context.context)
 
   name = utils.get_func_name(orig_callable, prefix='shardy_mpmd')
@@ -879,7 +893,15 @@ def fori_loop_mpmd_jit_lowering(
   Returns:
     The results of the fori_loop ignoring any result that is not part of the
     carried values, i.e., constants.
+
+  Raises:
+    NotImplementedError: If lowering with symbolic shapes (`ctx.dim_var_values`
+      is non-empty).
   """
+  if ctx.dim_var_values:
+    raise NotImplementedError(
+        'mpmd.fori_loop does not yet support shape-polymorphic lowering.'
+    )
   mpmd.register_dialect(ctx.module_context.context)
 
   # TODO(b/434270189): fix for hoisted constant args.

@@ -20,10 +20,18 @@ from absl.testing import parameterized
 import jax
 from jax._src import core
 from jax.experimental import hijax
+from jax.interpreters import mlir as jax_mlir
 import jax.numpy as jnp
 import numpy as np
 
 from shardy.integrations.python.jax.mpmd import ops
+
+
+def _lower_with_mpmd_rules(fn, *args):
+  lowering_params = jax_mlir.LoweringParameters(
+      override_lowering_rules=ops.jit_lowerings,  # pyrefly: ignore[bad-argument-type]
+  )
+  return jax.jit(fn).trace(*args).lower(_private_parameters=lowering_params)
 
 
 class Square(hijax.HiPrim):
@@ -146,6 +154,22 @@ class NamedComputationTest(absltest.TestCase):
     self.assertFalse(
         lojaxpr.is_high, 'Lowered jaxpr should not contain hi-primitives'
     )
+
+  def test_named_computation_partir_lowering_symbolic_shapes(self):
+    def inner(x):
+      # Exercises dim_var_values inside the IsolatedFromAbove named_computation
+      # region via dynamic broadcast.
+      return x + jnp.broadcast_to(jnp.ones((1,), dtype=x.dtype), x.shape)
+
+    def f(x):
+      return ops.named_computation(inner, name='stage0')(x)
+
+    sym_shape = jax.export.symbolic_shape('b, 4', constraints=('b >= 2',))
+    sym_x = jax.ShapeDtypeStruct(sym_shape, jnp.float32)
+    lowered = _lower_with_mpmd_rules(f, sym_x)
+    mlir_text = lowered.as_text('stablehlo')
+    self.assertIn('mpmd.named_computation<"stage0"> (%arg1, %arg0)', mlir_text)
+    self.assertIn('jax.global_constant = "b"', mlir_text)
 
 
 class NamedTensorTest(absltest.TestCase):
@@ -298,6 +322,15 @@ class CallOpTest(absltest.TestCase):
         lojaxpr.is_high, 'Lowered jaxpr should not contain hi-primitives'
     )
 
+  def test_call_mpmd_jit_lowering_symbolic_shapes_raises(self):
+    sym_x = jax.ShapeDtypeStruct(
+        jax.export.symbolic_shape('b, 4', constraints=('b >= 2',)), jnp.float32
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, 'mpmd.call does not yet support shape-polymorphic'
+    ):
+      _lower_with_mpmd_rules(lambda x: ops.call(lambda y: y + 1)(x), sym_x)
+
 
 class BroadcastTest(absltest.TestCase):
 
@@ -428,6 +461,17 @@ class ForiLoopTest(absltest.TestCase):
 
     self.assertEqual(_f(2.0), 256.0)
 
+  def test_fori_loop_mpmd_jit_lowering_symbolic_shapes_raises(self):
+    sym_x = jax.ShapeDtypeStruct(
+        jax.export.symbolic_shape('b, 4', constraints=('b >= 2',)), jnp.float32
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        'mpmd.fori_loop does not yet support shape-polymorphic',
+    ):
+      _lower_with_mpmd_rules(
+          lambda x: ops.fori_loop(2, lambda _, y: y + 1, x), sym_x
+      )
 
 
 class EnumeratedForLoopTest(parameterized.TestCase):
@@ -567,6 +611,7 @@ class EnumeratedForLoopTest(parameterized.TestCase):
         ),
         2,
     )
+
 
 if __name__ == '__main__':
   absltest.main()
