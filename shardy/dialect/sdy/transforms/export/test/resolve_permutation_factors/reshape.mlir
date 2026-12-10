@@ -116,11 +116,11 @@ func.func @reshape_1d_to_2d_split(%arg0: tensor<8xi32> {sdy.sharding = #sdy.shar
 
   // HALO:          %[[PAD:.*]] = stablehlo.pad %[[SLICE_IN]], %{{.*}}, low = [0], high = [2], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a"}]>]>} : (tensor<6xi32>, tensor<i32>) -> tensor<8xi32>
   // HALO-NEXT:     %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %{{.*}}) in_shardings=[<@mesh_a_4, [{"a"}]>, <@mesh_a_4, []>] out_shardings=[<@mesh_a_4, [{"a":(1)2}, {"a":(2)2}]>] manual_axes={"a"} (%[[ARG1:.*]]: tensor<2xi32>, %[[ARG2:.*]]: tensor<i32>) {
-  // HALO-NEXT:       %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
+  // HALO:            %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
   // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 1], [1, 2], [2, 3]]> : tensor<3x2xi64>
-  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[CP]], %[[ARG1]], dim = 0
-  // HALO-NOT:        stablehlo.pad
-  // HALO:            %[[C_OFF:.*]] = stablehlo.constant dense<[2, 2, 1, 1]> : tensor<4xi32>
+  // HALO:            %[[SEL:.*]] = stablehlo.select {{.*}}, %[[CP]], {{.*}}
+  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[SEL]], %[[ARG1]], dim = 0
+  // HALO-NEXT:       %[[PAD_BUF:.*]] = stablehlo.pad %[[CONCAT]], %[[ARG2]], low = [2], high = [2], interior = [0]
   // HALO:            sdy.return %{{.*}} : tensor<1x2xi32>
   // HALO-NEXT:     } : (tensor<8xi32>, tensor<i32>) -> tensor<2x4xi32>
   // HALO-NEXT:     %[[RES_SHARDED:.*]] = stablehlo.slice %[[MC]] [0:2, 0:3] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{"a":(1)2}, {"a":(2)2}]>]>} : (tensor<2x4xi32>) -> tensor<2x3xi32>
@@ -145,10 +145,11 @@ func.func @reshape_2d_split_with_unrelated_axis(%arg0: tensor<8x4xi32> {sdy.shar
 
   // HALO:          %[[PAD:.*]] = stablehlo.pad %[[SLICE_IN]], %{{.*}}, low = [0, 0], high = [2, 0], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{"a"}, {"b"}]>]>} : (tensor<6x4xi32>, tensor<i32>) -> tensor<8x4xi32>
   // HALO-NEXT:     %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %{{.*}}) in_shardings=[<@mesh_a4, [{"a"}, {"b"}]>, <@mesh_a4, []>] out_shardings=[<@mesh_a4, [{"a":(1)2}, {"a":(2)2}, {"b"}]>] manual_axes={"a"} (%[[ARG1:.*]]: tensor<2x4xi32>, %[[ARG2:.*]]: tensor<i32>) {
-  // HALO-NEXT:       %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
+  // HALO:            %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
   // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 2], [1, 3], [2, 4], [3, 5], [4, 6], [5, 7]]> : tensor<6x2xi64>
-  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[CP]], %[[ARG1]], dim = 0
-  // HALO-NOT:        stablehlo.pad
+  // HALO:            %[[SEL:.*]] = stablehlo.select {{.*}}, %[[CP]], {{.*}}
+  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[SEL]], %[[ARG1]], dim = 0
+  // HALO-NEXT:       %[[PAD_BUF:.*]] = stablehlo.pad %[[CONCAT]], %[[ARG2]], low = [2, 0], high = [2, 0], interior = [0, 0]
   // HALO:            sdy.return %{{.*}} : tensor<1x2x4xi32>
   // HALO-NEXT:     }
   // HALO-NEXT:     %[[RES_SHARDED:.*]] = stablehlo.slice %[[MC]] [0:2, 0:3, 0:4] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{"a":(1)2}, {"a":(2)2}, {"b"}]>]>} : (tensor<2x4x4xi32>) -> tensor<2x3x4xi32>
@@ -173,11 +174,12 @@ func.func @reshape_2d_split_with_unreduced_max(%arg0: tensor<8x4xi32> {sdy.shard
 
   // HALO:          %[[PAD:.*]] = stablehlo.pad %[[SLICE_IN]], %{{.*}}, low = [0, 0], high = [2, 0], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{"a"}, {}], unreduced=max{"b"}>]>} : (tensor<6x4xi32>, tensor<i32>) -> tensor<8x4xi32>
   // HALO-NEXT:     %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %{{.*}}) in_shardings=[<@mesh_a4, [{"a"}, {}], unreduced=max{"b"}>, <@mesh_a4, []>] out_shardings=[<@mesh_a4, [{"a":(1)2}, {"a":(2)2}, {}], unreduced=max{"b"}>] manual_axes={"a"} (%[[ARG1:.*]]: tensor<2x4xi32>, %[[ARG2:.*]]: tensor<i32>) {
-  // HALO-NEXT:       %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
+  // HALO:            %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
   // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 2], [1, 3], [2, 4], [3, 5], [4, 6], [5, 7]]> : tensor<6x2xi64>
-  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[CP]], %[[ARG1]], dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}], unreduced=max{"b"}>]>}
-  // HALO-NOT:        stablehlo.pad
-  // HALO:            %[[SLICE_BUF:.*]] = stablehlo.dynamic_slice %[[CONCAT]], {{.*}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}], unreduced=max{"b"}>]>}
+  // HALO:            %[[SEL:.*]] = stablehlo.select {{.*}}, %[[CP]], {{.*}}
+  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[SEL]], %[[ARG1]], dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}], unreduced=max{"b"}>]>}
+  // HALO-NEXT:       %[[PAD_BUF:.*]] = stablehlo.pad %[[CONCAT]], %[[ARG2]], low = [2, 0], high = [2, 0], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}], unreduced=max{"b"}>]>}
+  // HALO:            %[[SLICE_BUF:.*]] = stablehlo.dynamic_slice %[[PAD_BUF]], {{.*}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}], unreduced=max{"b"}>]>}
   // HALO-NEXT:       %[[RESHAPE_LOCAL:.*]] = stablehlo.reshape %[[SLICE_BUF]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a4, [{}, {}, {}], unreduced=max{"b"}>]>} : (tensor<2x4xi32>) -> tensor<1x2x4xi32>
   // HALO-NEXT:       sdy.return %[[RESHAPE_LOCAL]] : tensor<1x2x4xi32>
   // HALO-NEXT:     }
@@ -200,11 +202,11 @@ func.func @reshape_1d_to_2d_split_gap_2(%arg0: tensor<14xi32> {sdy.sharding = #s
 
   // HALO:          %[[PAD:.*]] = stablehlo.pad %[[ARG0]], %{{.*}}, low = [0], high = [4], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a"}]>]>} : (tensor<14xi32>, tensor<i32>) -> tensor<18xi32>
   // HALO-NEXT:     %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %{{.*}}) in_shardings=[<@mesh_a6, [{"a"}]>, <@mesh_a6, []>] out_shardings=[<@mesh_a6, [{"a":(1)2}, {"a":(2)3}]>] manual_axes={"a"} (%[[ARG1:.*]]: tensor<3xi32>, %[[ARG2:.*]]: tensor<i32>) {
-  // HALO-NEXT:       %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
+  // HALO:            %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
   // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]]> : tensor<5x2xi64>
-  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[CP]], %[[ARG1]], dim = 0
-  // HALO-NOT:        stablehlo.pad
-  // HALO:            %[[C_OFF:.*]] = stablehlo.constant dense<[3, 3, 3, 1, 1, 1]> : tensor<6xi32>
+  // HALO:            %[[SEL:.*]] = stablehlo.select {{.*}}, %[[CP]], {{.*}}
+  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[SEL]], %[[ARG1]], dim = 0
+  // HALO-NEXT:       %[[PAD_BUF:.*]] = stablehlo.pad %[[CONCAT]], %[[ARG2]], low = [3], high = [3], interior = [0]
   // HALO:            sdy.return %{{.*}} : tensor<1x3xi32>
   // HALO-NEXT:     } : (tensor<18xi32>, tensor<i32>) -> tensor<2x9xi32>
   // HALO-NEXT:     %[[RES_SHARDED:.*]] = stablehlo.slice %[[MC]] [0:2, 0:7] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a6, [{"a":(1)2}, {"a":(2)3}]>]>} : (tensor<2x9xi32>) -> tensor<2x7xi32>
@@ -229,9 +231,10 @@ func.func @reshape_1d_to_3d_split(%arg0: tensor<2x16xi32> {sdy.sharding = #sdy.s
 
   // HALO:          %[[PAD:.*]] = stablehlo.pad %[[SLICE_IN]], %{{.*}}, low = [0, 0], high = [0, 2], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}, {"a"}]>]>} : (tensor<2x14xi32>, tensor<i32>) -> tensor<2x16xi32>
   // HALO-NEXT:     %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %{{.*}}) in_shardings=[<@mesh_a_4, [{}, {"a"}]>, <@mesh_a_4, []>] out_shardings=[<@mesh_a_4, [{}, {"a":(1)2}, {"a":(2)2}]>] manual_axes={"a"} (%[[ARG1:.*]]: tensor<2x4xi32>, %[[ARG2:.*]]: tensor<i32>) {
-  // HALO-NEXT:       %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
+  // HALO:            %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
   // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 1], [1, 2], [2, 3]]> : tensor<3x2xi64>
-  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[CP]], %[[ARG1]], dim = 1
+  // HALO:            %[[SEL:.*]] = stablehlo.select {{.*}}, %[[CP]], {{.*}}
+  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[SEL]], %[[ARG1]], dim = 1
   // HALO:            sdy.return %{{.*}} : tensor<2x1x4xi32>
   // HALO-NEXT:     } : (tensor<2x16xi32>, tensor<i32>) -> tensor<2x2x8xi32>
   // HALO-NEXT:     %[[RES_SHARDED:.*]] = stablehlo.slice %[[MC]] [0:2, 0:2, 0:7] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_a_4, [{}, {"a":(1)2}, {"a":(2)2}]>]>} : (tensor<2x2x8xi32>) -> tensor<2x2x7xi32>
@@ -284,14 +287,15 @@ func.func @reshape_1d_to_2d_split_custom_device_ids(%arg0: tensor<8xi32> {sdy.sh
 
   // HALO:          %[[PAD:.*]] = stablehlo.pad %[[SLICE_IN]], %{{.*}}, low = [0], high = [2], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_custom, [{"b", "c"}]>]>} : (tensor<6xi32>, tensor<i32>) -> tensor<8xi32>
   // HALO-NEXT:     %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %{{.*}}) in_shardings=[<@mesh_custom, [{"b", "c"}]>, <@mesh_custom, []>] out_shardings=[<@mesh_custom, [{"b"}, {"c"}]>] manual_axes={"b", "c"} (%[[ARG1:.*]]: tensor<2xi32>, %[[ARG2:.*]]: tensor<i32>) {
-  // HALO-NEXT:       %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
-  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[3, 2], [2, 1], [1, 0]]> : tensor<3x2xi64>
-  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[CP]], %[[ARG1]], dim = 0
-  // HALO-NEXT:       %[[C_OFF:.*]] = stablehlo.constant dense<[2, 2, 1, 1]> : tensor<4xi32>
-  // HALO-NEXT:       %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // HALO:            %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
   // HALO-NEXT:       %[[C_TABLE:.*]] = stablehlo.constant dense<[3, 2, 1, 0]> : tensor<4xi32>
   // HALO-NEXT:       %[[DS_ID:.*]] = stablehlo.dynamic_slice %[[C_TABLE]], %[[PID]], sizes = [1]
   // HALO-NEXT:       %[[RESHAPE_ID:.*]] = stablehlo.reshape %[[DS_ID]]
+  // HALO-NEXT:       %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
+  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[3, 2], [2, 1], [1, 0]]> : tensor<3x2xi64>
+  // HALO:            %[[SEL:.*]] = stablehlo.select {{.*}}, %[[CP]], {{.*}}
+  // HALO-NEXT:       %[[CONCAT:.*]] = stablehlo.concatenate %[[SEL]], %[[ARG1]], dim = 0
+  // HALO-NEXT:       %[[PAD_BUF:.*]] = stablehlo.pad %[[CONCAT]], %[[ARG2]], low = [2], high = [2], interior = [0]
   // HALO:            sdy.return %{{.*}} : tensor<1x2xi32>
   // HALO-NEXT:     } : (tensor<8xi32>, tensor<i32>) -> tensor<2x4xi32>
   // HALO-NEXT:     %[[RES_SHARDED:.*]] = stablehlo.slice %[[MC]] [0:2, 0:3] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_custom, [{"b"}, {"c"}]>]>} : (tensor<2x4xi32>) -> tensor<2x3xi32>
@@ -353,11 +357,6 @@ func.func @reshape_divisible_merge_preserves_halo(%arg0: tensor<4x2x6xf32> {sdy.
   // HALO-NEXT: %[[CST_0:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
   // HALO-NEXT: %[[PAD:.*]] = stablehlo.pad %[[ARG0]], %[[CST_0]], low = [0, 0, 0], high = [0, 0, 2], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {"z"}]>]>} : (tensor<4x2x6xf32>, tensor<f32>) -> tensor<4x2x8xf32>
   // HALO-NEXT: %[[MC:.*]] = sdy.manual_computation(%[[PAD]], %[[CST]]) in_shardings=[<@mesh_xz_4, [{"x"}, {}, {"z"}]>, <@mesh_xz_4, []>] out_shardings=[<@mesh_xz_4, [{"x":(1)2}, {"x":(2)2}, {"z":(1)2}, {"z":(2)2}]>] manual_axes={"z"} (%[[ARG1:.*]]: tensor<4x2x2xf32>, %[[ARG2:.*]]: tensor<f32>) {
-  // HALO-NEXT:   %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
-  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 4], [1, 5], [2, 6], [3, 7], [4, 8], [5, 9], [6, 10], [7, 11], [8, 12], [9, 13], [10, 14], [11, 15], [16, 20], [17, 21], [18, 22], [19, 23], [20, 24], [21, 25], [22, 26], [23, 27], [24, 28], [25, 29], [26, 30], [27, 31], [32, 36], [33, 37], [34, 38], [35, 39], [36, 40], [37, 41], [38, 42], [39, 43], [40, 44], [41, 45], [42, 46], [43, 47], [48, 52], [49, 53], [50, 54], [51, 55], [52, 56], [53, 57], [54, 58], [55, 59], [56, 60], [57, 61], [58, 62], [59, 63]]> : tensor<48x2xi64>
-  // HALO-SAME:   {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<4x2x2xf32>) -> tensor<4x2x2xf32>
-  // HALO-NEXT:   %[[CONCAT:.*]] = stablehlo.concatenate %[[CP]], %[[ARG1]], dim = 2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<4x2x2xf32>, tensor<4x2x2xf32>) -> tensor<4x2x4xf32>
-  // HALO-NEXT:   %[[OFF_TBL:.*]] = stablehlo.constant dense<[2, 2, 1, 1]> : tensor<4xi32>
   // HALO-NEXT:   %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
   // HALO-NEXT:   %[[C8:.*]] = stablehlo.constant dense<8> : tensor<ui32>
   // HALO-NEXT:   %[[DIV1:.*]] = stablehlo.divide %[[PID]], %[[C8]] : tensor<ui32>
@@ -371,10 +370,21 @@ func.func @reshape_divisible_merge_preserves_halo(%arg0: tensor<4x2x6xf32> {sdy.
   // HALO-NEXT:   %[[MUL:.*]] = stablehlo.multiply %[[REM1]], %[[C2_2]] : tensor<ui32>
   // HALO-NEXT:   %[[ADD:.*]] = stablehlo.add %[[MUL]], %[[REM2]] : tensor<ui32>
   // HALO-NEXT:   %[[IDX:.*]] = stablehlo.convert %[[ADD]] : (tensor<ui32>) -> tensor<i32>
+  // HALO-NEXT:   %[[CP:.*]] = "stablehlo.collective_permute"(%[[ARG1]])
+  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 4], [1, 5], [2, 6], [3, 7], [4, 8], [5, 9], [6, 10], [7, 11], [8, 12], [9, 13], [10, 14], [11, 15], [16, 20], [17, 21], [18, 22], [19, 23], [20, 24], [21, 25], [22, 26], [23, 27], [24, 28], [25, 29], [26, 30], [27, 31], [32, 36], [33, 37], [34, 38], [35, 39], [36, 40], [37, 41], [38, 42], [39, 43], [40, 44], [41, 45], [42, 46], [43, 47], [48, 52], [49, 53], [50, 54], [51, 55], [52, 56], [53, 57], [54, 58], [55, 59], [56, 60], [57, 61], [58, 62], [59, 63]]> : tensor<48x2xi64>
+  // HALO-SAME:   {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<4x2x2xf32>) -> tensor<4x2x2xf32>
+  // HALO-NEXT:   %[[C1:.*]] = stablehlo.constant dense<1> : tensor<i32>
+  // HALO-NEXT:   %[[CMP:.*]] = stablehlo.compare GE, %[[IDX]], %[[C1]] : (tensor<i32>, tensor<i32>) -> tensor<i1>
+  // HALO-NEXT:   %[[BCAST_PAD:.*]] = stablehlo.broadcast_in_dim %[[ARG2]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<f32>) -> tensor<4x2x2xf32>
+  // HALO-NEXT:   %[[BCAST_CMP:.*]] = stablehlo.broadcast_in_dim %[[CMP]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<i1>) -> tensor<4x2x2xi1>
+  // HALO-NEXT:   %[[SEL:.*]] = stablehlo.select %[[BCAST_CMP]], %[[CP]], %[[BCAST_PAD]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : tensor<4x2x2xi1>, tensor<4x2x2xf32>
+  // HALO-NEXT:   %[[CONCAT:.*]] = stablehlo.concatenate %[[SEL]], %[[ARG1]], dim = 2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<4x2x2xf32>, tensor<4x2x2xf32>) -> tensor<4x2x4xf32>
+  // HALO-NEXT:   %[[PAD_BUF:.*]] = stablehlo.pad %[[CONCAT]], %[[ARG2]], low = [0, 0, 2], high = [0, 0, 2], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<4x2x4xf32>, tensor<f32>) -> tensor<4x2x8xf32>
+  // HALO-NEXT:   %[[OFF_TBL:.*]] = stablehlo.constant dense<[4, 4, 3, 3]> : tensor<4xi32>
   // HALO-NEXT:   %[[DS_OFF:.*]] = stablehlo.dynamic_slice %[[OFF_TBL]], %[[IDX]], sizes = [1] : (tensor<4xi32>, tensor<i32>) -> tensor<1xi32>
   // HALO-NEXT:   %[[SLICE_OFF:.*]] = stablehlo.reshape %[[DS_OFF]] : (tensor<1xi32>) -> tensor<i32>
   // HALO-NEXT:   %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
-  // HALO-NEXT:   %[[SLICE_BUF:.*]] = stablehlo.dynamic_slice %[[CONCAT]], %[[C0]], %[[C0]], %[[SLICE_OFF]], sizes = [4, 2, 2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<4x2x4xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<4x2x2xf32>
+  // HALO-NEXT:   %[[SLICE_BUF:.*]] = stablehlo.dynamic_slice %[[PAD_BUF]], %[[C0]], %[[C0]], %[[SLICE_OFF]], sizes = [4, 2, 2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x"}, {}, {}]>]>} : (tensor<4x2x8xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<4x2x2xf32>
   // HALO-NEXT:   %[[RESHAPE_LOCAL:.*]] = stablehlo.reshape %[[SLICE_BUF]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xz_4, [{"x":(1)2}, {"x":(2)2}, {}, {}]>]>} : (tensor<4x2x2xf32>) -> tensor<2x4x1x2xf32>
   // HALO-NEXT:   sdy.return %[[RESHAPE_LOCAL]] : tensor<2x4x1x2xf32>
   // HALO-NEXT: } : (tensor<4x2x8xf32>, tensor<f32>) -> tensor<2x4x2x4xf32>

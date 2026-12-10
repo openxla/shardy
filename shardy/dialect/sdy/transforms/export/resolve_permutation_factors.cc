@@ -147,12 +147,11 @@ struct DimExchangeInfo {
   // Halo sizes for sliced halo communication.
   int64_t leftHaloSize = 0;
   int64_t rightHaloSize = 0;
+  // Edge padding bounds across shards.
+  int64_t edgePadLow = 0;
+  int64_t edgePadHigh = 0;
   // Whether to use sliced halo exchange for this dimension.
   bool useSlicedHalo = false;
-  // Whether this dimension is a communication-free slice dimension (start == 0
-  // and stride == 1, with either outDimSize == 1 or unchanged per-shard ceil
-  // size) whose local input can be statically sliced at [0 : sFootprint].
-  bool staticZeroSlice = false;
   // A stride-1 slice whose data all lives in one input shard.
   struct SingleSourceSlice {
     // Index of the input shard holding the data.
@@ -166,20 +165,14 @@ struct DimExchangeInfo {
   // and sending only the sliced pieces, instead of exchanging whole shards.
   std::optional<SingleSourceSlice> singleSourceSlice;
 
-  // Returns the number of left/right elements contributed by neighboring shards
-  // before any edge padding is applied.
-  int64_t getLeftHaloOrHopsSize(int64_t sIn) const {
-    return useSlicedHalo ? (leftHops > 0 ? leftHaloSize : 0) : leftHops * sIn;
-  }
-  int64_t getRightHaloOrHopsSize(int64_t sIn) const {
-    return useSlicedHalo ? (rightHops > 0 ? rightHaloSize : 0)
-                         : rightHops * sIn;
-  }
   // Returns the base offset of the local shard within the concatenated halo
-  // buffer given lowPad (in undilated elements before the first concat
-  // segment).
-  int64_t getBaseOffsetInConcat(int64_t lowPad, int64_t sIn) const {
-    return lowPad + getLeftHaloOrHopsSize(sIn);
+  // buffer.
+  int64_t getBaseOffsetInConcat(int64_t edgePadSize, int64_t sIn) const {
+    if (useSlicedHalo) {
+      int64_t hLeft = leftHops > 0 ? leftHaloSize : 0;
+      return (edgePadSize == 0 ? 0 : edgePadLow) + hLeft;
+    }
+    return edgePadSize + leftHops * sIn;
   }
 };
 
@@ -426,23 +419,24 @@ Value convertPartitionIdToIdInGroup(Location loc, Value globalPartitionId,
 //      globalInputStart = partitionId * sInDilated
 // 3. However, inside the locally assembled HALO buffer, the left neighbor
 //    segments and low-padding shift the local input's start position to:
-//      localInputStart = leftHops * sInDilated + lowPad * baseDilation
+//      localInputStart = leftHops * sInDilated + sFootprint * baseDilation
 // 4. Therefore, the coordinate translation shift to map from the global space
 //    to the local HALO buffer is:
 //      shift = localInputStart - globalInputStart
-//            = leftHops * sInDilated + lowPad * baseDilation
+//            = leftHops * sInDilated + sFootprint * baseDilation
 //              - partitionId * sInDilated
 // 5. Applying this shift to get the local offset inside the HALO buffer:
 //      localOffset = globalOffset + shift
 //                  = partitionId * sOut * stride - padLow
-//                    + leftHops * sInDilated + lowPad * baseDilation
+//                    + leftHops * sInDilated + sFootprint * baseDilation
 //                    - partitionId * sInDilated
 //                  = partitionId * (sOut * stride - sInDilated) - padLow
-//                    + leftHops * sInDilated + lowPad * baseDilation
+//                    + leftHops * sInDilated + sFootprint * baseDilation
 //                  = partitionId * diffSize + baseOffset
 //    where:
 //      diffSize = sOut * stride - sInDilated
-//      baseOffset = -padLow + leftHops * sInDilated + lowPad * baseDilation
+//      baseOffset = -padLow + leftHops * sInDilated
+//                                 + sFootprint * baseDilation
 // Returns true if offset calculation in getDeviceOffsetInfo requires 64-bit
 // arithmetic across [0, shardCount - 1].
 bool deviceOffsetRequires64Bit(int64_t shardCount, int64_t diffSize,
@@ -1012,64 +1006,13 @@ Value haloRightShiftData(Location loc, Value input, TensorShardingAttr sharding,
   return manualComp.getResult(0);
 }
 
-// Returns true if val is statically known to be a bit-identical zero scalar
-// (0 for integers/booleans, +0.0 for floats, (+0.0, +0.0) for complex),
-// looking through sdy.manual_computation block arguments and sharding
-// annotations.
-bool isZeroPaddingValue(Value val, OpBuilder& builder) {
-  while (val) {
-    if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-      if (auto manualComp = dyn_cast<ManualComputationOp>(
-              blockArg.getOwner()->getParentOp())) {
-        val = manualComp.getOperand(blockArg.getArgNumber());
-        continue;
-      }
-      return false;
-    }
-    if (auto reshardOp = val.getDefiningOp<ReshardOp>()) {
-      val = reshardOp.getInput();
-      continue;
-    }
-    if (auto constraintOp = val.getDefiningOp<ShardingConstraintOp>()) {
-      val = constraintOp.getInput();
-      continue;
-    }
-    break;
-  }
-  if (!val) {
-    return false;
-  }
-  ElementsAttr attr;
-  if (auto sdyConst = val.getDefiningOp<ConstantOp>()) {
-    attr = sdyConst.getValue();
-  } else if (!matchPattern(val, m_Constant(&attr))) {
-    return false;
-  }
-  if (!attr || !attr.isSplat() || attr.getType() != val.getType()) {
-    return false;
-  }
-  Attribute zeroAttr = getZeroAttr(val.getType(), builder);
-  return zeroAttr && attr == zeroAttr;
-}
-
-// Returns a zero tensor matching input's type if sourceTargetPairs is empty and
-// the element type has a zero attribute (matching StableHLO collective_permute
-// zero-fill semantics for non-target partitions), otherwise returns a
-// collective_permute op with the given sourceTargetPairs.
+// Returns the given input if sourceTargetPairs is empty, otherwise returns a
+// collective-permute operation with the given sourceTargetPairs.
 Value mayCollectivePermute(Location loc, Value input,
                            ArrayRef<int64_t> sourceTargetPairs,
                            ResolutionState& state) {
   if (sourceTargetPairs.empty()) {
-    auto inputType = cast<RankedTensorType>(input.getType());
-    if (Attribute zeroAttr =
-            getZeroAttr(RankedTensorType::get({}, inputType.getElementType()),
-                        state.rewriter)) {
-      Value zeroConst =
-          stablehlo::ConstantOp::create(state.rewriter, loc, zeroAttr);
-      return stablehlo::BroadcastInDimOp::create(
-          state.rewriter, loc, inputType, zeroConst,
-          state.rewriter.getDenseI64ArrayAttr({}));
-    }
+    return input;
   }
 
   auto pairType = RankedTensorType::get(
@@ -1084,21 +1027,21 @@ Value mayCollectivePermute(Location loc, Value input,
 
 // Gathers boundary data from left and right neighboring shards along a single
 // sharded dimension, concatenates them with the local shard, and pads the
-// accumulated buffer with lowPad, highPad, and interiorPad to assemble
+// accumulated buffer on both sides to prepare for dynamic slicing to assemble
 // the HALO exchanged buffer for the dimension.
 //
 // For an undilated HALO exchange buffer, interiorPad is 0. Otherwise,
-// interiorPad is baseDilation - 1. Optional callbacks shouldMaskNonTarget and
+// interiorPad is baseDilation - 1. Parameter edgePadSize already considers
+// interior padding. Optional callbacks shouldMaskNonTarget and
 // sliceSegment allow skipping non-target masking and trimming segment
 // bounds prior to collective-permute for a given hop offset.
 Value assembleHaloExchangeBuffer(
-    Location loc, Value input, int64_t dim, int64_t lowPad, int64_t highPad,
+    Location loc, Value input, int64_t dim, int64_t edgePadSize,
     Value paddingValue, int64_t leftHops, int64_t rightHops,
     TensorShardingAttr sharding, MeshAttr mesh,
     const llvm::SmallDenseSet<AxisRefAttr>& manualAxes,
     TensorShardingAttr localSharding, int64_t interiorPad,
-    const DimExchangeInfo& dimExchange,
-    llvm::function_ref<Value()> getIdInPartitionGroup,
+    const DimExchangeInfo& dimExchange, Value idInPartitionGroup,
     llvm::function_ref<bool(int64_t)> shouldMaskNonTarget,
     llvm::function_ref<Value(Value, int64_t)> sliceSegment,
     ResolutionState& state) {
@@ -1112,24 +1055,13 @@ Value assembleHaloExchangeBuffer(
   int64_t rank = inputType.getRank();
   int64_t sIn = inputType.getShape()[dim];
   int64_t shardCount = activeDimSharded.getShardedSize(mesh);
-  // StableHLO collective_permute (and mayCollectivePermute on empty pairs)
-  // zero-fills non-target partitions, so masking non-targets with a zero
-  // padding value is a no-op.
-  bool zeroPaddingValue = isZeroPaddingValue(paddingValue, state.rewriter);
 
   auto maskNeighborData = [&](Value neighborData, int64_t thresholdVal,
                               stablehlo::ComparisonDirection direction) {
-    if (paddingValue && !zeroPaddingValue && !manualAxesInDim.empty()) {
-      Value idInPartitionGroup =
-          getIdInPartitionGroup ? getIdInPartitionGroup() : Value();
-      if (!idInPartitionGroup) {
-        return neighborData;
-      }
-      // Ensure devices not in target set use paddingValue instead of zero.
-      Type idElemTy =
-          cast<RankedTensorType>(idInPartitionGroup.getType()).getElementType();
-      Value thresholdConst =
-          createScalarIntConstant(loc, idElemTy, thresholdVal, state.rewriter);
+    if (paddingValue && idInPartitionGroup && !manualAxesInDim.empty()) {
+      // Ensure devices not in target set use paddingValue instead of garbage.
+      Value thresholdConst = createScalarIntConstant(
+          loc, state.rewriter.getI32Type(), thresholdVal, state.rewriter);
       Value isTargetPred = stablehlo::CompareOp::create(
           state.rewriter, loc, idInPartitionGroup, thresholdConst, direction);
       auto neighborType = cast<RankedTensorType>(neighborData.getType());
@@ -1165,9 +1097,9 @@ Value assembleHaloExchangeBuffer(
     auto fetchSlicedNeighbor = [&](int64_t sliceStart, int64_t sliceSize,
                                    int64_t shardOffset, int64_t thresholdVal,
                                    stablehlo::ComparisonDirection direction) {
-      Value sliceToSend =
-          sliceAlongDim(loc, input, dim, sliceStart, sliceStart + sliceSize,
-                        localSharding, state.rewriter);
+      Value sliceToSend = sliceAlongDim(
+          loc, input, dim, sliceStart, sliceStart + sliceSize, localSharding,
+          state.rewriter, /*skipFullDimSlice=*/edgePadSize == 0);
 
       SmallVector<int64_t> pairs =
           getDataShiftSourceTargetPairs(mesh, manualAxesInDim, shardOffset);
@@ -1175,7 +1107,8 @@ Value assembleHaloExchangeBuffer(
       if (!isFullyReplicated(localSharding)) {
         setSharding(neighborData, localSharding);
       }
-      if (!shouldMaskNonTarget || shouldMaskNonTarget(shardOffset)) {
+      if (edgePadSize > 0 || !shouldMaskNonTarget ||
+          shouldMaskNonTarget(shardOffset)) {
         neighborData = maskNeighborData(neighborData, thresholdVal, direction);
       }
       return neighborData;
@@ -1232,7 +1165,7 @@ Value assembleHaloExchangeBuffer(
   }
 
   Value concat;
-  if (concatSegments.size() == 1) {
+  if (dimExchange.useSlicedHalo && concatSegments.size() == 1) {
     concat = concatSegments[0];
   } else {
     concat = stablehlo::ConcatenateOp::create(state.rewriter, loc,
@@ -1240,6 +1173,17 @@ Value assembleHaloExchangeBuffer(
     setSharding(concat, localSharding);
   }
 
+  int64_t lowPad = edgePadSize == 0
+                       ? 0
+                       : (dimExchange.useSlicedHalo
+                              ? dimExchange.edgePadLow * (interiorPad + 1)
+                              : edgePadSize);
+  int64_t highPad =
+      edgePadSize == 0
+          ? 0
+          : (dimExchange.useSlicedHalo
+                 ? dimExchange.edgePadHigh * (interiorPad + 1) + interiorPad
+                 : edgePadSize);
   if (lowPad == 0 && highPad == 0 && interiorPad == 0) {
     return concat;
   }
@@ -1270,17 +1214,13 @@ Value assembleHaloExchangeBuffer(
   return paddedConcat;
 }
 
-// Returns a dynamic slice of the halo exchange buffer, or haloBuffer directly
-// if its size along dim already equals sliceSize.
+// Returns a dynamic slice of the halo exchange buffer.
 Value dynamicSliceHaloExchangeBuffer(Location loc, Value haloBuffer,
                                      Value offset, Value zeroConst, int64_t dim,
                                      int64_t sliceSize,
                                      TensorShardingAttr localSharding,
                                      ResolutionState& state) {
   auto inputType = cast<RankedTensorType>(haloBuffer.getType());
-  if (inputType.getDimSize(dim) == sliceSize) {
-    return haloBuffer;
-  }
   SmallVector<int64_t> resultPieceShape = llvm::to_vector(inputType.getShape());
   resultPieceShape[dim] = sliceSize;
   auto resultPieceType =
@@ -1296,54 +1236,6 @@ Value dynamicSliceHaloExchangeBuffer(Location loc, Value haloBuffer,
   return dynamicSliceOp.getResult();
 }
 
-// Computes the minimum non-negative lowPad (in undilated elements) before
-// the concatenated halo buffer so that every shard's dilated offset
-// t * diffSize - padLow + (lowPad + leftHaloOrHopsSize) * baseDilation is
-// non-negative.
-int64_t computeUndilatedHaloLowPad(int64_t shardCount, int64_t diffSize,
-                                   int64_t padLow, int64_t leftHaloOrHopsSize,
-                                   int64_t baseDilation) {
-  int64_t unpaddedBaseOffset = -padLow + leftHaloOrHopsSize * baseDilation;
-  int64_t endOffset = (shardCount - 1) * diffSize + unpaddedBaseOffset;
-  int64_t minUnpaddedOff = std::min(unpaddedBaseOffset, endOffset);
-  return minUnpaddedOff < 0 ? llvm::divideCeil(-minUnpaddedOff, baseDilation)
-                            : 0;
-}
-
-// Returns true if any non-target shard for the given hop offset has a slice
-// window [getSliceStart(t), getSliceStart(t) + sliceSize) overlapping that
-// hop's segment in the assembled HALO buffer.
-bool shouldMaskNonTargetHaloSegment(
-    const DimExchangeInfo& dimExchange, int64_t shardCount, int64_t sIn,
-    int64_t lowPad, int64_t interiorPad, int64_t sliceSize, int64_t offset,
-    llvm::function_ref<int64_t(int64_t)> getSliceStart) {
-  int64_t leftHalo = dimExchange.getLeftHaloOrHopsSize(sIn);
-  int64_t concatSize = leftHalo + sIn + dimExchange.getRightHaloOrHopsSize(sIn);
-  int64_t segStart;
-  int64_t segEnd;
-  if (dimExchange.useSlicedHalo) {
-    segStart = lowPad + (offset > 0 ? 0 : (leftHalo + sIn)) * (interiorPad + 1);
-    segEnd = lowPad + (offset > 0 ? leftHalo : concatSize) * (interiorPad + 1) -
-             interiorPad;
-  } else {
-    segStart =
-        lowPad + (dimExchange.leftHops - offset) * sIn * (interiorPad + 1);
-    segEnd = lowPad +
-             (dimExchange.leftHops - offset + 1) * sIn * (interiorPad + 1) -
-             interiorPad;
-  }
-  int64_t nonTargetStart =
-      offset > 0 ? 0 : std::max<int64_t>(0, shardCount + offset);
-  int64_t nonTargetEnd = offset > 0 ? std::min(offset, shardCount) : shardCount;
-  for (int64_t t = nonTargetStart; t < nonTargetEnd; ++t) {
-    int64_t sliceStart = getSliceStart(t);
-    if (sliceStart < segEnd && sliceStart + sliceSize > segStart) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // Performs HALO data exchange for a single sharded dimension and slices the
 // HALO exchange buffer to retrieve the needed local segment.
 //
@@ -1357,29 +1249,32 @@ Value exchangeDimWithDynamicOffset(
     TensorShardingAttr localSharding, int64_t padLow, int64_t stride,
     int64_t sOut, int64_t baseDilation, bool dilatedHaloBuffer,
     ResolutionState& state) {
+  Value partitionId = createDeviceId(loc, state);
   DimensionShardingAttr activeDimShardedAttr =
       dimExchange.reshapeInfo ? dimExchange.reshapeInfo->getTargetDimSharding()
                               : sharding.getDimShardings()[dim];
-  Value idInPartitionGroup;
-  auto getIdInPartitionGroup = [&]() -> Value {
-    if (!idInPartitionGroup) {
-      Value partitionId = createDeviceId(loc, state);
-      idInPartitionGroup = convertPartitionIdToIdInGroup(
-          loc, partitionId, mesh, activeDimShardedAttr, state.rewriter);
-    }
-    return idInPartitionGroup;
-  };
+  Value idInPartitionGroup = convertPartitionIdToIdInGroup(
+      loc, partitionId, mesh, activeDimShardedAttr, state.rewriter);
 
   auto inputType = cast<RankedTensorType>(operand.getType());
   int64_t sIn = inputType.getShape()[dim];
   int64_t sInDilated = sIn * baseDilation;
   int64_t activeSOut = sOut == 0 ? dimExchange.sFootprint : sOut;
   int64_t diffSize = activeSOut * stride - sInDilated;
-  int64_t leftHaloOrHopsSize = dimExchange.getLeftHaloOrHopsSize(sIn);
-  int64_t rightHaloOrHopsSize = dimExchange.getRightHaloOrHopsSize(sIn);
+  int64_t leftHaloOrHopsSize =
+      dimExchange.useSlicedHalo
+          ? (dimExchange.leftHops > 0 ? dimExchange.leftHaloSize : 0)
+          : dimExchange.leftHops * sIn;
+  int64_t rightHaloOrHopsSize =
+      dimExchange.useSlicedHalo
+          ? (dimExchange.rightHops > 0 ? dimExchange.rightHaloSize : 0)
+          : dimExchange.rightHops * sIn;
   int64_t unpaddedBaseOffset = -padLow + leftHaloOrHopsSize * baseDilation;
   int64_t interiorPad = dilatedHaloBuffer ? baseDilation - 1 : 0;
 
+  int64_t edgePadSize = dilatedHaloBuffer
+                            ? dimExchange.sFootprint * baseDilation
+                            : dimExchange.sFootprint;
   int64_t shardCount = activeDimShardedAttr.getShardedSize(mesh);
   int64_t endOffset = (shardCount - 1) * diffSize + unpaddedBaseOffset;
   int64_t minUnpaddedOff = std::min(unpaddedBaseOffset, endOffset);
@@ -1387,45 +1282,21 @@ Value exchangeDimWithDynamicOffset(
   int64_t concatDimSize = leftHaloOrHopsSize + sIn + rightHaloOrHopsSize;
   int64_t dilatedConcatSize =
       concatDimSize + std::max<int64_t>(0, concatDimSize - 1) * interiorPad;
-
-  // Compute exact tight asymmetric low/high edge padding so every shard's slice
-  // window fits inside [0, bufferDimSize) without unnecessary padding.
-  int64_t lowPad = 0;
-  int64_t highPad = 0;
-  SmallVector<int64_t> rawReshapeOffsets;
-  if (dimExchange.reshapeInfo) {
-    SDY_CHECK(dilatedHaloBuffer);
-    SDY_CHECK_EQ(baseDilation, 1);
-    SDY_CHECK(!dimExchange.shardExchanges.empty());
-    rawReshapeOffsets.reserve(dimExchange.shardExchanges.size());
-    int64_t minRawOff = std::numeric_limits<int64_t>::max();
-    int64_t maxRawOff = std::numeric_limits<int64_t>::min();
-    for (int64_t t = 0; t < dimExchange.shardExchanges.size(); ++t) {
-      const auto& ex = dimExchange.shardExchanges[t];
-      int64_t sourceId = ex.sourceId != -1 ? ex.sourceId : t;
-      int64_t relativeHop = dimExchange.leftHops + sourceId - t;
-      int64_t rawOff = -padLow + relativeHop * sIn + ex.localOffset;
-      rawReshapeOffsets.push_back(rawOff);
-      minRawOff = std::min(minRawOff, rawOff);
-      maxRawOff = std::max(maxRawOff, rawOff);
+  // Skip edge padding when every shard's slice window [offset, offset +
+  // dilatedFootprint] lies entirely within the concatenated segments [0,
+  // dilatedConcatSize].
+  if (!dimExchange.reshapeInfo &&
+      (!dimExchange.useSlicedHalo || interiorPad == 0)) {
+    int64_t dilatedFootprint = dilatedHaloBuffer
+                                   ? dimExchange.sFootprint
+                                   : dimExchange.sFootprint * baseDilation;
+    if (minUnpaddedOff >= 0 &&
+        maxUnpaddedOff + dilatedFootprint <= dilatedConcatSize) {
+      edgePadSize = 0;
     }
-    lowPad = std::max<int64_t>(0, -minRawOff);
-    highPad = std::max<int64_t>(
-        0, maxRawOff + dimExchange.sFootprint - concatDimSize);
-  } else if (dilatedHaloBuffer) {
-    lowPad = std::max<int64_t>(0, -minUnpaddedOff);
-    highPad = std::max<int64_t>(
-        0, maxUnpaddedOff + dimExchange.sFootprint - dilatedConcatSize);
-  } else {
-    lowPad = computeUndilatedHaloLowPad(shardCount, diffSize, padLow,
-                                        leftHaloOrHopsSize, baseDilation);
-    highPad = std::max<int64_t>(
-        0, llvm::divideFloorSigned(maxUnpaddedOff, baseDilation) +
-               dimExchange.sFootprint - concatDimSize);
   }
   int64_t bufferDimSize =
-      (dilatedHaloBuffer ? dilatedConcatSize : concatDimSize) + lowPad +
-      highPad;
+      (dilatedHaloBuffer ? dilatedConcatSize : concatDimSize) + 2 * edgePadSize;
   // When there is no edge or interior padding and baseDilation == 1, if the
   // union of all shards' slice windows starts inside the first segment and ends
   // inside the last segment, we can trim the unused prefix of the first segment
@@ -1439,27 +1310,50 @@ Value exchangeDimWithDynamicOffset(
                             ? rightHaloOrHopsSize
                             : sIn;
   bool canTrimSegments =
-      !dimExchange.reshapeInfo && lowPad == 0 && highPad == 0 &&
-      interiorPad == 0 && baseDilation == 1 && totalSegments > 1 &&
-      minUnpaddedOff >= 0 && minUnpaddedOff < firstSegSize &&
-      maxEnd > concatDimSize - lastSegSize && maxEnd <= concatDimSize;
+      !dimExchange.reshapeInfo && edgePadSize == 0 && interiorPad == 0 &&
+      baseDilation == 1 && totalSegments > 1 && minUnpaddedOff >= 0 &&
+      minUnpaddedOff < firstSegSize && maxEnd > concatDimSize - lastSegSize &&
+      maxEnd <= concatDimSize;
   int64_t untrimmedOffsetInConcat =
-      unpaddedBaseOffset + lowPad * (dilatedHaloBuffer ? 1 : baseDilation);
-  // Returns true if any non-target shard for hop offset has a slice window
-  // overlapping that hop's segment [segStart, segEnd) in the buffer.
+      unpaddedBaseOffset + edgePadSize * (dilatedHaloBuffer ? 1 : baseDilation);
+  // Returns true if any non-target shard for hop offset has a dynamic slice
+  // window overlapping that hop's segment [segStart, segEnd) in the buffer.
   auto shouldMaskNonTarget = [&](int64_t offset) -> bool {
     if (dimExchange.reshapeInfo) {
       return true;
     }
-    return shouldMaskNonTargetHaloSegment(
-        dimExchange, shardCount, sIn, lowPad, interiorPad,
-        dimExchange.sFootprint, offset, [&](int64_t t) -> int64_t {
-          int64_t rawDilatedOff =
-              std::max<int64_t>(t * diffSize + untrimmedOffsetInConcat, 0);
-          int64_t sliceStart =
-              dilatedHaloBuffer ? rawDilatedOff : rawDilatedOff / baseDilation;
-          return std::min(sliceStart, bufferDimSize - dimExchange.sFootprint);
-        });
+    int64_t segStart;
+    int64_t segEnd;
+    if (dimExchange.useSlicedHalo) {
+      segStart = edgePadSize + (offset > 0 ? 0 : (leftHaloOrHopsSize + sIn)) *
+                                   (interiorPad + 1);
+      segEnd = edgePadSize +
+               (offset > 0 ? leftHaloOrHopsSize : concatDimSize) *
+                   (interiorPad + 1) -
+               interiorPad;
+    } else {
+      segStart = edgePadSize +
+                 (dimExchange.leftHops - offset) * sIn * (interiorPad + 1);
+      segEnd = edgePadSize +
+               (dimExchange.leftHops - offset + 1) * sIn * (interiorPad + 1) -
+               interiorPad;
+    }
+    int64_t nonTargetStart =
+        offset > 0 ? 0 : std::max<int64_t>(0, shardCount + offset);
+    int64_t nonTargetEnd =
+        offset > 0 ? std::min(offset, shardCount) : shardCount;
+    for (int64_t t = nonTargetStart; t < nonTargetEnd; ++t) {
+      int64_t rawDilatedOff =
+          std::max<int64_t>(t * diffSize + untrimmedOffsetInConcat, 0);
+      int64_t sliceStart =
+          dilatedHaloBuffer ? rawDilatedOff : rawDilatedOff / baseDilation;
+      sliceStart = std::min(sliceStart, bufferDimSize - dimExchange.sFootprint);
+      int64_t sliceEnd = sliceStart + dimExchange.sFootprint;
+      if (sliceStart < segEnd && sliceEnd > segStart) {
+        return true;
+      }
+    }
+    return false;
   };
   auto sliceSegment = [&](Value val, int64_t offset) -> Value {
     if (!canTrimSegments) {
@@ -1474,74 +1368,55 @@ Value exchangeDimWithDynamicOffset(
                          state.rewriter);
   };
   Value paddedConcat = assembleHaloExchangeBuffer(
-      loc, operand, dim, lowPad, highPad, paddingValue, dimExchange.leftHops,
+      loc, operand, dim, edgePadSize, paddingValue, dimExchange.leftHops,
       dimExchange.rightHops, sharding, mesh, manualAxes, localSharding,
-      interiorPad, dimExchange, getIdInPartitionGroup, shouldMaskNonTarget,
+      interiorPad, dimExchange, idInPartitionGroup, shouldMaskNonTarget,
       sliceSegment, state);
-
-  auto paddedConcatType = cast<RankedTensorType>(paddedConcat.getType());
-  int64_t paddedConcatDimSize = paddedConcatType.getDimSize(dim);
-  if (paddedConcatDimSize == dimExchange.sFootprint) {
-    return paddedConcat;
+  int64_t bufferBaseOffset;
+  if (dimExchange.useSlicedHalo) {
+    int64_t localTrimStart =
+        (canTrimSegments && dimExchange.leftHops == 0) ? minUnpaddedOff : 0;
+    bufferBaseOffset =
+        -padLow +
+        (dimExchange.getBaseOffsetInConcat(edgePadSize, sIn) - localTrimStart) *
+            baseDilation;
+  } else {
+    bufferBaseOffset =
+        untrimmedOffsetInConcat - (canTrimSegments ? minUnpaddedOff : 0);
   }
 
-  int64_t trimStart = (canTrimSegments && (!dimExchange.useSlicedHalo ||
-                                           dimExchange.leftHops == 0))
-                          ? minUnpaddedOff
-                          : 0;
-  int64_t bufferBaseOffset = untrimmedOffsetInConcat - trimStart;
-
-  int64_t maxValidStart = paddedConcatDimSize - dimExchange.sFootprint;
   Value offset;
   Value zeroConst;
   if (dimExchange.reshapeInfo) {
     SDY_CHECK(dilatedHaloBuffer);
     SDY_CHECK_EQ(baseDilation, 1);
-    int64_t n = rawReshapeOffsets.size();
+    int64_t n = dimExchange.shardExchanges.size();
     SmallVector<int64_t> offsets(n, 0);
     for (int64_t t = 0; t < n; ++t) {
-      offsets[t] = rawReshapeOffsets[t] + lowPad;
-    }
-    int64_t firstClamped = std::clamp<int64_t>(offsets[0], 0, maxValidStart);
-    if (llvm::all_of(offsets, [&](int64_t off) {
-          return std::clamp<int64_t>(off, 0, maxValidStart) == firstClamped;
-        })) {
-      return sliceAlongDim(loc, paddedConcat, dim, firstClamped,
-                           firstClamped + dimExchange.sFootprint, localSharding,
-                           state.rewriter);
+      const auto& ex = dimExchange.shardExchanges[t];
+      int64_t edgePad = dimExchange.sFootprint;
+      int64_t sourceId = ex.sourceId != -1 ? ex.sourceId : t;
+      int64_t relativeHop = dimExchange.leftHops + sourceId - t;
+      offsets[t] = -padLow + edgePad + relativeHop * sIn + ex.localOffset;
     }
     Value offsetsConst = create1DOffsetsConstant(loc, state.rewriter, offsets);
     Type offsetElemTy =
         cast<RankedTensorType>(offsetsConst.getType()).getElementType();
     auto sliceOp = stablehlo::DynamicSliceOp::create(
         state.rewriter, loc, RankedTensorType::get({1}, offsetElemTy),
-        offsetsConst, getIdInPartitionGroup(),
+        offsetsConst, idInPartitionGroup,
         state.rewriter.getDenseI64ArrayAttr({1}));
     offset = stablehlo::ReshapeOp::create(
         state.rewriter, loc, RankedTensorType::get({}, offsetElemTy), sliceOp);
     zeroConst = createZeroConstant(loc, RankedTensorType::get({}, offsetElemTy),
                                    state.rewriter);
   } else {
-    auto computeClampedSliceStart = [&](int64_t t) -> int64_t {
-      int64_t rawDilatedOff =
-          std::max<int64_t>(t * diffSize + bufferBaseOffset, 0);
-      int64_t rawSliceStart =
-          dilatedHaloBuffer ? rawDilatedOff : rawDilatedOff / baseDilation;
-      return std::clamp<int64_t>(rawSliceStart, 0, maxValidStart);
-    };
-    int64_t start0 = computeClampedSliceStart(0);
-    int64_t startLast = computeClampedSliceStart(shardCount - 1);
-    if (start0 == startLast) {
-      return sliceAlongDim(loc, paddedConcat, dim, start0,
-                           start0 + dimExchange.sFootprint, localSharding,
-                           state.rewriter);
-    }
-    // lowPad and trimStart guarantee every shard's offset in the buffer is
-    // non-negative.
+    int64_t minOffsetInBuffer = std::min(
+        bufferBaseOffset, (shardCount - 1) * diffSize + bufferBaseOffset);
     DeviceOffsetInfo offsetInfo = getDeviceOffsetInfo(
-        loc, getIdInPartitionGroup(), shardCount, diffSize, bufferBaseOffset,
+        loc, idInPartitionGroup, shardCount, diffSize, bufferBaseOffset,
         baseDilation, state, /*needUndilated=*/!dilatedHaloBuffer,
-        /*clampToZero=*/false);
+        /*clampToZero=*/minOffsetInBuffer < 0);
     offset = dilatedHaloBuffer ? offsetInfo.dilatedOffset
                                : offsetInfo.undilatedOffset;
     zeroConst = offsetInfo.zeroConst;
@@ -1676,12 +1551,6 @@ Value exchangeDataWithDynamicOffset(
     }
     dimExchangeIdx++;
     if (!dimExchanges[dimExchangeIdx].needsComm) {
-      continue;
-    }
-    if (dimExchanges[dimExchangeIdx].staticZeroSlice) {
-      operand = sliceAlongDim(loc, operand, dim, 0,
-                              dimExchanges[dimExchangeIdx].sFootprint,
-                              localSharding, state.rewriter);
       continue;
     }
     if (dimExchanges[dimExchangeIdx].singleSourceSlice) {
@@ -1838,16 +1707,13 @@ struct WindowPostOpSliceTarget {
       int64_t outDim, DimensionShardingAttr dimSharding, MeshAttr mesh,
       const DimExchangeInfo& dimEx, int64_t sIn, int64_t padLow,
       int64_t baseDilation) {
-    int64_t shardCount = dimSharding.getShardedSize(mesh);
-    int64_t diffSize = dimEx.sOut - sIn * baseDilation;
-    int64_t lowPad = computeUndilatedHaloLowPad(
-        shardCount, diffSize, padLow, dimEx.getLeftHaloOrHopsSize(sIn),
-        baseDilation);
     return {outDim,
             dimSharding,
-            shardCount,
-            diffSize,
-            -padLow + dimEx.getBaseOffsetInConcat(lowPad, sIn) * baseDilation,
+            dimSharding.getShardedSize(mesh),
+            dimEx.sOut - sIn * baseDilation,
+            -padLow +
+                dimEx.getBaseOffsetInConcat(dimEx.sFootprint, sIn) *
+                    baseDilation,
             baseDilation};
   }
 };
@@ -1877,7 +1743,7 @@ SmallVector<Value> computeWindowPostOpSliceOffsets(
     DeviceOffsetInfo offsetInfo = getDeviceOffsetInfo(
         loc, idInPartitionGroup, target.shardCount, target.diffSize,
         target.baseOffset, target.baseDilation, state,
-        /*needUndilated=*/false, /*clampToZero=*/false, offsetElemTy);
+        /*needUndilated=*/false, /*clampToZero=*/true, offsetElemTy);
     Value baseDilationVal = createScalarIntConstant(
         loc, offsetElemTy, target.baseDilation, rewriter);
     dynamicSliceOffsets[target.outDim] = stablehlo::RemOp::create(
@@ -1886,16 +1752,23 @@ SmallVector<Value> computeWindowPostOpSliceOffsets(
   return dynamicSliceOffsets;
 }
 
-// Computes left/right hops, exact halo boundary slice sizes, and communication
-// requirements for a sharded dimension based on the per-shard coverage interval
-// [getShardStart(t), getShardLimit(t)].
+// Computes left/right hops, exact halo boundary slice sizes, edge padding, and
+// communication requirements for a sharded dimension based on the per-shard
+// coverage interval [getShardStart(t), getShardLimit(t)]. When
+// undilatedSliceFootprint is provided, also ensures edgePadHigh covers a
+// fixed-size undilated slice [getShardStart(t), getShardStart(t) + footprint)
+// out of the 1-hop assembled buffer.
 void computeDimHaloBoundaryInfo(
     int64_t shardCount, int64_t sIn, int64_t validTotalSize,
+    int64_t physicalTotalSize,
     llvm::function_ref<int64_t(int64_t)> getShardStart,
     llvm::function_ref<int64_t(int64_t)> getShardLimit,
-    DimExchangeInfo& dimInfo) {
+    DimExchangeInfo& dimInfo,
+    std::optional<int64_t> undilatedSliceFootprint = std::nullopt) {
   int64_t maxLeftHalo = 0;
   int64_t maxRightHalo = 0;
+  int64_t maxEdgePadLow = 0;
+  int64_t maxEdgePadHigh = 0;
   bool dimNeedsComm = false;
 
   for (int64_t t = 0; t < shardCount; ++t) {
@@ -1926,12 +1799,18 @@ void computeDimHaloBoundaryInfo(
       dimNeedsComm = true;
     }
 
+    if (start < 0) {
+      maxEdgePadLow = std::max(maxEdgePadLow, -start);
+    }
     if (limit >= start && start < t * sIn && t > 0) {
       maxLeftHalo = std::max(maxLeftHalo, std::min(sIn, t * sIn - start));
     }
     if (limit >= start && limit >= (t + 1) * sIn && t < shardCount - 1) {
       maxRightHalo =
           std::max(maxRightHalo, std::min(sIn, limit - (t + 1) * sIn + 1));
+    }
+    if (limit >= start && limit >= physicalTotalSize) {
+      maxEdgePadHigh = std::max(maxEdgePadHigh, limit - physicalTotalSize + 1);
     }
   }
 
@@ -1946,6 +1825,22 @@ void computeDimHaloBoundaryInfo(
       (dimInfo.leftHops > 1 || dimInfo.rightHops > 1)) {
     dimInfo.canUseHalo = false;
   }
+  // When getShardLimit tightens communication below start + footprint - 1,
+  // fixed-size dynamic_slice still slices [start, start + footprint) out of
+  // the 1-hop assembled buffer, so ensure edgePadHigh prevents out-of-bounds
+  // clamping on boundary shards.
+  if (undilatedSliceFootprint && dimInfo.useSlicedHalo) {
+    int64_t rightHalo = dimInfo.rightHops > 0 ? dimInfo.rightHaloSize : 0;
+    for (int64_t t = 0; t < shardCount; ++t) {
+      int64_t sliceLimit = getShardStart(t) + *undilatedSliceFootprint - 1;
+      int64_t bufferRightEnd = (t + 1) * sIn + rightHalo - 1;
+      if (sliceLimit > bufferRightEnd) {
+        maxEdgePadHigh = std::max(maxEdgePadHigh, sliceLimit - bufferRightEnd);
+      }
+    }
+  }
+  dimInfo.edgePadLow = maxEdgePadLow;
+  dimInfo.edgePadHigh = maxEdgePadHigh;
 }
 
 // Returns the data exchange info for a single sharded dimension. When
@@ -1974,8 +1869,8 @@ DimExchangeInfo getDimExchangeInfo(int64_t shardCount, int64_t sIn,
     }
     return start + sFootprint - 1;
   };
-  computeDimHaloBoundaryInfo(shardCount, sIn, inputDimSize, getShardStart,
-                             getShardLimit, dimInfo);
+  computeDimHaloBoundaryInfo(shardCount, sIn, inputDimSize, shardCount * sIn,
+                             getShardStart, getShardLimit, dimInfo);
   return dimInfo;
 }
 
@@ -3270,7 +3165,8 @@ Value localConvolution(Location loc, stablehlo::ConvolutionOp convolutionOp,
 //      (leftHaloSize / rightHaloSize) for 1-hop exchanges, or neighbor shards
 //      (trimmed when possible) for multi-hop exchanges.
 //    - When edge padding is needed, pad the concatenated buffer tightly using
-//      exact asymmetric low/high padding.
+//      edgePadLow / edgePadHigh for 1-hop exchanges, or by sFootprint on both
+//      ends for multi-hop exchanges.
 //    - Slice out a local segment of shape sFootprint using a dynamic offset
 //      computed on-device via partitionId.
 // 3. Execute the local stablehlo.convolution operation inside the manual
@@ -4694,12 +4590,12 @@ getSelectAndScatterDataExchangeInfo(
     sourceDimInfo.sFootprint = maxWindows;
 
     computeDimHaloBoundaryInfo(
-        shardCount, sIn, origType.getDimSize(dim),
+        shardCount, sIn, origType.getDimSize(dim), sIn * shardCount,
         [&](int64_t t) { return firstWins[t] * stride - padLow; },
         [&](int64_t t) {
           return (limitWins[t] - 1) * stride - padLow + wdSize - 1;
         },
-        operandDimInfo);
+        operandDimInfo, sFootprint);
     if (sFootprint != sIn ||
         llvm::any_of(llvm::seq<int64_t>(0, shardCount), [&](int64_t t) {
           return firstWins[t] * stride - padLow != t * sIn;
@@ -4708,8 +4604,9 @@ getSelectAndScatterDataExchangeInfo(
     }
 
     computeDimHaloBoundaryInfo(
-        shardCount, sSource, rwSize, [&](int64_t t) { return firstWins[t]; },
-        [&](int64_t t) { return limitWins[t] - 1; }, sourceDimInfo);
+        shardCount, sSource, rwSize, sSource * shardCount,
+        [&](int64_t t) { return firstWins[t]; },
+        [&](int64_t t) { return limitWins[t] - 1; }, sourceDimInfo, maxWindows);
     if (maxWindows != sSource ||
         llvm::any_of(llvm::seq<int64_t>(0, shardCount),
                      [&](int64_t t) { return firstWins[t] != t * sSource; })) {
@@ -4742,144 +4639,6 @@ getSelectAndScatterDataExchangeInfo(
   return ssInfo;
 }
 
-// Precomputed per-dimension bounds, padding, and base offsets for a sharded
-// select_and_scatter communication dimension, shared between the 64-bit offset
-// width analysis pass and IR emission.
-struct SelectAndScatterCommDimInfo {
-  int64_t dim = 0;
-  int64_t dimExchangeIdx = 0;
-  int64_t shardCount = 0;
-  int64_t stride = 1;
-  int64_t firstWinOffset = 0;
-  int64_t padLow = 0;
-  int64_t sIn = 0;
-  int64_t sSource = 0;
-  int64_t sFootprint = 0;
-  int64_t maxWindows = 0;
-  SmallVector<int64_t> opRawOffs;
-  SmallVector<int64_t> srcRawOffs;
-  int64_t minOutOff = 0;
-  int64_t opMinRawOff = 0;
-  int64_t opMaxRawOff = 0;
-  int64_t srcMinRawOff = 0;
-  int64_t srcMaxRawOff = 0;
-  int64_t opLowPad = 0;
-  int64_t opHighPad = 0;
-  int64_t srcLowPad = 0;
-  int64_t srcHighPad = 0;
-  int64_t opBaseOffset = 0;
-  int64_t srcBaseOffset = 0;
-  bool needsDynamicOutOffset = false;
-  bool needsI64 = false;
-};
-
-// Computes per-shard raw offsets, edge padding, base offsets, and whether
-// 64-bit index arithmetic is required for a single sharded communication
-// dimension of stablehlo.select_and_scatter.
-SelectAndScatterCommDimInfo analyzeSelectAndScatterCommDim(
-    int64_t dim, int64_t dimExchangeIdx, int64_t shardCount,
-    const DimExchangeInfo& opDimInfo, const DimExchangeInfo& srcDimInfo,
-    int64_t stride, int64_t windowDimSize, int64_t padLow, int64_t sIn,
-    int64_t sSource) {
-  SelectAndScatterCommDimInfo info;
-  info.dim = dim;
-  info.dimExchangeIdx = dimExchangeIdx;
-  info.shardCount = shardCount;
-  info.stride = stride;
-  int64_t wdSize = std::max(windowDimSize, stride);
-  info.firstWinOffset = padLow - wdSize + stride;
-  info.padLow = padLow;
-  info.sIn = sIn;
-  info.sSource = sSource;
-  info.sFootprint = opDimInfo.sFootprint;
-  info.maxWindows = srcDimInfo.sFootprint;
-
-  int64_t opLeftHalo = opDimInfo.getLeftHaloOrHopsSize(sIn);
-  int64_t opConcatSize =
-      opLeftHalo + sIn + opDimInfo.getRightHaloOrHopsSize(sIn);
-  int64_t srcLeftHalo = srcDimInfo.getLeftHaloOrHopsSize(sSource);
-  int64_t srcConcatSize =
-      srcLeftHalo + sSource + srcDimInfo.getRightHaloOrHopsSize(sSource);
-
-  info.opRawOffs.resize(shardCount);
-  info.srcRawOffs.resize(shardCount);
-  info.minOutOff = std::numeric_limits<int64_t>::max();
-  int64_t maxOutOff = std::numeric_limits<int64_t>::min();
-  info.opMinRawOff = std::numeric_limits<int64_t>::max();
-  info.opMaxRawOff = std::numeric_limits<int64_t>::min();
-  info.srcMinRawOff = std::numeric_limits<int64_t>::max();
-  info.srcMaxRawOff = std::numeric_limits<int64_t>::min();
-  bool firstWinNeedsI64 =
-      requires64BitOffset({sIn, info.firstWinOffset, stride});
-  bool outOffNeedsI64 = requires64BitOffset(padLow);
-  bool srcOffNeedsI64 = requires64BitOffset(sSource);
-  for (int64_t t = 0; t < shardCount; ++t) {
-    int64_t idMulSIn = t * sIn;
-    int64_t firstWinNumRaw = idMulSIn + info.firstWinOffset;
-    int64_t firstWinNum = std::max<int64_t>(0, firstWinNumRaw);
-    int64_t firstWin = firstWinNum / stride;
-    int64_t firstWinMulStride = firstWin * stride;
-    int64_t idMulSInPlusPadLow = idMulSIn + padLow;
-    int64_t outOff = idMulSInPlusPadLow - firstWinMulStride;
-    int64_t opRawOff = opLeftHalo - outOff;
-    int64_t idMulSSource = t * sSource;
-    int64_t relFirstWin = firstWin - idMulSSource;
-    int64_t srcRawOff = srcLeftHalo + relFirstWin;
-    info.opRawOffs[t] = opRawOff;
-    info.srcRawOffs[t] = srcRawOff;
-    info.minOutOff = std::min(info.minOutOff, outOff);
-    maxOutOff = std::max(maxOutOff, outOff);
-    info.opMinRawOff = std::min(info.opMinRawOff, opRawOff);
-    info.opMaxRawOff = std::max(info.opMaxRawOff, opRawOff);
-    info.srcMinRawOff = std::min(info.srcMinRawOff, srcRawOff);
-    info.srcMaxRawOff = std::max(info.srcMaxRawOff, srcRawOff);
-    firstWinNeedsI64 |=
-        requires64BitOffset({idMulSIn, firstWinNumRaw, firstWinNum, firstWin});
-    outOffNeedsI64 |=
-        requires64BitOffset({firstWinMulStride, idMulSInPlusPadLow, outOff});
-    srcOffNeedsI64 |= requires64BitOffset({idMulSSource, relFirstWin});
-  }
-
-  info.opLowPad = std::max<int64_t>(0, -info.opMinRawOff);
-  info.opHighPad =
-      std::max<int64_t>(0, info.opMaxRawOff + info.sFootprint - opConcatSize);
-  info.srcLowPad = std::max<int64_t>(0, -info.srcMinRawOff);
-  info.srcHighPad =
-      std::max<int64_t>(0, info.srcMaxRawOff + info.maxWindows - srcConcatSize);
-
-  int64_t opPaddedConcatSize = opConcatSize + info.opLowPad + info.opHighPad;
-  int64_t srcPaddedConcatSize =
-      srcConcatSize + info.srcLowPad + info.srcHighPad;
-  info.opBaseOffset = opDimInfo.getBaseOffsetInConcat(info.opLowPad, sIn);
-  info.srcBaseOffset =
-      srcDimInfo.getBaseOffsetInConcat(info.srcLowPad, sSource);
-
-  info.needsDynamicOutOffset = info.minOutOff != maxOutOff;
-  bool needsDynamicOpOffset = opDimInfo.needsComm &&
-                              opPaddedConcatSize != info.sFootprint &&
-                              info.opMinRawOff != info.opMaxRawOff;
-  bool needsDynamicSrcOffset = srcDimInfo.needsComm &&
-                               srcPaddedConcatSize != info.maxWindows &&
-                               info.srcMinRawOff != info.srcMaxRawOff;
-
-  info.needsI64 = requires64BitOffset(shardCount - 1);
-  if (info.needsDynamicOutOffset) {
-    info.needsI64 |= firstWinNeedsI64 || outOffNeedsI64;
-  }
-  if (needsDynamicOpOffset) {
-    info.needsI64 |= requires64BitOffset({info.opBaseOffset,
-                                          info.opLowPad + info.opMinRawOff,
-                                          info.opLowPad + info.opMaxRawOff});
-  }
-  if (needsDynamicSrcOffset) {
-    info.needsI64 |= firstWinNeedsI64 || srcOffNeedsI64 ||
-                     requires64BitOffset({info.srcBaseOffset,
-                                          info.srcLowPad + info.srcMinRawOff,
-                                          info.srcLowPad + info.srcMaxRawOff});
-  }
-  return info;
-}
-
 // Performs the HALO exchange and local stablehlo.select_and_scatter inside
 // the manual computation block, followed by a dynamic slice to extract the
 // shard's owned localOperandShape output segment.
@@ -4908,9 +4667,12 @@ Value localSelectAndScatter(
       removeAxesFromSharding(sourceSharding, operandInfo.manualAxes, mesh);
 
   SmallVector<Value> dynamicSliceOffsets;
-  SmallVector<int64_t> staticOutputOffsets(rank, 0);
-  bool allOutputOffsetsStatic = true;
   if (needsHaloComm) {
+    Type i32Ty = rewriter.getI32Type();
+    Value scalarPartitionId = createDeviceId(loc, state);
+    Value zeroConst = createScalarIntConstant(loc, i32Ty, 0, rewriter);
+    dynamicSliceOffsets.assign(rank, zeroConst);
+
     SmallVector<int64_t> windowStrides =
         getDimProperties(selectAndScatterOp.getWindowStrides(), rank);
     SmallVector<int64_t> windowDimensions =
@@ -4918,8 +4680,6 @@ Value localSelectAndScatter(
     SmallVector<int64_t> padLows =
         getPaddingLows(selectAndScatterOp.getPadding(), rank);
 
-    SmallVector<SelectAndScatterCommDimInfo, 2> commDimInfos;
-    bool useI64 = false;
     int64_t dimExchangeIdx = -1;
     for (int64_t dim = 0; dim < rank; ++dim) {
       int64_t shardCount =
@@ -4937,208 +4697,99 @@ Value localSelectAndScatter(
         continue;
       }
 
-      SelectAndScatterCommDimInfo info = analyzeSelectAndScatterCommDim(
-          dim, dimExchangeIdx, shardCount, opDimInfo, srcDimInfo,
-          windowStrides[dim], windowDimensions[dim], padLows[dim],
-          localOperandShape[dim], localSourceShape[dim]);
-      useI64 |= info.needsI64;
-      if (info.needsDynamicOutOffset) {
-        allOutputOffsetsStatic = false;
-      } else {
-        staticOutputOffsets[dim] = info.minOutOff;
-      }
-      commDimInfos.push_back(std::move(info));
-    }
+      int64_t stride = windowStrides[dim];
+      int64_t windowDimSize = windowDimensions[dim];
+      int64_t wdSize = std::max(windowDimSize, stride);
+      int64_t padLow = padLows[dim];
+      int64_t sIn = localOperandShape[dim];
+      int64_t sSource = localSourceShape[dim];
+      int64_t sFootprint = opDimInfo.sFootprint;
+      int64_t maxWindows = srcDimInfo.sFootprint;
 
-    if (!allOutputOffsetsStatic) {
-      for (const SelectAndScatterCommDimInfo& info : commDimInfos) {
-        if (!info.needsDynamicOutOffset) {
-          useI64 |= requires64BitOffset(info.minOutOff);
-        }
-      }
-    }
+      Value idInPartitionGroup = convertPartitionIdToIdInGroup(
+          loc, scalarPartitionId, mesh, inSharding.getDimShardings()[dim],
+          rewriter);
 
-    Type offsetElemTy = getIndexOrOffsetType(rewriter, useI64);
-    Value scalarPartitionId;
-    auto getScalarPartitionId = [&]() -> Value {
-      if (!scalarPartitionId) {
-        scalarPartitionId = createDeviceId(loc, state);
-      }
-      return scalarPartitionId;
-    };
-    Value zeroConst;
-    auto getZeroConst = [&]() -> Value {
-      if (!zeroConst) {
-        zeroConst = createScalarIntConstant(loc, offsetElemTy, 0, rewriter);
-      }
-      return zeroConst;
-    };
-    dynamicSliceOffsets.assign(rank, Value());
+      // Compute firstWin = max(0, id * sIn + padLow - wdSize + stride) / stride
+      Value idMulSIn = stablehlo::MulOp::create(
+          rewriter, loc, idInPartitionGroup,
+          createScalarIntConstant(loc, i32Ty, sIn, rewriter));
+      Value firstWinNum = stablehlo::AddOp::create(
+          rewriter, loc, idMulSIn,
+          createScalarIntConstant(loc, i32Ty, padLow - wdSize + stride,
+                                  rewriter));
+      firstWinNum =
+          stablehlo::MaxOp::create(rewriter, loc, firstWinNum, zeroConst);
+      Value firstWin = stablehlo::DivOp::create(
+          rewriter, loc, firstWinNum,
+          createScalarIntConstant(loc, i32Ty, stride, rewriter));
 
-    for (const SelectAndScatterCommDimInfo& info : commDimInfos) {
-      int64_t dim = info.dim;
-      int64_t shardCount = info.shardCount;
-      const DimExchangeInfo& opDimInfo =
-          operandInfo.dimExchanges[info.dimExchangeIdx];
-      const DimExchangeInfo& srcDimInfo =
-          sourceInfo.dimExchanges[info.dimExchangeIdx];
-
-      Value idInPartitionGroup;
-      auto getIdInPartitionGroup = [&]() -> Value {
-        if (!idInPartitionGroup) {
-          idInPartitionGroup = convertPartitionIdToIdInGroup(
-              loc, getScalarPartitionId(), mesh,
-              inSharding.getDimShardings()[dim], rewriter, offsetElemTy);
-        }
-        return idInPartitionGroup;
-      };
-      Value idMulSIn;
-      auto getIdMulSIn = [&]() -> Value {
-        if (!idMulSIn) {
-          idMulSIn = stablehlo::MulOp::create(
-              rewriter, loc, getIdInPartitionGroup(),
-              createScalarIntConstant(loc, offsetElemTy, info.sIn, rewriter));
-        }
-        return idMulSIn;
-      };
-      Value firstWin;
-      auto getFirstWin = [&]() -> Value {
-        if (!firstWin) {
-          // Compute firstWin = max(0, id * sIn + padLow - wdSize + stride) /
-          // stride.
-          Value firstWinNum = stablehlo::AddOp::create(
-              rewriter, loc, getIdMulSIn(),
-              createScalarIntConstant(loc, offsetElemTy, info.firstWinOffset,
-                                      rewriter));
-          firstWinNum = stablehlo::MaxOp::create(rewriter, loc, firstWinNum,
-                                                 getZeroConst());
-          firstWin = stablehlo::DivOp::create(
-              rewriter, loc, firstWinNum,
-              createScalarIntConstant(loc, offsetElemTy, info.stride,
-                                      rewriter));
-        }
-        return firstWin;
-      };
-      Value outputSliceOffset;
-      auto getOutputSliceOffset = [&]() -> Value {
-        if (!outputSliceOffset) {
-          SDY_CHECK(info.needsDynamicOutOffset);
-          // First window input start = firstWin * stride - padLow.
-          // Output slice offset in localSelectAndScatter result =
-          //   id * sIn - (firstWin * stride - padLow) =
-          //   id * sIn + padLow - firstWin * stride (always >= 0).
-          Value firstWinMulStride = stablehlo::MulOp::create(
-              rewriter, loc, getFirstWin(),
-              createScalarIntConstant(loc, offsetElemTy, info.stride,
-                                      rewriter));
-          Value idMulSInPlusPadLow = stablehlo::AddOp::create(
-              rewriter, loc, getIdMulSIn(),
-              createScalarIntConstant(loc, offsetElemTy, info.padLow,
-                                      rewriter));
-          outputSliceOffset = stablehlo::SubtractOp::create(
-              rewriter, loc, idMulSInPlusPadLow, firstWinMulStride);
-        }
-        return outputSliceOffset;
-      };
-
-      if (info.needsDynamicOutOffset) {
-        dynamicSliceOffsets[dim] = getOutputSliceOffset();
-      }
-
-      auto checkShouldMaskNonTarget =
-          [shardCount](const DimExchangeInfo& dimInfo, int64_t sDim,
-                       int64_t sliceSize, ArrayRef<int64_t> rawOffs,
-                       int64_t offset) -> bool {
-        // lowPad cancels out of both segment and slice-start comparisons.
-        return shouldMaskNonTargetHaloSegment(
-            dimInfo, shardCount, sDim, /*lowPad=*/0, /*interiorPad=*/0,
-            sliceSize, offset, [&](int64_t t) { return rawOffs[t]; });
-      };
+      // First window input start = firstWin * stride - padLow.
+      // Output slice offset in localSelectAndScatter result =
+      //   id * sIn - (firstWin * stride - padLow) =
+      //   id * sIn + padLow - firstWin * stride.
+      Value firstWinMulStride = stablehlo::MulOp::create(
+          rewriter, loc, firstWin,
+          createScalarIntConstant(loc, i32Ty, stride, rewriter));
+      Value idMulSInPlusPadLow = stablehlo::AddOp::create(
+          rewriter, loc, idMulSIn,
+          createScalarIntConstant(loc, i32Ty, padLow, rewriter));
+      Value outputSliceOffset = stablehlo::SubtractOp::create(
+          rewriter, loc, idMulSInPlusPadLow, firstWinMulStride);
+      outputSliceOffset =
+          stablehlo::MaxOp::create(rewriter, loc, outputSliceOffset, zeroConst);
+      dynamicSliceOffsets[dim] = outputSliceOffset;
 
       if (opDimInfo.needsComm) {
-        auto opShouldMaskNonTarget = [&](int64_t offset) -> bool {
-          return checkShouldMaskNonTarget(opDimInfo, info.sIn, info.sFootprint,
-                                          info.opRawOffs, offset);
-        };
         Value opPaddedConcat = assembleHaloExchangeBuffer(
-            loc, shiftedOperand, dim, info.opLowPad, info.opHighPad,
+            loc, shiftedOperand, dim, /*edgePadSize=*/sFootprint,
             localOperandPadValue, opDimInfo.leftHops, opDimInfo.rightHops,
             inSharding, mesh, operandInfo.manualAxes, localInSharding,
-            /*interiorPad=*/0, opDimInfo, getIdInPartitionGroup,
-            opShouldMaskNonTarget, /*sliceSegment=*/nullptr, state);
-        if (cast<RankedTensorType>(opPaddedConcat.getType()).getDimSize(dim) ==
-            info.sFootprint) {
-          shiftedOperand = opPaddedConcat;
-        } else if (info.opMinRawOff == info.opMaxRawOff) {
-          int64_t start = info.opLowPad + info.opMinRawOff;
-          shiftedOperand =
-              sliceAlongDim(loc, opPaddedConcat, dim, start,
-                            start + info.sFootprint, localInSharding, rewriter);
-        } else {
-          // In opPaddedConcat, shard id's local operand starts at
-          // opBaseOffset (global index id * sIn). We want global index
-          // firstWin * stride - padLow, i.e., opBaseOffset - outputSliceOffset.
-          Value opSliceOffset = stablehlo::SubtractOp::create(
-              rewriter, loc,
-              createScalarIntConstant(loc, offsetElemTy, info.opBaseOffset,
-                                      rewriter),
-              getOutputSliceOffset());
-          shiftedOperand = dynamicSliceHaloExchangeBuffer(
-              loc, opPaddedConcat, opSliceOffset, getZeroConst(), dim,
-              info.sFootprint, localInSharding, state);
-        }
+            /*interiorPad=*/0, opDimInfo, idInPartitionGroup,
+            /*shouldMaskNonTarget=*/nullptr, /*sliceSegment=*/nullptr, state);
+        // In opPaddedConcat, shard id's local operand starts at
+        // opBaseOffset (global index id * sIn).
+        // We want global index firstWin * stride - padLow, which is
+        // id * sIn - outputSliceOffset (relative to shard id's start:
+        // -outputSliceOffset).
+        int64_t opBaseOffset = opDimInfo.getBaseOffsetInConcat(sFootprint, sIn);
+        Value opSliceOffset = stablehlo::SubtractOp::create(
+            rewriter, loc,
+            createScalarIntConstant(loc, i32Ty, opBaseOffset, rewriter),
+            outputSliceOffset);
+        opSliceOffset =
+            stablehlo::MaxOp::create(rewriter, loc, opSliceOffset, zeroConst);
+        shiftedOperand = dynamicSliceHaloExchangeBuffer(
+            loc, opPaddedConcat, opSliceOffset, zeroConst, dim, sFootprint,
+            localInSharding, state);
       }
 
       if (srcDimInfo.needsComm) {
-        auto srcShouldMaskNonTarget = [&](int64_t offset) -> bool {
-          return checkShouldMaskNonTarget(srcDimInfo, info.sSource,
-                                          info.maxWindows, info.srcRawOffs,
-                                          offset);
-        };
         Value srcPaddedConcat = assembleHaloExchangeBuffer(
-            loc, shiftedSource, dim, info.srcLowPad, info.srcHighPad,
-            localInitValue, srcDimInfo.leftHops, srcDimInfo.rightHops,
-            sourceSharding, mesh, operandInfo.manualAxes, localSrcSharding,
-            /*interiorPad=*/0, srcDimInfo, getIdInPartitionGroup,
-            srcShouldMaskNonTarget, /*sliceSegment=*/nullptr, state);
-        if (cast<RankedTensorType>(srcPaddedConcat.getType()).getDimSize(dim) ==
-            info.maxWindows) {
-          shiftedSource = srcPaddedConcat;
-        } else if (info.srcMinRawOff == info.srcMaxRawOff) {
-          int64_t start = info.srcLowPad + info.srcMinRawOff;
-          shiftedSource = sliceAlongDim(loc, srcPaddedConcat, dim, start,
-                                        start + info.maxWindows,
-                                        localSrcSharding, rewriter);
-        } else {
-          // In srcPaddedConcat, shard id's local source starts at
-          // srcBaseOffset (global window index id * sSource). We want global
-          // window index firstWin.
-          Value idMulSSource = stablehlo::MulOp::create(
-              rewriter, loc, getIdInPartitionGroup(),
-              createScalarIntConstant(loc, offsetElemTy, info.sSource,
-                                      rewriter));
-          Value relFirstWin = stablehlo::SubtractOp::create(
-              rewriter, loc, getFirstWin(), idMulSSource);
-          Value srcSliceOffset = stablehlo::AddOp::create(
-              rewriter, loc,
-              createScalarIntConstant(loc, offsetElemTy, info.srcBaseOffset,
-                                      rewriter),
-              relFirstWin);
-          shiftedSource = dynamicSliceHaloExchangeBuffer(
-              loc, srcPaddedConcat, srcSliceOffset, getZeroConst(), dim,
-              info.maxWindows, localSrcSharding, state);
-        }
-      }
-    }
-    if (!allOutputOffsetsStatic) {
-      for (int64_t dim = 0; dim < rank; ++dim) {
-        if (!dynamicSliceOffsets[dim]) {
-          dynamicSliceOffsets[dim] =
-              staticOutputOffsets[dim] == 0
-                  ? getZeroConst()
-                  : createScalarIntConstant(loc, offsetElemTy,
-                                            staticOutputOffsets[dim], rewriter);
-        }
+            loc, shiftedSource, dim, /*edgePadSize=*/maxWindows, localInitValue,
+            srcDimInfo.leftHops, srcDimInfo.rightHops, sourceSharding, mesh,
+            operandInfo.manualAxes, localSrcSharding,
+            /*interiorPad=*/0, srcDimInfo, idInPartitionGroup,
+            /*shouldMaskNonTarget=*/nullptr, /*sliceSegment=*/nullptr, state);
+        // In srcPaddedConcat, shard id's local source starts at
+        // srcBaseOffset (global window index id * sSource). We want global
+        // window index firstWin.
+        int64_t srcBaseOffset =
+            srcDimInfo.getBaseOffsetInConcat(maxWindows, sSource);
+        Value idMulSSource = stablehlo::MulOp::create(
+            rewriter, loc, idInPartitionGroup,
+            createScalarIntConstant(loc, i32Ty, sSource, rewriter));
+        Value relFirstWin = stablehlo::SubtractOp::create(
+            rewriter, loc, firstWin, idMulSSource);
+        Value srcSliceOffset = stablehlo::AddOp::create(
+            rewriter, loc,
+            createScalarIntConstant(loc, i32Ty, srcBaseOffset, rewriter),
+            relFirstWin);
+        srcSliceOffset =
+            stablehlo::MaxOp::create(rewriter, loc, srcSliceOffset, zeroConst);
+        shiftedSource = dynamicSliceHaloExchangeBuffer(
+            loc, srcPaddedConcat, srcSliceOffset, zeroConst, dim, maxWindows,
+            localSrcSharding, state);
       }
     }
   }
@@ -5161,29 +4812,13 @@ Value localSelectAndScatter(
                              localSelectAndScatterOp.getScatter().end());
 
   Value localResult = localSelectAndScatterOp.getResult();
-  auto localResultType = cast<RankedTensorType>(localResult.getType());
-  if (needsHaloComm && localResultType.getShape() != localOperandShape) {
-    if (allOutputOffsetsStatic) {
-      SmallVector<int64_t> limits(rank);
-      SmallVector<int64_t> strides(rank, 1);
-      for (int64_t dim = 0; dim < rank; ++dim) {
-        limits[dim] = staticOutputOffsets[dim] + localOperandShape[dim];
-      }
-      auto sliceOp = stablehlo::SliceOp::create(
-          rewriter, loc, RankedTensorType::get(localOperandShape, elementType),
-          localResult, rewriter.getDenseI64ArrayAttr(staticOutputOffsets),
-          rewriter.getDenseI64ArrayAttr(limits),
-          rewriter.getDenseI64ArrayAttr(strides));
-      setSharding(sliceOp.getResult(), localInSharding);
-      localResult = sliceOp.getResult();
-    } else {
-      auto dynamicSliceOp = stablehlo::DynamicSliceOp::create(
-          rewriter, loc, RankedTensorType::get(localOperandShape, elementType),
-          localResult, dynamicSliceOffsets,
-          rewriter.getDenseI64ArrayAttr(localOperandShape));
-      setSharding(dynamicSliceOp.getResult(), localInSharding);
-      localResult = dynamicSliceOp.getResult();
-    }
+  if (needsHaloComm) {
+    auto dynamicSliceOp = stablehlo::DynamicSliceOp::create(
+        rewriter, loc, RankedTensorType::get(localOperandShape, elementType),
+        localResult, dynamicSliceOffsets,
+        rewriter.getDenseI64ArrayAttr(localOperandShape));
+    setSharding(dynamicSliceOp.getResult(), localInSharding);
+    localResult = dynamicSliceOp.getResult();
   }
   return localResult;
 }
@@ -5537,7 +5172,6 @@ DataExchangeInfo getSliceDataExchangeInfo(stablehlo::SliceOp sliceOp,
           dimInfo.sOut = sOut;
           dimInfo.sFootprint = sOut;
           dimInfo.useSlicedHalo = true;
-          dimInfo.staticZeroSlice = true;
           return dimInfo;
         }
         int64_t start = sliceOp.getStartIndices()[dim];
