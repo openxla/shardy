@@ -45,3 +45,16 @@ func.func private @pad_dynamic_slice_narrow_i8_no_overflow_clamp(
   %0 = stablehlo.dynamic_slice %arg0, %idx0, %idx1, sizes = [2, 4] : (tensor<150x4xf32>, tensor<i8>, tensor<i8>) -> tensor<2x4xf32>
   return %0 : tensor<2x4xf32>
 }
+
+// CHECK-LABEL: func private @pad_dynamic_slice_preserves_frontend_attrs
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2x8x4xbf16> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}, {}]>}, %[[IDX0:.*]]: tensor<i32>, %[[IDX1:.*]]: tensor<i32>, %[[IDX2:.*]]: tensor<i32>)
+// CHECK-SAME: -> (tensor<1x8x4xbf16> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}, {}]>})
+func.func private @pad_dynamic_slice_preserves_frontend_attrs(
+  %arg0: tensor<2x7x4xbf16> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}, {}]>},
+  %idx0: tensor<i32>, %idx1: tensor<i32>, %idx2: tensor<i32>)
+  -> (tensor<1x7x4xbf16> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{}, {"x"}, {}]>}) {
+  // CHECK-NEXT: %[[DS:.*]] = stablehlo.dynamic_slice %[[ARG0]], %[[IDX0]], %[[IDX1]], %[[IDX2]], sizes = [1, 8, 4] {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {"x"}, {}]>]>} : (tensor<2x8x4xbf16>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x8x4xbf16>
+  // CHECK-NEXT: return %[[DS]] : tensor<1x8x4xbf16>
+  %0 = stablehlo.dynamic_slice %arg0, %idx0, %idx1, %idx2, sizes = [1, 7, 4] {mhlo.frontend_attributes = {allow_excess_precision = "false", output_window_bounds = "1,1,1"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {"x"}, {}]>]>} : (tensor<2x7x4xbf16>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x7x4xbf16>
+  return %0 : tensor<1x7x4xbf16>
+}

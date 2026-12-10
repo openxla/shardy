@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -25,9 +26,12 @@ limitations under the License.
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Dialect.h"
@@ -925,6 +929,35 @@ class StablehloReshapeOpPattern
   }
 };
 
+// Copies discardable attributes outside the `sdy.` dialect onto a padded op,
+// stripping shape coupled bounds from `mhlo.frontend_attributes`.
+void copyPaddedOpAttrs(Operation* op, Operation* newOp) {
+  static constexpr std::array<StringRef, 4> kShapeCoupledFrontendAttrs = {
+      "input_window_bounds",
+      "kernel_window_bounds",
+      "output_window_bounds",
+      "iteration_bounds",
+  };
+  for (NamedAttribute a : op->getDiscardableAttrs()) {
+    StringAttr name = a.getName();
+    if (name.strref().starts_with("sdy.")) continue;
+    Attribute v = a.getValue();
+    if (name == "mhlo.frontend_attributes") {
+      if (auto dict = dyn_cast<DictionaryAttr>(v)) {
+        auto kvs = llvm::filter_to_vector(dict, [](NamedAttribute e) {
+          return !llvm::is_contained(kShapeCoupledFrontendAttrs,
+                                     e.getName().strref());
+        });
+        if (kvs.size() != dict.size()) {
+          v = kvs.empty() ? Attribute()
+                          : DictionaryAttr::get(v.getContext(), kvs);
+        }
+      }
+    }
+    if (v) newOp->setDiscardableAttr(name, v);
+  }
+}
+
 class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
  public:
   StablehloSliceOpPattern(TypeConverter& converter, MLIRContext* ctx,
@@ -975,6 +1008,7 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
         rewriter.getDenseI64ArrayAttr(op.getStrides()));
 
     // Copy sharding attribute to the new result.
+    copyPaddedOpAttrs(op, newOp);
     setSharding(newOp.getResult(), sharding);
 
     if (preservesOperandPadding) {
@@ -1075,6 +1109,7 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
         op.getEdgePaddingLowAttr(), newHighAttr, op.getInteriorPaddingAttr());
 
     // Copy sharding attribute to the new result.
+    copyPaddedOpAttrs(op, newPadOp);
     setSharding(newPadOp.getResult(), getSharding(result));
 
     if (paddingKind && !hasNegativeHighOnPaddedDim) {
@@ -1503,6 +1538,7 @@ class StablehloGatherOpPattern
         rewriter, op.getLoc(), newResultTypes[0], operand, startIndices,
         op.getDimensionNumbersAttr(), newSliceSizesAttr,
         op.getIndicesAreSortedAttr());
+    copyPaddedOpAttrs(op, newGather);
     if (outSharding) {
       setSharding(newGather.getResult(), outSharding);
     }
@@ -1627,6 +1663,7 @@ class DynamicSlicePattern : public OpConversionPattern<OpTy> {
           rewriter, op.getLoc(), paddedResultType, operand, adaptor.getUpdate(),
           startIndices);
     }
+    copyPaddedOpAttrs(op, newOp);
     if (outSharding) {
       setSharding(newOp.getResult(), outSharding);
     }

@@ -196,3 +196,30 @@ func.func @padded_gather_indexed_full_slice_widen_narrow_indices(
   %1 = sdy.all_gather [{}, {"x"}] %0 out_sharding=<@mesh_3_2, [{}, {}]> : tensor<2x128xf32>
   return %1 : tensor<2x128xf32>
 }
+
+// CHECK-LABEL: func @padded_gather_preserves_frontend_attrs
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<3x4xbf16>, %[[ARG1:.*]]: tensor<2x1xi64>) -> tensor<2x4xbf16> {
+func.func @padded_gather_preserves_frontend_attrs(%arg0: tensor<3x4xbf16>, %arg1: tensor<2x1xi64>) -> tensor<2x4xbf16> {
+  // CHECK-NEXT: %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<bf16>
+  // CHECK-NEXT: %[[PAD:.*]] = stablehlo.pad %[[ARG0]], %[[CST]], low = [0, 0], high = [1, 0], interior = [0, 0] : (tensor<3x4xbf16>, tensor<bf16>) -> tensor<4x4xbf16>
+  // CHECK-NEXT: %[[SLICE:.*]] = sdy.all_slice [{"x"}, {}] %[[PAD]] out_sharding=<@mesh_4_2, [{"x"}, {}]> : tensor<4x4xbf16>
+  // CHECK-NEXT: %[[MAX:.*]] = stablehlo.constant dense<2> : tensor<1xi64>
+  // CHECK-NEXT: %[[BCAST:.*]] = stablehlo.broadcast_in_dim %[[MAX]], dims = [1] : (tensor<1xi64>) -> tensor<2x1xi64>
+  // CHECK-NEXT: %[[CLAMPED:.*]] = stablehlo.minimum %[[ARG1]], %[[BCAST]] : tensor<2x1xi64>
+  // CHECK-NEXT: %[[GATHER:.*]] = "stablehlo.gather"(%[[SLICE]], %[[CLAMPED]])
+  // CHECK-SAME: dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>
+  // CHECK-SAME: slice_sizes = array<i64: 1, 4>
+  // CHECK-SAME: {mhlo.frontend_attributes = {allow_excess_precision = "false"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {}]>]>}
+  // CHECK-SAME: : (tensor<4x4xbf16>, tensor<2x1xi64>) -> tensor<2x4xbf16>
+  // CHECK-NEXT: return %[[GATHER]] : tensor<2x4xbf16>
+  %sliced_operand = sdy.all_slice [{"x"}, {}] %arg0 out_sharding=<@mesh_4_2, [{"x"}, {}]> : tensor<3x4xbf16>
+  %0 = "stablehlo.gather"(%sliced_operand, %arg1) {
+    dimension_numbers = #stablehlo.gather<
+      offset_dims = [1], collapsed_slice_dims = [0],
+      start_index_map = [0], index_vector_dim = 1>,
+    mhlo.frontend_attributes = {allow_excess_precision = "false", input_window_bounds = "1,1"},
+    slice_sizes = array<i64: 1, 4>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {}]>]>
+  } : (tensor<3x4xbf16>, tensor<2x1xi64>) -> tensor<2x4xbf16>
+  return %0 : tensor<2x4xbf16>
+}
