@@ -1,5 +1,5 @@
-// RUN: sdy_opt %s -sdy-convert-global-to-local | FileCheck %s --check-prefixes=CHECK,PARTITION
-// RUN: sdy_opt %s -sdy-convert-global-to-local="replica-count=8 partition-count=1" | FileCheck %s --check-prefixes=CHECK,REPLICA
+// RUN: sdy_opt %s -sdy-convert-global-to-local -split-input-file -verify-diagnostics | FileCheck %s --check-prefixes=CHECK,PARTITION
+// RUN: sdy_opt %s -sdy-convert-global-to-local="replica-count=8 partition-count=1" -split-input-file -verify-diagnostics | FileCheck %s --check-prefixes=CHECK,REPLICA
 
 // CHECK: sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
 sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
@@ -9,6 +9,8 @@ sdy.mesh @mesh_2_4_2 = <["x"=2, "y"=4, "z"=2]>
 sdy.mesh @mesh_a = <["x"=4]>
 // CHECK: sdy.mesh @mesh_b = <["x"=4], device_ids=[1, 2, 3, 0]>
 sdy.mesh @mesh_b = <["x"=4], device_ids=[1, 2, 3, 0]>
+// CHECK: sdy.mesh @mesh_2_2_2 = <["a"=2, "b"=2, "c"=2]>
+sdy.mesh @mesh_2_2_2 = <["a"=2, "b"=2, "c"=2]>
 
 // CHECK-LABEL: func @swap_two_dim_shardings
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<2x4xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {"y":(2)2}]>})
@@ -100,5 +102,50 @@ func.func @mesh_change_other_to_iota(
   %0 = sdy.collective_permute %arg0 out_sharding=<@mesh_a, [{"x"}]> : tensor<4xi32>
   // CHECK: return %[[RES]] : tensor<1xi32>
   return %0 : tensor<4xi32>
+}
+
+// CHECK-LABEL: func @preserve_unreduced_axes
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2_2, [{"a"}], unreduced={"b"}>})
+// CHECK-SAME: -> (tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2_2, [{"c"}], unreduced={"b"}>})
+func.func @preserve_unreduced_axes(
+    %arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2_2, [{"a"}], unreduced={"b"}>})
+    -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2_2, [{"c"}], unreduced={"b"}>}) {
+  // Input radix order is (a, b, c) and output radix order is (c, b, a), so
+  // each output unreduced pair over `b` (e.g. devices 0 and 2) receives one
+  // partial sum from `b=0` and one from `b=1`.
+  // CHECK: %[[RES:.*]] = "stablehlo.collective_permute"(%[[ARG0]]) <{
+  // PARTITION-SAME:   channel_handle = #stablehlo.channel_handle<handle = 7, type = 1>,
+  // REPLICA-NOT:      channel_handle
+  // CHECK-SAME{LITERAL}:   source_target_pairs = dense<[[0, 0], [1, 4], [2, 2], [3, 6], [4, 1], [5, 5], [6, 3], [7, 7]]> : tensor<8x2xi64>
+  // CHECK-SAME: }> : (tensor<2xf32>) -> tensor<2xf32>
+  %0 = sdy.collective_permute %arg0 out_sharding=<@mesh_2_2_2, [{"c"}], unreduced={"b"}> : tensor<4xf32>
+  // CHECK: return %[[RES]] : tensor<2xf32>
+  return %0 : tensor<4xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
+
+func.func @unreduced_size_mismatch(
+    %arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}], unreduced={"y"}>})
+    -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}]>}) {
+  // expected-error @+2 {{'sdy.collective_permute' op unreduced axes total size mismatch: input has 4, output has 1}}
+  // expected-error @+1 {{failed to legalize operation 'sdy.collective_permute' that was explicitly marked illegal}}
+  %0 = sdy.collective_permute %arg0 out_sharding=<@mesh_2_4, [{"x"}]> : tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_2_2 = <["x"=2, "y"=2]>
+
+func.func @unreduced_reduction_op_mismatch(
+    %arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{"x"}], unreduced={"y"}>})
+    -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{"x"}], unreduced=max{"y"}>}) {
+  // expected-error @+2 {{'sdy.collective_permute' op unreduced reduction op mismatch between input and output sharding}}
+  // expected-error @+1 {{failed to legalize operation 'sdy.collective_permute' that was explicitly marked illegal}}
+  %0 = sdy.collective_permute %arg0 out_sharding=<@mesh_2_2, [{"x"}], unreduced=max{"y"}> : tensor<4xf32>
+  return %0 : tensor<4xf32>
 }
 
