@@ -218,9 +218,8 @@ bool isCommunicationFreePadDim(int64_t dimIdx, stablehlo::PadOp padOp,
   int64_t dilation = padOp.getInteriorPadding()[dimIdx] + 1;
 
   for (int64_t t = 0; t < shardCount; ++t) {
-    int64_t dilatedStart = t * sOut - low;
-    int64_t start = llvm::divideCeilSigned(dilatedStart, dilation);
-    int64_t limit = llvm::divideFloorSigned(dilatedStart + sOut - 1, dilation);
+    auto [start, limit] =
+        getUndilatedInputRange(t * sOut - low, sOut, dilation);
     int64_t validStart = std::max<int64_t>(0, start);
     int64_t validLimit = std::min<int64_t>(inDimSize - 1, limit);
     if (validStart <= validLimit) {

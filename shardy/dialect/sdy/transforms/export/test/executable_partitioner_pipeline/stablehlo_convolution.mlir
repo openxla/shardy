@@ -183,6 +183,70 @@ func.func @parallel_convolution_spatial_and_reduction_sharded(
     : (tensor<1x2x8x8xf32>, tensor<3x3x2x1xf32>) -> tensor<1x1x8x8xf32>
   return %0 : tensor<1x1x8x8xf32>
 }
+
+// Transposed convolution (lhs_dilate = 2, stride = 1, pad = [1, 2]) on
+// indivisible tensor<1x7x1xf32> across 2 devices (exact undilated bounds yield
+// 1 left halo element and 0 right halos).
+func.func @parallel_convolution_lhs_dilation_no_right_halo(
+  %arg0: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {"x"}, {}]>},
+  %arg1: tensor<3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>})
+  -> (tensor<1x14x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>}) {
+  %0 = "stablehlo.slice"(%arg0) {
+    start_indices = array<i64: 0, 0, 0>,
+    limit_indices = array<i64: 1, 7, 1>,
+    strides = array<i64: 1, 1, 1>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+  } : (tensor<1x8x1xf32>) -> tensor<1x7x1xf32>
+  %1 = stablehlo.convolution(%0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [1], pad = [[1, 2]], lhs_dilate = [2]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x7x1xf32>, tensor<3x1x1xf32>) -> tensor<1x14x1xf32>
+  return %1 : tensor<1x14x1xf32>
+}
+
+// Strided convolution with lhs_dilate = 2 on indivisible tensor<1x13x1xf32>
+// across 4 devices (exercises canTrimSegments with baseDilation > 1).
+func.func @parallel_convolution_lhs_dilation_trim_segments(
+  %arg0: tensor<1x16x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {"x"}, {}]>},
+  %arg1: tensor<2x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {}, {}]>})
+  -> (tensor<1x12x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {}, {}]>}) {
+  %0 = "stablehlo.slice"(%arg0) {
+    start_indices = array<i64: 0, 0, 0>,
+    limit_indices = array<i64: 1, 13, 1>,
+    strides = array<i64: 1, 1, 1>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{}, {"x"}, {}]>]>
+  } : (tensor<1x16x1xf32>) -> tensor<1x13x1xf32>
+  %1 = stablehlo.convolution(%0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [2], pad = [[0, 0]], lhs_dilate = [2]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x13x1xf32>, tensor<2x1x1xf32>) -> tensor<1x12x1xf32>
+  return %1 : tensor<1x12x1xf32>
+}
+
+// Unaligned lhs_dilate = 3 with pad = [[0, 2]] and window = 3 across 2 devices
+// (exercises minRem = 1 > 0 in localConvolution with rightHops = 1).
+func.func @parallel_convolution_lhs_dilation_min_rem(
+  %arg0: tensor<1x4x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {"x"}, {}]>},
+  %arg1: tensor<3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>})
+  -> (tensor<1x10x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>}) {
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [1], pad = [[0, 2]], lhs_dilate = [3]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x4x1xf32>, tensor<3x1x1xf32>) -> tensor<1x10x1xf32>
+  return %0 : tensor<1x10x1xf32>
+}
 //--- part2.mlir
 
 func.func @main() {
@@ -384,5 +448,47 @@ func.func @main() {
   "check.expect_eq"(%res_red#1, %seq_red) : (tensor<1x1x8x8xf32>, tensor<1x1x8x8xf32>) -> ()
   "check.expect_eq"(%res_red#2, %seq_red) : (tensor<1x1x8x8xf32>, tensor<1x1x8x8xf32>) -> ()
   "check.expect_eq"(%res_red#3, %seq_red) : (tensor<1x1x8x8xf32>, tensor<1x1x8x8xf32>) -> ()
+
+  // 11. Transposed convolution with lhs_dilate = 2 and 0 right halos.
+  %input_1x8x1 = stablehlo.constant dense<[[[1.0], [2.0], [3.0], [4.0], [5.0], [6.0], [7.0], [8.0]]]> : tensor<1x8x1xf32>
+  %filter_3x1x1 = stablehlo.constant dense<[[[2.0]], [[3.0]], [[5.0]]]> : tensor<3x1x1xf32>
+  %seq_nrh = func.call @sequential_convolution_lhs_dilation_no_right_halo(%input_1x8x1, %filter_3x1x1)
+    : (tensor<1x8x1xf32>, tensor<3x1x1xf32>) -> tensor<1x14x1xf32>
+  %in8_0 = "stablehlo.slice"(%input_1x8x1) {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: 1, 4, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf32>) -> tensor<1x4x1xf32>
+  %in8_1 = "stablehlo.slice"(%input_1x8x1) {start_indices = array<i64: 0, 4, 0>, limit_indices = array<i64: 1, 8, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf32>) -> tensor<1x4x1xf32>
+  %res_nrh:2 = "interpreter.run_parallel"(%in8_0, %filter_3x1x1, %in8_1, %filter_3x1x1) {
+    programs = [[@parallel_convolution_lhs_dilation_no_right_halo, @parallel_convolution_lhs_dilation_no_right_halo]]
+  } : (tensor<1x4x1xf32>, tensor<3x1x1xf32>, tensor<1x4x1xf32>, tensor<3x1x1xf32>)
+    -> (tensor<1x14x1xf32>, tensor<1x14x1xf32>)
+  "check.expect_eq"(%res_nrh#0, %seq_nrh) : (tensor<1x14x1xf32>, tensor<1x14x1xf32>) -> ()
+  "check.expect_eq"(%res_nrh#1, %seq_nrh) : (tensor<1x14x1xf32>, tensor<1x14x1xf32>) -> ()
+
+  // 12. Strided convolution with lhs_dilate = 2 exercising canTrimSegments.
+  %input_1x16x1 = stablehlo.reshape %seq_16 : (tensor<16xf32>) -> tensor<1x16x1xf32>
+  %filter_2x1x1 = stablehlo.constant dense<[[[2.0]], [[3.0]]]> : tensor<2x1x1xf32>
+  %seq_trim = func.call @sequential_convolution_lhs_dilation_trim_segments(%input_1x16x1, %filter_2x1x1)
+    : (tensor<1x16x1xf32>, tensor<2x1x1xf32>) -> tensor<1x12x1xf32>
+  %in16_0 = "stablehlo.slice"(%input_1x16x1) {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: 1, 4, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x16x1xf32>) -> tensor<1x4x1xf32>
+  %in16_1 = "stablehlo.slice"(%input_1x16x1) {start_indices = array<i64: 0, 4, 0>, limit_indices = array<i64: 1, 8, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x16x1xf32>) -> tensor<1x4x1xf32>
+  %in16_2 = "stablehlo.slice"(%input_1x16x1) {start_indices = array<i64: 0, 8, 0>, limit_indices = array<i64: 1, 12, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x16x1xf32>) -> tensor<1x4x1xf32>
+  %in16_3 = "stablehlo.slice"(%input_1x16x1) {start_indices = array<i64: 0, 12, 0>, limit_indices = array<i64: 1, 16, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x16x1xf32>) -> tensor<1x4x1xf32>
+  %res_trim:4 = "interpreter.run_parallel"(%in16_0, %filter_2x1x1, %in16_1, %filter_2x1x1, %in16_2, %filter_2x1x1, %in16_3, %filter_2x1x1) {
+    programs = [[@parallel_convolution_lhs_dilation_trim_segments, @parallel_convolution_lhs_dilation_trim_segments, @parallel_convolution_lhs_dilation_trim_segments, @parallel_convolution_lhs_dilation_trim_segments]]
+  } : (tensor<1x4x1xf32>, tensor<2x1x1xf32>, tensor<1x4x1xf32>, tensor<2x1x1xf32>, tensor<1x4x1xf32>, tensor<2x1x1xf32>, tensor<1x4x1xf32>, tensor<2x1x1xf32>)
+    -> (tensor<1x12x1xf32>, tensor<1x12x1xf32>, tensor<1x12x1xf32>, tensor<1x12x1xf32>)
+  "check.expect_eq"(%res_trim#0, %seq_trim) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+  "check.expect_eq"(%res_trim#1, %seq_trim) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+  "check.expect_eq"(%res_trim#2, %seq_trim) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+  "check.expect_eq"(%res_trim#3, %seq_trim) : (tensor<1x12x1xf32>, tensor<1x12x1xf32>) -> ()
+
+  // 13. Unaligned lhs_dilate = 3 exercising minRem > 0 in localConvolution.
+  %seq_mr = func.call @sequential_convolution_lhs_dilation_min_rem(%input_1x4x1, %filter_3x1x1)
+    : (tensor<1x4x1xf32>, tensor<3x1x1xf32>) -> tensor<1x10x1xf32>
+  %res_mr:2 = "interpreter.run_parallel"(%rev_in_0, %filter_3x1x1, %rev_in_1, %filter_3x1x1) {
+    programs = [[@parallel_convolution_lhs_dilation_min_rem, @parallel_convolution_lhs_dilation_min_rem]]
+  } : (tensor<1x2x1xf32>, tensor<3x1x1xf32>, tensor<1x2x1xf32>, tensor<3x1x1xf32>)
+    -> (tensor<1x10x1xf32>, tensor<1x10x1xf32>)
+  "check.expect_eq"(%res_mr#0, %seq_mr) : (tensor<1x10x1xf32>, tensor<1x10x1xf32>) -> ()
+  "check.expect_eq"(%res_mr#1, %seq_mr) : (tensor<1x10x1xf32>, tensor<1x10x1xf32>) -> ()
   return
 }

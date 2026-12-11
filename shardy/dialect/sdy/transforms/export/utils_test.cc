@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringRef.h"
@@ -933,6 +934,31 @@ TEST_F(ExportUtilsTest, ZeroMaskedSumTypeAndBitcastToType) {
   ASSERT_NE(backToF8.getDefiningOp<stablehlo::BitcastConvertOp>(), nullptr);
   EXPECT_EQ(backToF8.getType(), f8Tensor);
   EXPECT_EQ(getSharding(backToF8), sharding);
+}
+
+TEST_F(ExportUtilsTest, GetDilatedDimSize) {
+  EXPECT_EQ(getDilatedDimSize(0, 0), 0);
+  EXPECT_EQ(getDilatedDimSize(0, 3), 0);
+  EXPECT_EQ(getDilatedDimSize(1, 0), 1);
+  EXPECT_EQ(getDilatedDimSize(1, 3), 1);
+  EXPECT_EQ(getDilatedDimSize(4, 0), 4);
+  EXPECT_EQ(getDilatedDimSize(4, 2), 10);
+  EXPECT_EQ(getDilatedDimSize(ShapedType::kDynamic, 2), ShapedType::kDynamic);
+}
+
+TEST_F(ExportUtilsTest, GetUndilatedInputRange) {
+  EXPECT_EQ(getUndilatedInputRange(0, 4, 1),
+            (std::pair<int64_t, int64_t>{0, 3}));
+  EXPECT_EQ(getUndilatedInputRange(0, 0, 2),
+            (std::pair<int64_t, int64_t>{0, -1}));
+  EXPECT_EQ(getUndilatedInputRange(3, 3, 2),
+            (std::pair<int64_t, int64_t>{2, 2}));
+  EXPECT_EQ(getUndilatedInputRange(1, 2, 4),
+            (std::pair<int64_t, int64_t>{1, 0}));
+  EXPECT_EQ(getUndilatedInputRange(-3, 5, 2),
+            (std::pair<int64_t, int64_t>{-1, 0}));
+  EXPECT_EQ(getUndilatedInputRange(-5, 3, 3),
+            (std::pair<int64_t, int64_t>{-1, -1}));
 }
 }  // namespace
 }  // namespace sdy
