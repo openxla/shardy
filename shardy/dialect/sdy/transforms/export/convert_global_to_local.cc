@@ -494,8 +494,9 @@ std::pair<Attribute, int64_t> getReplicaGroupsAndSize(
   return {replicaGroups, groupSize};
 }
 
-// Returns whether the op introduces partial results related to the given
-// reductionAxes for its operands with kReduction factors.
+// Returns the reduction op if the op introduces partial results related to the
+// given reductionAxes for its operands with kReduction factors, or std::nullopt
+// otherwise.
 //
 // The op introduces partial results if either:
 //   - The result's sharding has unreduced axes containing reductionAxes, or
@@ -507,10 +508,9 @@ std::pair<Attribute, int64_t> getReplicaGroupsAndSize(
 // with the current StableHLO ops.
 //
 // Precondition: 'mesh' must be non-null.
-bool doesOpIntroducePartialResult(Operation* op,
-                                  ArrayRef<AxisRefAttr> reductionAxes,
-                                  StringRef opName, MeshAttr mesh,
-                                  const GlobalToLocalTypeConverter* converter) {
+std::optional<ReductionOp> getPartialResultReductionOp(
+    Operation* op, ArrayRef<AxisRefAttr> reductionAxes, StringRef opName,
+    MeshAttr mesh, const GlobalToLocalTypeConverter* converter) {
   SDY_CHECK(mesh);
   auto containsReductionAxes = [&](ArrayRef<AxisRefAttr> axes) {
     if (axes.empty()) {
@@ -536,25 +536,37 @@ bool doesOpIntroducePartialResult(Operation* op,
   Value res = op->getResult(0);
   TensorShardingAttr resSharding = converter->getSharding(res);
   if (resSharding && containsReductionAxes(resSharding.getUnreducedAxes())) {
-    return true;
+    return resSharding.getReductionOp();
   }
 
   // Otherwise, if the op is fed directly into an AllReduce or ReduceScatter on
-  // reductionAxes, we consider it introduce a partial result and the upstream
-  // passes forgot to properly annotate the result with unreduced axes.
-  return llvm::any_of(res.getUsers(), [&](Operation* user) {
+  // reductionAxes, we consider it to introduce a partial result and the
+  // upstream passes forgot to properly annotate the result with unreduced axes.
+  for (Operation* user : res.getUsers()) {
     if (auto allReduce = dyn_cast<sdy::AllReduceOp>(user)) {
-      return containsReductionAxes(allReduce.getReductionAxes());
+      if (containsReductionAxes(allReduce.getReductionAxes())) {
+        return allReduce.getReductionOp();
+      }
     }
     if (auto reduceScatter = dyn_cast<sdy::ReduceScatterOp>(user)) {
       SmallVector<AxisRefAttr> reduceScatterAxes;
       for (AxisRefListAttr axesList : reduceScatter.getReduceScatterAxes()) {
         llvm::append_range(reduceScatterAxes, axesList.getValue());
       }
-      return containsReductionAxes(reduceScatterAxes);
+      if (containsReductionAxes(reduceScatterAxes)) {
+        return reduceScatter.getReductionOp();
+      }
     }
-    return false;
-  });
+  }
+  return std::nullopt;
+}
+
+bool doesOpIntroducePartialResult(Operation* op,
+                                  ArrayRef<AxisRefAttr> reductionAxes,
+                                  StringRef opName, MeshAttr mesh,
+                                  const GlobalToLocalTypeConverter* converter) {
+  return getPartialResultReductionOp(op, reductionAxes, opName, mesh, converter)
+      .has_value();
 }
 
 ValueRange createAllReduceForUnreducedAxes(
@@ -902,12 +914,14 @@ Value emitDynamicSliceForAxes(Location loc, Value globalTensor, MeshAttr mesh,
 }
 
 // Masks non-leader shards (where shard index across `axes` !=
-// `leaderShardIndex`) to `nonLeaderVal` (or zero if `nonLeaderVal` is null).
+// `leaderShardIndex`) to `nonLeaderVals` (or zero for each input if
+// `nonLeaderVals` is empty).
 SmallVector<Value> maskNonLeaderShards(
     Location loc, ValueRange inputs, MeshAttr mesh, ArrayRef<AxisRefAttr> axes,
     const ConversionState& conversionState, ConversionPatternRewriter& rewriter,
-    Value nonLeaderVal = nullptr, Value deviceId = nullptr,
+    ValueRange nonLeaderVals = {}, Value deviceId = nullptr,
     int64_t leaderShardIndex = 0) {
+  SDY_CHECK(nonLeaderVals.empty() || nonLeaderVals.size() == inputs.size());
   int64_t numDevices = mesh.getTotalSize();
   SmallVector<bool> leaderTable = llvm::map_to_vector(
       llvm::seq<int64_t>(0, numDevices), [&](int64_t devId) {
@@ -946,19 +960,22 @@ SmallVector<Value> maskNonLeaderShards(
             leaderTable),
         conversionState, rewriter, deviceId);
   }
-  if (!nonLeaderVal) {
-    auto localType = cast<RankedTensorType>(inputs.front().getType());
-    nonLeaderVal = createZeroConstant(loc, localType, rewriter);
-  }
-  return llvm::map_to_vector(inputs, [&](Value input) -> Value {
-    if (isNonLeader) {
-      // isNonLeader is true for non-leader shards (pid != 0).
-      return stablehlo::SelectOp::create(rewriter, loc, isNonLeader,
-                                         nonLeaderVal, input);
-    }
-    return stablehlo::SelectOp::create(rewriter, loc, isLeader, input,
-                                       nonLeaderVal);
-  });
+  return llvm::map_to_vector(
+      llvm::enumerate(inputs), [&](auto indexedInput) -> Value {
+        Value input = indexedInput.value();
+        Value nonLeaderVal =
+            nonLeaderVals.empty()
+                ? createZeroConstant(
+                      loc, cast<RankedTensorType>(input.getType()), rewriter)
+                : nonLeaderVals[indexedInput.index()];
+        if (isNonLeader) {
+          // isNonLeader is true for non-leader shards (pid != 0).
+          return stablehlo::SelectOp::create(rewriter, loc, isNonLeader,
+                                             nonLeaderVal, input);
+        }
+        return stablehlo::SelectOp::create(rewriter, loc, isLeader, input,
+                                           nonLeaderVal);
+      });
 }
 
 // Masks non-leader shards (where shard index across `axes` !=
@@ -970,8 +987,7 @@ Value maskNonLeaderShardsToZero(Location loc, Value input, MeshAttr mesh,
                                 Value deviceId = nullptr,
                                 int64_t leaderShardIndex = 0) {
   return maskNonLeaderShards(loc, input, mesh, axes, conversionState, rewriter,
-                             /*nonLeaderVal=*/nullptr, deviceId,
-                             leaderShardIndex)
+                             /*nonLeaderVals=*/{}, deviceId, leaderShardIndex)
       .front();
 }
 
@@ -1254,7 +1270,21 @@ class CollectivePermuteOpPattern
         << "collective-permute between meshes of different sizes is not "
            "supported.";
 
-    // Collective all AxisRef to produce an ordered list of all sharding axes.
+    int64_t inUnreducedSize =
+        getTotalAxesSize(inSharding.getUnreducedAxes(), inMesh);
+    int64_t outUnreducedSize =
+        getTotalAxesSize(outSharding.getUnreducedAxes(), outMesh);
+    if (inUnreducedSize != outUnreducedSize) {
+      return op.emitOpError("unreduced axes total size mismatch: input has ")
+             << inUnreducedSize << ", output has " << outUnreducedSize;
+    }
+    if (inUnreducedSize > 1 &&
+        inSharding.getReductionOp() != outSharding.getReductionOp()) {
+      return op.emitOpError(
+          "unreduced reduction op mismatch between input and output sharding");
+    }
+
+    // Collect all AxisRef to produce an ordered list of all sharding axes.
     SmallVector<AxisRefAttr> allAxisRefs;
     for (TensorShardingAttr sharding : {inSharding, outSharding}) {
       if (sharding) {
@@ -1271,8 +1301,8 @@ class CollectivePermuteOpPattern
     // a unique logical ID in the space defined by these sharding axes.
     auto getShardingAxes = [&](TensorShardingAttr sharding) {
       SmallVector<AxisRefAttr> axes;
-      for (DimensionShardingAttr dimSharding : sharding.getDimShardings()) {
-        for (AxisRefAttr axis : dimSharding.getAxes()) {
+      auto appendAtomicAxes = [&](ArrayRef<AxisRefAttr> axisRefs) {
+        for (AxisRefAttr axis : axisRefs) {
           for (AxisRefAttr atomic : allOrderedAxes) {
             if (axis.getName() == atomic.getName() && axis.contains(atomic)) {
               if (!llvm::is_contained(axes, atomic)) {
@@ -1281,8 +1311,15 @@ class CollectivePermuteOpPattern
             }
           }
         }
+      };
+      for (DimensionShardingAttr dimSharding : sharding.getDimShardings()) {
+        appendAtomicAxes(dimSharding.getAxes());
       }
-      // Add axes not involved in slicing.
+      // Keep unreduced axes in their own radix tier after dimension axes and
+      // before replicated axes so each output unreduced group receives a
+      // bijection of input partial sums.
+      appendAtomicAxes(sharding.getUnreducedAxes());
+      // Add remaining axes not involved in slicing or unreduced reductions.
       for (AxisRefAttr atomic : allOrderedAxes) {
         if (!llvm::is_contained(axes, atomic)) {
           axes.push_back(atomic);
@@ -1654,6 +1691,7 @@ class ReduceScatterOpPattern : public OpConversionPattern<ReduceScatterOp> {
       auto* it = llvm::find(scatteredDims, i);
       if (it == scatteredDims.end()) {
         splitShape.push_back(inputShape[i]);
+        continue;
       }
       int64_t factor =
           scatteredFactors[std::distance(scatteredDims.begin(), it)];
@@ -3083,14 +3121,13 @@ class StablehloGatherOpPattern
         RankedTensorType::get(resultType.getShape(), rewriter.getI1Type()),
         mask, bcastDims);
 
-    TensorShardingAttr resSharding = getSharding(op.getResult());
-    bool introducesPartialResult = doesOpIntroducePartialResult(
+    std::optional<ReductionOp> partialReductionOp = getPartialResultReductionOp(
         op, reductionAxes, "gather", mesh, converter);
-    ReductionOp reductionOp =
-        resSharding ? resSharding.getReductionOp() : ReductionOp::SUM;
+    bool introducesPartialResult = partialReductionOp.has_value();
+    ReductionOp reductionOp = partialReductionOp.value_or(ReductionOp::SUM);
 
     RankedTensorType origType = resultType;
-    if (!introducesPartialResult && reductionOp == ReductionOp::SUM) {
+    if (!introducesPartialResult) {
       resultType = getZeroMaskedSumType(origType, rewriter);
       result = bitcastToType(loc, result, resultType, rewriter);
     }
@@ -3533,16 +3570,9 @@ SmallVector<AxisRefAttr> getScatterReductionAxes(
   return reductionAxes;
 }
 
-// Returns the identity constant (as a scalar) for the scatter reduction.
-Value getScatterReductionIdentity(stablehlo::ScatterOp scatter, OpBuilder& b) {
-  Operation* reductionOp = getCommonSupportedReductionOp(scatter);
-  if (!reductionOp) {
-    return nullptr;
-  }
-
-  Location loc = scatter.getLoc();
-  Type type = scatter.getInputs().front().getType();
-  Type elementType = cast<RankedTensorType>(type).getElementType();
+// Returns the scalar identity constant for `reductionOp` and `elementType`.
+Value getScatterReductionIdentity(Location loc, Operation* reductionOp,
+                                  Type elementType, OpBuilder& b) {
   auto scalarType = RankedTensorType::get({}, elementType);
 
   return llvm::TypeSwitch<Operation*, Value>(reductionOp)
@@ -3612,6 +3642,36 @@ Value getScatterReductionIdentity(stablehlo::ScatterOp scatter, OpBuilder& b) {
       .Default([](auto) { return nullptr; });
 }
 
+// Builds a 2-argument reduction body for a single variadic scatter result.
+void buildScatterAllReduceBody(Operation* reductionOp, Type elementType,
+                               Region& body, OpBuilder& builder) {
+  llvm::TypeSwitch<Operation*>(reductionOp)
+      .Case([&](stablehlo::AddOp) {
+        stablehlo::buildReduceBody<stablehlo::AddOp>(elementType, body,
+                                                     builder);
+      })
+      .Case([&](stablehlo::MulOp) {
+        stablehlo::buildReduceBody<stablehlo::MulOp>(elementType, body,
+                                                     builder);
+      })
+      .Case([&](stablehlo::MaxOp) {
+        stablehlo::buildReduceBody<stablehlo::MaxOp>(elementType, body,
+                                                     builder);
+      })
+      .Case([&](stablehlo::MinOp) {
+        stablehlo::buildReduceBody<stablehlo::MinOp>(elementType, body,
+                                                     builder);
+      })
+      .Case([&](stablehlo::AndOp) {
+        stablehlo::buildReduceBody<stablehlo::AndOp>(elementType, body,
+                                                     builder);
+      })
+      .Case([&](stablehlo::OrOp) {
+        stablehlo::buildReduceBody<stablehlo::OrOp>(elementType, body, builder);
+      })
+      .Default([](auto) { llvm_unreachable("unsupported scatter reduction"); });
+}
+
 class StablehloScatterOpPattern
     : public OpConversionPattern<stablehlo::ScatterOp> {
  public:
@@ -3659,18 +3719,27 @@ class StablehloScatterOpPattern
     Location loc = op.getLoc();
     SmallVector<Value> localInputs = adaptor.getInputs();
     auto localInputType = cast<RankedTensorType>(localInputs.front().getType());
+    Operation* reductionOp = nullptr;
     if (!reductionAxes.empty()) {
-      Value identity = getScatterReductionIdentity(op, rewriter);
-      if (!identity) {
+      reductionOp = getCommonSupportedReductionOp(op);
+      if (!reductionOp) {
         return op.emitError("failed to get scatter reduction identity.");
       }
-      // Broadcast the scalar identity to the shape of the current local input.
-      Value broadcastIdentity = stablehlo::BroadcastInDimOp::create(
-          rewriter, loc, localInputs.front().getType(), identity,
-          rewriter.getDenseI64ArrayAttr({}));
+      SmallVector<Value> broadcastIdentities;
+      broadcastIdentities.reserve(localInputs.size());
+      for (Value localInput : localInputs) {
+        auto type = cast<RankedTensorType>(localInput.getType());
+        Value identity = getScatterReductionIdentity(
+            loc, reductionOp, type.getElementType(), rewriter);
+        if (!identity) {
+          return op.emitError("failed to get scatter reduction identity.");
+        }
+        broadcastIdentities.push_back(stablehlo::BroadcastInDimOp::create(
+            rewriter, loc, type, identity, rewriter.getDenseI64ArrayAttr({})));
+      }
       localInputs =
           maskNonLeaderShards(loc, localInputs, mesh, reductionAxes,
-                              conversionState, rewriter, broadcastIdentity);
+                              conversionState, rewriter, broadcastIdentities);
     }
 
     auto globalInputType = cast<RankedTensorType>(input.getType());
@@ -3751,13 +3820,33 @@ class StablehloScatterOpPattern
                                 localScatter.getUpdateComputation(),
                                 localScatter.getUpdateComputation().end());
 
-    ValueRange results = localScatter.getResults();
+    SmallVector<Value> results(localScatter.getResults());
     if (!reductionAxes.empty() &&
         !doesOpIntroducePartialResult(op, reductionAxes, "scatter", mesh,
                                       converter)) {
-      results = createAllReduceForUnreducedAxes(
-          loc, results, localScatter.getUpdateComputation(), reductionAxes,
-          mesh, meshOrRef, enableRGV3, conversionState, rewriter);
+      if (results.size() == 1) {
+        results = llvm::to_vector(createAllReduceForUnreducedAxes(
+            loc, results, localScatter.getUpdateComputation(), reductionAxes,
+            mesh, meshOrRef, enableRGV3, conversionState, rewriter));
+      } else {
+        // stablehlo.all_reduce requires a 2-parameter reduction region; emit
+        // one per variadic result matching its element type.
+        Attribute replicaGroups = getReplicaGroups(
+            reductionAxes, mesh, meshOrRef, enableRGV3, rewriter);
+        for (Value& result : results) {
+          auto channelHandle = stablehlo::ChannelHandleAttr::get(
+              rewriter.getContext(), conversionState.getNextChannelId(),
+              kCrossPartitionChannelHandleType);
+          auto allReduce = stablehlo::AllReduceOp::create(
+              rewriter, loc, TypeRange{result.getType()}, result, replicaGroups,
+              channelHandle, /*use_global_device_ids=*/true);
+          Type elementType =
+              cast<RankedTensorType>(result.getType()).getElementType();
+          buildScatterAllReduceBody(reductionOp, elementType,
+                                    allReduce.getComputation(), rewriter);
+          result = allReduce.getResult(0);
+        }
+      }
     }
 
     rewriter.replaceOp(op, results);
