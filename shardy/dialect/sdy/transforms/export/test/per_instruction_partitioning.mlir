@@ -279,10 +279,10 @@ func.func @concatenate_sharded_concat_dim(%arg0: tensor<4xf32> {sdy.sharding = #
   // CHECK-NOT:    all_gather
   // CHECK:        "stablehlo.collective_permute"
   // CHECK-SAME{LITERAL}: source_target_pairs = dense<[[1, 0]]> : tensor<1x2xi64>
-  // CHECK:        %[[DS0:.*]] = stablehlo.dynamic_slice {{.*}}, sizes = [3] : (tensor<5xf32>, tensor<i32>) -> tensor<3xf32>
+  // CHECK:        %[[DS0:.*]] = stablehlo.dynamic_slice {{.*}}, sizes = [3] : (tensor<4xf32>, tensor<i32>) -> tensor<3xf32>
   // CHECK:        "stablehlo.collective_permute"
   // CHECK-SAME{LITERAL}: source_target_pairs = dense<[[0, 1]]> : tensor<1x2xi64>
-  // CHECK:        %[[DS1:.*]] = stablehlo.dynamic_slice {{.*}}, sizes = [3] : (tensor<6xf32>, tensor<i32>) -> tensor<3xf32>
+  // CHECK:        %[[DS1:.*]] = stablehlo.dynamic_slice {{.*}}, sizes = [3] : (tensor<5xf32>, tensor<i32>) -> tensor<3xf32>
   // CHECK:        %[[SEL:.*]] = stablehlo.select {{.*}}, %[[DS1]], %[[DS0]] : tensor<3xi1>, tensor<3xf32>
   // CHECK-NEXT:   sdy.return %[[SEL]] : tensor<3xf32>
   // CHECK-NEXT: } : (tensor<4xf32>, tensor<2xf32>) -> tensor<6xf32>
@@ -360,7 +360,7 @@ func.func @concatenate_indivisible_sharded_concat_dim(%arg0: tensor<5xf32> {sdy.
   // CHECK:        %[[PAD_ARG0:.*]] = stablehlo.pad {{.*}}, low = [0], high = [0], interior = [0] : (tensor<3xf32>, tensor<f32>) -> tensor<3xf32>
   // CHECK:        "stablehlo.collective_permute"
   // CHECK-SAME{LITERAL}: source_target_pairs = dense<[[0, 1]]> : tensor<1x2xi64>
-  // CHECK:        %[[DS_ARG1:.*]] = stablehlo.dynamic_slice {{.*}}, sizes = [3] : (tensor<7xf32>, tensor<i32>) -> tensor<3xf32>
+  // CHECK:        %[[DS_ARG1:.*]] = stablehlo.dynamic_slice {{.*}}, sizes = [3] : (tensor<6xf32>, tensor<i32>) -> tensor<3xf32>
   // CHECK:        %[[SEL:.*]] = stablehlo.select {{.*}}, %[[DS_ARG1]], %[[PAD_ARG0]] : tensor<3xi1>, tensor<3xf32>
   // CHECK-NEXT:   sdy.return %[[SEL]] : tensor<3xf32>
   // CHECK-NEXT: } : (tensor<6xf32>, tensor<2xf32>) -> tensor<6xf32>
