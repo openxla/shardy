@@ -1654,6 +1654,7 @@ class ReduceScatterOpPattern : public OpConversionPattern<ReduceScatterOp> {
       auto* it = llvm::find(scatteredDims, i);
       if (it == scatteredDims.end()) {
         splitShape.push_back(inputShape[i]);
+        continue;
       }
       int64_t factor =
           scatteredFactors[std::distance(scatteredDims.begin(), it)];
