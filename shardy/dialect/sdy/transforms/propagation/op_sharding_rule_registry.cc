@@ -436,7 +436,8 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
             int64_t inDimSize = inType.getDimSize(inDim);
             if (inDimSize == 1 && outDimSize != 1) {
               // `inDim` is expanded in-place in `outDim`.
-              builder.addFactor(inDim, kNullDim, 1);
+              builder.addFactor(inDim, kNullDim, 1,
+                                FactorType::kNeedReplication);
               inDim = kNullDim;
             } else {
               // `inDim` and `outDim` are identical, thus they should be
