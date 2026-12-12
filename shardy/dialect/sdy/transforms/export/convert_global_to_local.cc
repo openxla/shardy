@@ -28,6 +28,7 @@ limitations under the License.
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
@@ -46,11 +47,13 @@ limitations under the License.
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "shardy/common/logging.h"
 #include "shardy/dialect/sdy/ir/constants.h"
@@ -1979,6 +1982,325 @@ int64_t getLocalGroupCount(int64_t globalCount, ArrayRef<AxisRefAttr> axes,
   return globalCount / divisor;
 }
 
+// Pre-op pad and per-device dynamic_slice plan for communication-free window
+// dimensions where base dilation cannot stay fused inside the local op.
+struct PreOpWindowSlice {
+  SmallVector<int64_t> padLow;
+  SmallVector<int64_t> padHigh;
+  SmallVector<int64_t> padInterior;
+  SmallVector<int64_t> sliceSizes;
+  // Per-dimension offset table: size 1 means uniform, size numDevices means
+  // per-device lookup.
+  SmallVector<SmallVector<int64_t>> offsetsPerDim;
+
+  bool needsPad() const {
+    for (size_t d = 0; d < padLow.size(); ++d) {
+      if (padLow[d] != 0 || padHigh[d] != 0 || padInterior[d] != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+// Local execution plan for communication-free sharded window dimensions of
+// stablehlo.convolution and stablehlo.reduce_window.
+struct LocalWindowLoweringPlan {
+  std::optional<PreOpWindowSlice> preOp;
+  bool updatedPadding = false;
+  SmallVector<int64_t> localPadding;
+  bool updatedBaseDilations = false;
+  SmallVector<int64_t> localBaseDilations;
+  SmallVector<int64_t> localOpOutShape;
+  // Non-empty when post-op dynamic_slice is needed; per-dimension offset table
+  // where size 1 means uniform and size numDevices means per-device lookup.
+  SmallVector<SmallVector<int64_t>> postOpOffsetsPerDim;
+};
+
+// Computes local padding and optional per-device pre-op or post-op dynamic
+// slices for communication-free sharded window dimensions. Callers must ensure
+// every non-skipped sharded dimension was communication-free before
+// sdy-pad-for-divisibility ran; this helper intentionally does not re-check
+// isCommunicationFreeWindowDim because that predicate is not invariant across
+// divisibility padding.
+FailureOr<LocalWindowLoweringPlan> buildLocalWindowLoweringPlan(
+    MeshAttr mesh, TensorShardingAttr inSharding,
+    TensorShardingAttr outSharding, RankedTensorType localInType,
+    RankedTensorType localOutType, ArrayRef<int64_t> inWindowDims,
+    ArrayRef<int64_t> outWindowDims, ArrayRef<int64_t> windowDimSizes,
+    ArrayRef<int64_t> windowStrides, ArrayRef<int64_t> baseDilations,
+    ArrayRef<int64_t> winDilations,
+    std::optional<DenseIntElementsAttr> paddingAttr,
+    llvm::function_ref<bool(int64_t)> skipWindowDim = nullptr) {
+  int64_t inRank = localInType.getRank();
+  int64_t outRank = localOutType.getRank();
+  int64_t numWindowDims = inWindowDims.size();
+  int64_t numDevices = mesh.getTotalSize();
+
+  LocalWindowLoweringPlan plan;
+  plan.localPadding.assign(numWindowDims * 2, 0);
+  if (paddingAttr) {
+    llvm::copy(paddingAttr->getValues<int64_t>(), plan.localPadding.begin());
+  }
+  plan.localBaseDilations.assign(numWindowDims, 1);
+  if (!baseDilations.empty()) {
+    llvm::copy(baseDilations, plan.localBaseDilations.begin());
+  }
+  plan.localOpOutShape = llvm::to_vector(localOutType.getShape());
+
+  for (int64_t wIdx = 0; wIdx < numWindowDims; ++wIdx) {
+    if (skipWindowDim && skipWindowDim(wIdx)) {
+      continue;
+    }
+    int64_t inDim = inWindowDims[wIdx];
+    int64_t outDim = outWindowDims[wIdx];
+    ArrayRef<AxisRefAttr> inAxes = getDimAxes(inSharding, inDim);
+    ArrayRef<AxisRefAttr> outAxes = getDimAxes(outSharding, outDim);
+    int64_t inShardCount = getTotalAxesSize(inAxes, mesh);
+    int64_t outShardCount = getTotalAxesSize(outAxes, mesh);
+    if (inShardCount <= 1 && outShardCount <= 1) {
+      continue;
+    }
+    SDY_CHECK(inAxes == outAxes)
+        << "window dimension has mismatched sharding axes ("
+        << strippedAttrsString(inAxes) << " vs " << strippedAttrsString(outAxes)
+        << ").";
+    int64_t shardCount = inShardCount;
+
+    int64_t sIn = localInType.getDimSize(inDim);
+    int64_t sOut = localOutType.getDimSize(outDim);
+    int64_t winSize = windowDimSizes[wIdx];
+    if (ShapedType::isDynamic(sIn) || ShapedType::isDynamic(sOut) ||
+        ShapedType::isDynamic(winSize)) {
+      return failure();
+    }
+    int64_t stride = windowStrides.empty() ? 1 : windowStrides[wIdx];
+    int64_t baseDil = plan.localBaseDilations[wIdx];
+    int64_t winDil = winDilations.empty() ? 1 : winDilations[wIdx];
+    int64_t padLow = plan.localPadding[2 * wIdx];
+    int64_t padHigh = plan.localPadding[2 * wIdx + 1];
+    int64_t dilatedWin = getDilatedDimSize(winSize, winDil - 1);
+    int64_t sInDilated = getDilatedDimSize(sIn, baseDil - 1);
+
+    auto setLocalPadding = [&](int64_t lLow, int64_t lHigh) {
+      if (lLow != padLow || lHigh != padHigh) {
+        plan.localPadding[2 * wIdx] = lLow;
+        plan.localPadding[2 * wIdx + 1] = lHigh;
+        plan.updatedPadding = true;
+      }
+    };
+    auto buildPerDeviceOffsets =
+        [&](llvm::function_ref<int64_t(int64_t)> offsetForShard) {
+          SmallVector<int64_t> offsets(numDevices);
+          for (int64_t devId = 0; devId < numDevices; ++devId) {
+            offsets[devId] = offsetForShard(getShardIndex(devId, mesh, inAxes));
+          }
+          return offsets;
+        };
+
+    if (sOut == 0) {
+      int64_t origPaddedLen = padLow + sInDilated + padHigh;
+      if (origPaddedLen < 0 || origPaddedLen >= dilatedWin) {
+        if (sInDilated < dilatedWin) {
+          setLocalPadding(0, 0);
+        } else {
+          setLocalPadding(0, -sInDilated);
+        }
+      }
+      continue;
+    }
+
+    int64_t sFootprintDilated = (sOut - 1) * stride + dilatedWin;
+    if (sIn == 0) {
+      setLocalPadding(0, sFootprintDilated);
+      continue;
+    }
+
+    int64_t diff = sIn * baseDil - sOut * stride;
+    if (diff == 0) {
+      continue;
+    }
+
+    int64_t lLowLast = padLow + (shardCount - 1) * diff;
+    int64_t maxLow = std::max(padLow, lLowLast);
+    int64_t minLow = std::min(padLow, lLowLast);
+
+    if ((sIn * baseDil) % stride == 0) {
+      if (!localOutType.hasStaticShape()) {
+        return failure();
+      }
+      // Every shard's dilated offset shift is a multiple of stride, so we keep
+      // base dilation fused inside the window op and slice the local output.
+      int64_t safePadLow = maxLow;
+      int64_t safePadHigh = sFootprintDilated - minLow - sInDilated;
+      if (safePadHigh < 0 && safePadHigh > -stride) {
+        safePadHigh = 0;
+      }
+      setLocalPadding(safePadLow, safePadHigh);
+      int64_t safeDilatedLen = safePadLow + sInDilated + safePadHigh;
+      plan.localOpOutShape[outDim] = (safeDilatedLen - dilatedWin) / stride + 1;
+      if (plan.postOpOffsetsPerDim.empty()) {
+        plan.postOpOffsetsPerDim.assign(outRank, SmallVector<int64_t>(1, 0));
+      }
+      plan.postOpOffsetsPerDim[outDim] = buildPerDeviceOffsets([&](int64_t t) {
+        int64_t shift = safePadLow - (padLow + t * diff);
+        SDY_CHECK_EQ(shift % stride, 0);
+        return shift / stride;
+      });
+    } else {
+      if (!localInType.hasStaticShape()) {
+        return failure();
+      }
+      // Pad and slice the local input before running the window op.
+      if (!plan.preOp) {
+        plan.preOp = PreOpWindowSlice{SmallVector<int64_t>(inRank, 0),
+                                      SmallVector<int64_t>(inRank, 0),
+                                      SmallVector<int64_t>(inRank, 0),
+                                      llvm::to_vector(localInType.getShape()),
+                                      SmallVector<SmallVector<int64_t>>(
+                                          inRank, SmallVector<int64_t>(1, 0))};
+      }
+      int64_t kLow = std::max<int64_t>(0, maxLow);
+      int64_t kHigh =
+          std::max<int64_t>(0, sFootprintDilated - minLow - sInDilated);
+      plan.preOp->padLow[inDim] = kLow;
+      plan.preOp->padHigh[inDim] = kHigh;
+      plan.preOp->padInterior[inDim] = baseDil - 1;
+      plan.preOp->sliceSizes[inDim] = sFootprintDilated;
+      plan.preOp->offsetsPerDim[inDim] = buildPerDeviceOffsets(
+          [&](int64_t t) { return kLow - (padLow + t * diff); });
+      setLocalPadding(0, 0);
+      if (baseDil != 1) {
+        plan.localBaseDilations[wIdx] = 1;
+        plan.updatedBaseDilations = true;
+      }
+    }
+  }
+  return plan;
+}
+
+// Builds per-dimension dynamic slice offset scalars from per-device offset
+// tables (where size 1 denotes a uniform scalar offset), reusing deviceId
+// across dimensions.
+SmallVector<Value> buildPerDeviceSliceOffsets(
+    Location loc, ArrayRef<SmallVector<int64_t>> offsetsPerDim,
+    const ConversionState& conversionState, ConversionPatternRewriter& rewriter,
+    Value& deviceId) {
+  bool useI64 = llvm::any_of(offsetsPerDim, [](ArrayRef<int64_t> offsets) {
+    return requires64BitOffset(offsets);
+  });
+  Type offsetElemTy = getIndexOrOffsetType(rewriter, useI64);
+  if (!deviceId) {
+    deviceId = getDeviceId(loc, conversionState, rewriter);
+  }
+  Value zeroOffset;
+  SmallVector<Value> sliceOffsets;
+  sliceOffsets.reserve(offsetsPerDim.size());
+  for (ArrayRef<int64_t> offsets : offsetsPerDim) {
+    if (offsets.size() == 1) {
+      if (offsets[0] == 0) {
+        if (!zeroOffset) {
+          zeroOffset = createScalarIntConstant(loc, offsetElemTy, 0, rewriter);
+        }
+        sliceOffsets.push_back(zeroOffset);
+      } else {
+        sliceOffsets.push_back(
+            createScalarIntConstant(loc, offsetElemTy, offsets[0], rewriter));
+      }
+    } else {
+      sliceOffsets.push_back(lookupPerDeviceValue(
+          loc, create1DOffsetsAttr(rewriter, offsets, useI64), conversionState,
+          rewriter, deviceId));
+    }
+  }
+  return sliceOffsets;
+}
+
+// Applies the pre-op pad and dynamic_slice from preOp in place to localInputs
+// using padValues (or scalar zero when padValues is empty). When
+// targetElemTypes is non-empty, widens localInputs and padValues to the
+// corresponding target element type before padding; otherwise, when padding is
+// needed, each pad value must already match the element type of its input.
+void applyPreOpWindowPadAndSlice(
+    Location loc, MutableArrayRef<Value> localInputs, ValueRange padValues,
+    ArrayRef<Type> targetElemTypes, const PreOpWindowSlice& preOp,
+    const ConversionState& conversionState, ConversionPatternRewriter& rewriter,
+    Value& deviceId) {
+  SDY_CHECK(padValues.empty() || padValues.size() == localInputs.size());
+  SDY_CHECK(targetElemTypes.empty() ||
+            targetElemTypes.size() == localInputs.size());
+  SmallVector<Value> sliceOffsets = buildPerDeviceSliceOffsets(
+      loc, preOp.offsetsPerDim, conversionState, rewriter, deviceId);
+  bool needsPad = preOp.needsPad();
+  SmallVector<int64_t> safePadShape;
+  if (needsPad) {
+    auto firstType = cast<RankedTensorType>(localInputs[0].getType());
+    int64_t rank = firstType.getRank();
+    safePadShape.resize(rank);
+    for (int64_t d = 0; d < rank; ++d) {
+      int64_t expanded =
+          getDilatedDimSize(firstType.getDimSize(d), preOp.padInterior[d]);
+      safePadShape[d] = preOp.padLow[d] + expanded + preOp.padHigh[d];
+    }
+  }
+  for (auto [idx, localInput] : llvm::enumerate(localInputs)) {
+    auto localInTy = cast<RankedTensorType>(localInput.getType());
+    Type elemTy = localInTy.getElementType();
+    Value sliceSource = localInput;
+    if (needsPad) {
+      Value padValue =
+          padValues.empty()
+              ? createZeroConstant(loc, RankedTensorType::get({}, elemTy),
+                                   rewriter)
+              : padValues[idx];
+      auto padValueTy = cast<RankedTensorType>(padValue.getType());
+      SDY_CHECK_EQ(padValueTy.getRank(), 0);
+      Type padElemTy = padValueTy.getElementType();
+      if (targetElemTypes.empty()) {
+        SDY_CHECK(padElemTy == elemTy);
+      } else {
+        Type targetElemTy = targetElemTypes[idx];
+        if (elemTy != targetElemTy) {
+          sliceSource = stablehlo::ConvertOp::create(
+              rewriter, loc, localInTy.clone(targetElemTy), sliceSource);
+          elemTy = targetElemTy;
+        }
+        if (padElemTy != targetElemTy) {
+          padValue = stablehlo::ConvertOp::create(
+              rewriter, loc, padValueTy.clone(targetElemTy), padValue);
+        }
+      }
+      sliceSource = stablehlo::PadOp::create(
+          rewriter, loc, RankedTensorType::get(safePadShape, elemTy),
+          sliceSource, padValue, preOp.padLow, preOp.padHigh,
+          preOp.padInterior);
+    }
+    localInput =
+        stablehlo::DynamicSliceOp::create(
+            rewriter, loc, RankedTensorType::get(preOp.sliceSizes, elemTy),
+            sliceSource, sliceOffsets, preOp.sliceSizes)
+            .getResult();
+  }
+}
+
+// Applies the post-op dynamic_slice in place to results to match
+// finalResultTypes.
+void applyPostOpWindowSlice(Location loc, MutableArrayRef<Value> results,
+                            ArrayRef<RankedTensorType> finalResultTypes,
+                            ArrayRef<SmallVector<int64_t>> postOpOffsetsPerDim,
+                            const ConversionState& conversionState,
+                            ConversionPatternRewriter& rewriter,
+                            Value& deviceId) {
+  SmallVector<Value> postOffsets = buildPerDeviceSliceOffsets(
+      loc, postOpOffsetsPerDim, conversionState, rewriter, deviceId);
+  for (auto [idx, res] : llvm::enumerate(results)) {
+    res = stablehlo::DynamicSliceOp::create(
+              rewriter, loc, finalResultTypes[idx], res, postOffsets,
+              finalResultTypes[idx].getShape())
+              .getResult();
+  }
+}
+
 class StablehloConvolutionOpPattern
     : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
@@ -2031,11 +2353,15 @@ class StablehloConvolutionOpPattern
     // LHS, RHS, and output).
     auto localLhsType = cast<RankedTensorType>(adaptor.getLhs().getType());
     auto localRhsType = cast<RankedTensorType>(adaptor.getRhs().getType());
+    auto localResultType =
+        cast<RankedTensorType>(converter->convertType(op.getResult()));
     SmallVector<int64_t> newWindowStrides(
         op.getWindowStrides().value_or(ArrayRef<int64_t>()));
     SmallVector<int64_t> newLhsDilation(
         op.getLhsDilation().value_or(ArrayRef<int64_t>()));
     bool updatedWindowAttrs = false;
+    SmallVector<bool> isBatchAsSpatial(
+        dimNums.getInputSpatialDimensions().size(), false);
     for (auto [i, dims] : llvm::enumerate(
              llvm::zip_equal(dimNums.getInputSpatialDimensions(),
                              dimNums.getKernelSpatialDimensions(),
@@ -2045,6 +2371,7 @@ class StablehloConvolutionOpPattern
           getDimAxes(lhsSharding, lhsDim) == getDimAxes(rhsSharding, rhsDim) &&
           getDimAxes(resultSharding, outDim) ==
               getDimAxes(rhsSharding, rhsDim)) {
+        isBatchAsSpatial[i] = true;
         int64_t localB = localLhsType.getDimSize(lhsDim);
         if (localB > 0 && localB != op.getLhs().getType().getDimSize(lhsDim) &&
             localB == localRhsType.getDimSize(rhsDim)) {
@@ -2063,6 +2390,34 @@ class StablehloConvolutionOpPattern
         continue;
       }
       addRhsReductionAxes(rhsDim);
+    }
+
+    SmallVector<int64_t> kernelSpatialSizes = llvm::map_to_vector(
+        dimNums.getKernelSpatialDimensions(),
+        [&](int64_t rhsDim) { return localRhsType.getDimSize(rhsDim); });
+    FailureOr<LocalWindowLoweringPlan> windowPlan =
+        buildLocalWindowLoweringPlan(
+            mesh, lhsSharding, resultSharding, localLhsType, localResultType,
+            dimNums.getInputSpatialDimensions(),
+            dimNums.getOutputSpatialDimensions(), kernelSpatialSizes,
+            newWindowStrides, newLhsDilation,
+            op.getRhsDilation().value_or(ArrayRef<int64_t>()), op.getPadding(),
+            [&](int64_t i) {
+              return isBatchAsSpatial[i] ||
+                     getTotalAxesSize(
+                         getDimAxes(rhsSharding,
+                                    dimNums.getKernelSpatialDimensions()[i]),
+                         mesh) > 1;
+            });
+    if (failed(windowPlan)) {
+      return rewriter.notifyMatchFailure(
+          op, "dynamic shape not supported for sharded convolution window");
+    }
+    if (windowPlan->preOp && windowPlan->preOp->needsPad() &&
+        !getZeroAttr(RankedTensorType::get({}, localLhsType.getElementType()),
+                     rewriter)) {
+      return rewriter.notifyMatchFailure(
+          op, "unsupported element type for convolution pre-op zero padding");
     }
 
     bool introducesPartialResult = true;
@@ -2087,24 +2442,51 @@ class StablehloConvolutionOpPattern
         op.getBatchGroupCount(),
         getDimAxes(lhsSharding, dimNums.getInputBatchDimension()), mesh);
 
+    Location loc = op.getLoc();
+    Value deviceId;
+    Value localLhs = adaptor.getLhs();
+    if (windowPlan->preOp) {
+      applyPreOpWindowPadAndSlice(loc, localLhs, /*padValues=*/{},
+                                  /*targetElemTypes=*/{}, *windowPlan->preOp,
+                                  conversionState, rewriter, deviceId);
+    }
+
     DenseI64ArrayAttr windowStridesAttr =
         updatedWindowAttrs ? rewriter.getDenseI64ArrayAttr(newWindowStrides)
                            : op.getWindowStridesAttr();
-    DenseI64ArrayAttr lhsDilationAttr =
-        updatedWindowAttrs ? rewriter.getDenseI64ArrayAttr(newLhsDilation)
-                           : op.getLhsDilationAttr();
-    auto localConv = stablehlo::ConvolutionOp::create(
-        rewriter, op.getLoc(), converter->convertType(op.getResult()),
-        adaptor.getLhs(), adaptor.getRhs(), windowStridesAttr,
-        op.getPaddingAttr(), lhsDilationAttr, op.getRhsDilationAttr(),
-        op.getWindowReversalAttr(), dimNums, localFeatureGroupCount,
-        localBatchGroupCount, op.getPrecisionConfigAttr());
+    DenseI64ArrayAttr lhsDilationAttr = op.getLhsDilationAttr();
+    if (windowPlan->updatedBaseDilations) {
+      lhsDilationAttr =
+          rewriter.getDenseI64ArrayAttr(windowPlan->localBaseDilations);
+    } else if (updatedWindowAttrs) {
+      lhsDilationAttr = rewriter.getDenseI64ArrayAttr(newLhsDilation);
+    }
+    DenseIntElementsAttr paddingAttr =
+        windowPlan->updatedPadding
+            ? makeWindowPaddingAttr(rewriter, windowPlan->localPadding)
+            : op.getPaddingAttr();
 
-    ValueRange results = localConv->getResults();
+    auto localConvResultType =
+        localResultType.clone(windowPlan->localOpOutShape);
+    auto localConv = stablehlo::ConvolutionOp::create(
+        rewriter, loc, localConvResultType, localLhs, adaptor.getRhs(),
+        windowStridesAttr, paddingAttr, lhsDilationAttr,
+        op.getRhsDilationAttr(), op.getWindowReversalAttr(), dimNums,
+        localFeatureGroupCount, localBatchGroupCount,
+        op.getPrecisionConfigAttr());
+
+    Value convResult = localConv.getResult();
+    if (!windowPlan->postOpOffsetsPerDim.empty()) {
+      applyPostOpWindowSlice(loc, convResult, localResultType,
+                             windowPlan->postOpOffsetsPerDim, conversionState,
+                             rewriter, deviceId);
+    }
+
+    ValueRange results = convResult;
     if (!reductionAxes.empty() && !introducesPartialResult) {
-      results = createAllReduceForUnreducedAxes(
-          op.getLoc(), results, reductionAxes, mesh, meshOrRef, enableRGV3,
-          conversionState, rewriter);
+      results = createAllReduceForUnreducedAxes(loc, results, reductionAxes,
+                                                mesh, meshOrRef, enableRGV3,
+                                                conversionState, rewriter);
     }
     rewriter.replaceOp(op, results);
 
