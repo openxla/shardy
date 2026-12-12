@@ -2216,6 +2216,69 @@ SmallVector<Value> buildPerDeviceSliceOffsets(
   return sliceOffsets;
 }
 
+// Returns true if every value of element type 'from' can be represented
+// without loss of precision or special values in element type 'to'.
+bool canWidenElementTypeLosslessly(Type from, Type to) {
+  if (from == to) {
+    return true;
+  }
+  if (auto fromInt = dyn_cast<IntegerType>(from)) {
+    auto toInt = dyn_cast<IntegerType>(to);
+    return toInt && fromInt.getSignedness() == toInt.getSignedness() &&
+           fromInt.getWidth() <= toInt.getWidth();
+  }
+  if (auto fromFloat = dyn_cast<FloatType>(from)) {
+    auto toFloat = dyn_cast<FloatType>(to);
+    if (!toFloat) {
+      return false;
+    }
+    const llvm::fltSemantics& fromSem = fromFloat.getFloatSemantics();
+    const llvm::fltSemantics& toSem = toFloat.getFloatSemantics();
+    int64_t fromPrec = llvm::APFloatBase::semanticsPrecision(fromSem);
+    int64_t toPrec = llvm::APFloatBase::semanticsPrecision(toSem);
+    int64_t fromMinExp = llvm::APFloatBase::semanticsMinExponent(fromSem);
+    int64_t toMinExp = llvm::APFloatBase::semanticsMinExponent(toSem);
+    if (toPrec < fromPrec ||
+        llvm::APFloatBase::semanticsMaxExponent(toSem) <
+            llvm::APFloatBase::semanticsMaxExponent(fromSem) ||
+        toMinExp - toPrec > fromMinExp - fromPrec) {
+      return false;
+    }
+    if (llvm::APFloatBase::semanticsHasZero(fromSem)) {
+      if (!llvm::APFloatBase::semanticsHasZero(toSem)) {
+        return false;
+      }
+      if (llvm::APFloat::getZero(fromSem, /*Negative=*/true).isNegative() &&
+          !llvm::APFloat::getZero(toSem, /*Negative=*/true).isNegative()) {
+        return false;
+      }
+    }
+    if (llvm::APFloatBase::semanticsHasSignedRepr(fromSem) &&
+        !llvm::APFloatBase::semanticsHasSignedRepr(toSem)) {
+      return false;
+    }
+    if (llvm::APFloatBase::semanticsHasInf(fromSem) &&
+        !llvm::APFloatBase::semanticsHasInf(toSem)) {
+      return false;
+    }
+    if (llvm::APFloatBase::semanticsHasNaN(fromSem) &&
+        !llvm::APFloatBase::semanticsHasNaN(toSem)) {
+      return false;
+    }
+    bool losesInfo = false;
+    llvm::APFloat largest = llvm::APFloat::getLargest(fromSem);
+    largest.convert(toSem, llvm::APFloat::rmNearestTiesToEven, &losesInfo);
+    return !losesInfo;
+  }
+  if (auto fromComplex = dyn_cast<ComplexType>(from)) {
+    auto toComplex = dyn_cast<ComplexType>(to);
+    return toComplex &&
+           canWidenElementTypeLosslessly(fromComplex.getElementType(),
+                                         toComplex.getElementType());
+  }
+  return false;
+}
+
 // Applies the pre-op pad and dynamic_slice from preOp in place to localInputs
 // using padValues (or scalar zero when padValues is empty). When
 // targetElemTypes is non-empty, widens localInputs and padValues to the
@@ -4342,50 +4405,243 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
   ConversionState& conversionState;
 };
 
-template <typename OpTy>
-class StablehloWindowedOpPattern : public OpConversionPattern<OpTy> {
+class StablehloReduceWindowOpPattern
+    : public OpConversionPattern<stablehlo::ReduceWindowOp> {
  public:
-  StablehloWindowedOpPattern(TypeConverter& converter, MLIRContext* ctx,
-                             ConversionState& state)
-      : OpConversionPattern<OpTy>(converter, ctx), conversionState(state) {}
+  StablehloReduceWindowOpPattern(TypeConverter& converter, MLIRContext* ctx,
+                                 ConversionState& state)
+      : OpConversionPattern<stablehlo::ReduceWindowOp>(converter, ctx),
+        conversionState(state) {}
 
   LogicalResult matchAndRewrite(
-      OpTy op, typename OpTy::Adaptor adaptor,
+      stablehlo::ReduceWindowOp op, OpAdaptor adaptor,
       ConversionPatternRewriter& rewriter) const override {
-    auto* converter = static_cast<const GlobalToLocalTypeConverter*>(
-        this->getTypeConverter());
+    auto* converter =
+        static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
+    ValueRange origInputs = op.getInputs();
+    ValueRange origResults = op.getResults();
+    ValueRange adaptorInputs = adaptor.getInputs();
+    ValueRange initValues = adaptor.getInitValues();
 
-    // The tensor being windowed is the first operand (index 0).
-    Value input = op->getOperand(0);
+    auto localInType = cast<RankedTensorType>(adaptorInputs[0].getType());
+    auto localOutType =
+        cast<RankedTensorType>(converter->convertType(origResults[0]));
+    int64_t rank = localInType.getRank();
+    const SymbolTable& symbolTable = converter->getSymbolTable();
+    TensorShardingAttr inSharding = converter->getSharding(origInputs[0]);
+    TensorShardingAttr outSharding = converter->getSharding(origResults[0]);
+
+    auto hasSameDimAxes = [rank, &symbolTable](TensorShardingAttr lhs,
+                                               TensorShardingAttr rhs) {
+      if (lhs == rhs) {
+        return true;
+      }
+      if (isFullyReplicated(lhs) && isFullyReplicated(rhs)) {
+        return true;
+      }
+      if (!lhs || !rhs ||
+          lhs.getMesh(symbolTable) != rhs.getMesh(symbolTable) ||
+          lhs.getRank() != rank || rhs.getRank() != rank) {
+        return false;
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        if (lhs.getDimShardings()[d].getAxes() !=
+            rhs.getDimShardings()[d].getAxes()) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    for (auto [origIn, localIn] : llvm::zip_equal(origInputs, adaptorInputs)) {
+      auto inTy = cast<RankedTensorType>(localIn.getType());
+      if (inTy.getShape() != localInType.getShape() ||
+          !hasSameDimAxes(converter->getSharding(origIn), inSharding)) {
+        return rewriter.notifyMatchFailure(
+            op,
+            "variadic reduce_window inputs must have matching local shapes and "
+            "sharding axes");
+      }
+    }
+
+    SmallVector<RankedTensorType> finalResultTypes;
+    finalResultTypes.reserve(origResults.size());
+    for (Value origRes : origResults) {
+      auto resTy = cast<RankedTensorType>(converter->convertType(origRes));
+      if (resTy.getShape() != localOutType.getShape() ||
+          !hasSameDimAxes(converter->getSharding(origRes), outSharding)) {
+        return rewriter.notifyMatchFailure(
+            op,
+            "variadic reduce_window results must have matching local shapes "
+            "and sharding axes");
+      }
+      finalResultTypes.push_back(resTy);
+    }
+
+    if (isFullyReplicated(inSharding) && isFullyReplicated(outSharding)) {
+      return localizeGenericOp(op, adaptor.getOperands(), converter,
+                               conversionState, rewriter);
+    }
+
+    MeshAttr mesh;
+    for (TensorShardingAttr sharding : {inSharding, outSharding}) {
+      if (!sharding) {
+        continue;
+      }
+      MeshAttr shardingMesh = sharding.getMesh(symbolTable);
+      if (!shardingMesh) {
+        return op.emitOpError("failed to resolve mesh");
+      }
+      if (mesh && mesh != shardingMesh) {
+        return rewriter.notifyMatchFailure(
+            op, "reduce_window input and output shardings must share a mesh");
+      }
+      mesh = shardingMesh;
+    }
+    if (!mesh) {
+      return op.emitOpError("failed to resolve mesh");
+    }
+
+    for (int64_t dim = 0; dim < rank; ++dim) {
+      ArrayRef<AxisRefAttr> inAxes = getDimAxes(inSharding, dim);
+      ArrayRef<AxisRefAttr> outAxes = getDimAxes(outSharding, dim);
+      if (getTotalAxesSize(inAxes, mesh) <= 1 &&
+          getTotalAxesSize(outAxes, mesh) <= 1) {
+        continue;
+      }
+      if (failed(verifyMatchingDimAxes(op, dim, inAxes, outAxes))) {
+        return failure();
+      }
+    }
+
+    SmallVector<int64_t> allDims = llvm::to_vector(llvm::seq<int64_t>(0, rank));
+    FailureOr<LocalWindowLoweringPlan> plan = buildLocalWindowLoweringPlan(
+        mesh, inSharding, outSharding, localInType, localOutType, allDims,
+        allDims, op.getWindowDimensions(),
+        op.getWindowStrides().value_or(ArrayRef<int64_t>()),
+        op.getBaseDilations().value_or(ArrayRef<int64_t>()),
+        op.getWindowDilations().value_or(ArrayRef<int64_t>()), op.getPadding());
+    if (failed(plan)) {
+      return rewriter.notifyMatchFailure(
+          op, "dynamic shape not supported for sharded reduce_window");
+    }
+    if (!plan->updatedPadding && !plan->updatedBaseDilations && !plan->preOp &&
+        plan->postOpOffsetsPerDim.empty()) {
+      return localizeGenericOp(op, adaptor.getOperands(), converter,
+                               conversionState, rewriter);
+    }
+    SmallVector<Type> preOpTargetElemTypes;
+    if (plan->preOp) {
+      size_t numInputs = origInputs.size();
+      bool needsPad = plan->preOp->needsPad();
+      Block& body = op.getBody().front();
+      if (needsPad) {
+        preOpTargetElemTypes.reserve(numInputs);
+      }
+      for (size_t idx = 0; idx < numInputs; ++idx) {
+        auto initTy = dyn_cast<RankedTensorType>(initValues[idx].getType());
+        if (!initTy || initTy.getRank() != 0) {
+          return rewriter.notifyMatchFailure(
+              op,
+              "expected scalar init_values for reduce_window pre-op padding");
+        }
+        if (!needsPad) {
+          continue;
+        }
+        Type inElemTy = cast<RankedTensorType>(adaptorInputs[idx].getType())
+                            .getElementType();
+        Type padElemTy = initTy.getElementType();
+        if (inElemTy == padElemTy) {
+          preOpTargetElemTypes.push_back(inElemTy);
+          continue;
+        }
+        Type bodyElemTy =
+            cast<RankedTensorType>(body.getArgument(numInputs + idx).getType())
+                .getElementType();
+        if (!canWidenElementTypeLosslessly(inElemTy, bodyElemTy) ||
+            !canWidenElementTypeLosslessly(padElemTy, bodyElemTy)) {
+          return rewriter.notifyMatchFailure(
+              op,
+              "mixed-precision reduce_window pre-op padding cannot widen input "
+              "and init_value losslessly to reducer element type");
+        }
+        preOpTargetElemTypes.push_back(bodyElemTy);
+      }
+    }
+
+    Location loc = op.getLoc();
+    Value deviceId;
+    SmallVector<Value> localInputs = llvm::to_vector(adaptorInputs);
+    if (plan->preOp) {
+      applyPreOpWindowPadAndSlice(loc, localInputs, initValues,
+                                  preOpTargetElemTypes, *plan->preOp,
+                                  conversionState, rewriter, deviceId);
+    }
+    SmallVector<Type> localOpResultTypes;
+    localOpResultTypes.reserve(finalResultTypes.size());
+    for (RankedTensorType finalTy : finalResultTypes) {
+      localOpResultTypes.push_back(finalTy.clone(plan->localOpOutShape));
+    }
+    DenseI64ArrayAttr baseDilationsAttr =
+        plan->updatedBaseDilations
+            ? rewriter.getDenseI64ArrayAttr(plan->localBaseDilations)
+            : op.getBaseDilationsAttr();
+    DenseIntElementsAttr paddingAttr =
+        plan->updatedPadding
+            ? makeWindowPaddingAttr(rewriter, plan->localPadding)
+            : op.getPaddingAttr();
+    auto newRwOp = stablehlo::ReduceWindowOp::create(
+        rewriter, loc, localOpResultTypes, localInputs, initValues,
+        op.getWindowDimensionsAttr(), op.getWindowStridesAttr(),
+        baseDilationsAttr, op.getWindowDilationsAttr(), paddingAttr);
+    copyAttributes(op, newRwOp, /*attributesToExclude=*/
+                   {"window_dimensions", "window_strides", "base_dilations",
+                    "window_dilations", "padding"});
+    rewriter.inlineRegionBefore(op.getBody(), newRwOp.getBody(),
+                                newRwOp.getBody().end());
+
+    SmallVector<Value> results(newRwOp.getResults().begin(),
+                               newRwOp.getResults().end());
+    if (!plan->postOpOffsetsPerDim.empty()) {
+      applyPostOpWindowSlice(loc, results, finalResultTypes,
+                             plan->postOpOffsetsPerDim, conversionState,
+                             rewriter, deviceId);
+    }
+    rewriter.replaceOp(op, results);
+    conversionState.removeToConvertOp(op);
+    return success();
+  }
+
+ private:
+  ConversionState& conversionState;
+};
+
+class StablehloSelectAndScatterOpPattern
+    : public OpConversionPattern<stablehlo::SelectAndScatterOp> {
+ public:
+  StablehloSelectAndScatterOpPattern(TypeConverter& converter, MLIRContext* ctx,
+                                     ConversionState& state)
+      : OpConversionPattern<stablehlo::SelectAndScatterOp>(converter, ctx),
+        conversionState(state) {}
+
+  LogicalResult matchAndRewrite(
+      stablehlo::SelectAndScatterOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter& rewriter) const override {
+    auto* converter =
+        static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
+    Value input = op.getOperand();
     TensorShardingAttr inSharding = converter->getSharding(input);
-
     if (inSharding && !isFullyReplicated(inSharding)) {
       MeshAttr mesh = inSharding.getMesh(converter->getSymbolTable());
       if (!mesh) {
         return op.emitOpError("failed to resolve mesh");
       }
-
       auto operandType = cast<RankedTensorType>(input.getType());
       std::optional<DenseIntElementsAttr> padding = op.getPadding();
-
-      // SelectAndScatter has optional window_dimensions in its ODS, while
-      // ReduceWindow has it required.
-      ArrayRef<int64_t> windowDimensions;
-      if constexpr (std::is_same_v<OpTy, stablehlo::SelectAndScatterOp>) {
-        windowDimensions =
-            op.getWindowDimensions().value_or(ArrayRef<int64_t>());
-      } else {
-        windowDimensions = op.getWindowDimensions();
-      }
-
+      ArrayRef<int64_t> windowDimensions =
+          op.getWindowDimensions().value_or(ArrayRef<int64_t>());
       ArrayRef<int64_t> windowStrides =
           op.getWindowStrides().value_or(ArrayRef<int64_t>());
-      ArrayRef<int64_t> baseDilations;
-      ArrayRef<int64_t> windowDilations;
-      if constexpr (std::is_same_v<OpTy, stablehlo::ReduceWindowOp>) {
-        baseDilations = op.getBaseDilations().value_or(ArrayRef<int64_t>());
-        windowDilations = op.getWindowDilations().value_or(ArrayRef<int64_t>());
-      }
 
       for (int64_t dim = 0; dim < operandType.getRank(); ++dim) {
         ArrayRef<AxisRefAttr> axes =
@@ -4399,8 +4655,6 @@ class StablehloWindowedOpPattern : public OpConversionPattern<OpTy> {
 
           if (isPassthrough) {
             isPassthrough =
-                (baseDilations.empty() || baseDilations[dim] == 1) &&
-                (windowDilations.empty() || windowDilations[dim] == 1) &&
                 (windowStrides.empty() || windowStrides[dim] == 1 ||
                  (!windowDimensions.empty() &&
                   windowStrides[dim] >= windowDimensions[dim])) &&
@@ -4548,11 +4802,9 @@ struct ConvertGlobalToLocalPass
                  ShardedToUnreducedOpPattern, StablehloConcatenateOpPattern,
                  StablehloDynamicSliceOpPattern,
                  StablehloDynamicUpdateSliceOpPattern, StablehloIotaOpPattern,
-                 StablehloPadOpPattern,
-                 StablehloWindowedOpPattern<stablehlo::ReduceWindowOp>,
-                 StablehloWindowedOpPattern<stablehlo::SelectAndScatterOp>,
-                 StablehloSliceOpPattern>(typeConverter, &getContext(),
-                                          conversionState);
+                 StablehloPadOpPattern, StablehloReduceWindowOpPattern,
+                 StablehloSelectAndScatterOpPattern, StablehloSliceOpPattern>(
+        typeConverter, &getContext(), conversionState);
     patterns.add<AllReduceOpPattern, AllToAllOpPattern,
                  StablehloConvolutionOpPattern, StablehloDotGeneralOpPattern,
                  StablehloDotOpPattern, StablehloGatherOpPattern,
