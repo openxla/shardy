@@ -102,6 +102,39 @@ bool isCommunicationFreeSliceDim(int64_t dimIdx, stablehlo::SliceOp sliceOp,
 bool isCommunicationFreePadDim(int64_t dimIdx, stablehlo::PadOp padOp,
                                TensorShardingAttr sharding, MeshAttr mesh);
 
+// Returns true if a sharded window dimension is communication-free, meaning
+// every shard's real output elements in [0, outDimSize) only read real input
+// elements in [0, inDimSize) already local to that shard.
+//
+// This contract is evaluated on the pre-padding op and is not invariant across
+// sdy-pad-for-divisibility, which may normalize stride to 1 when origOut == 1
+// or pad origIn < paddedIn and origOut < paddedOut.
+bool isCommunicationFreeWindowDim(int64_t shardCount, int64_t inDimSize,
+                                  int64_t outDimSize, int64_t windowDimSize,
+                                  int64_t stride, int64_t winDilation,
+                                  int64_t baseDilation, int64_t padLow);
+
+// Returns true if dimension dimIdx of rwOp is communication-free under
+// inShardings and outShardings (requiring all inputs and results to share the
+// same axes along dimIdx). inShardings may optionally include trailing
+// init-value shardings matching rwOp.getOperands(). Follows the pre-padding
+// contract of isCommunicationFreeWindowDim.
+bool isCommunicationFreeReduceWindowDim(
+    int64_t dimIdx, stablehlo::ReduceWindowOp rwOp,
+    ArrayRef<TensorShardingAttr> inShardings,
+    ArrayRef<TensorShardingAttr> outShardings, MeshAttr mesh);
+
+// Returns true if spatial dimension spatialIdx of convOp is communication-free
+// under lhsSharding, rhsSharding, and outSharding (with the kernel spatial
+// dimension unsharded and LHS/output spatial axes matching). Follows the
+// pre-padding contract of isCommunicationFreeWindowDim.
+bool isCommunicationFreeConvolutionSpatialDim(int64_t spatialIdx,
+                                              stablehlo::ConvolutionOp convOp,
+                                              TensorShardingAttr lhsSharding,
+                                              TensorShardingAttr rhsSharding,
+                                              TensorShardingAttr outSharding,
+                                              MeshAttr mesh);
+
 // Returns the dilated dimension size after inserting interior padding elements
 // between each pair of adjacent elements, handling size <= 1 safely.
 inline int64_t getDilatedDimSize(int64_t size, int64_t interior) {
@@ -278,6 +311,11 @@ inline bool canRepresentInt(Type elemType, int64_t val) {
              ? (val >= 0 && llvm::isUIntN(bitWidth, static_cast<uint64_t>(val)))
              : llvm::isIntN(bitWidth, val);
 }
+
+// Creates a 2D [numWindowDims, 2] i64 padding attribute from flattened
+// [low0, high0, low1, high1, ...] values.
+DenseIntElementsAttr makeWindowPaddingAttr(OpBuilder& builder,
+                                           ArrayRef<int64_t> padding);
 
 // Returns a 1D DenseIntElementsAttr of the given offsets.
 // If useI64 is true (or if omitted and any offset cannot fit in a 32-bit signed

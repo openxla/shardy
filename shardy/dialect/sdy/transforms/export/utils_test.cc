@@ -22,6 +22,7 @@ limitations under the License.
 #include <utility>
 
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Attributes.h"
@@ -62,6 +63,21 @@ class ExportUtilsTest : public ShardyTestBase {
 
   const SymbolTable& getSymbolTable() {
     return symbolTableCollection.getSymbolTable(moduleOp.get());
+  }
+
+  TensorShardingAttr makeSharding(MeshAttr mesh,
+                                  ArrayRef<ArrayRef<StringRef>> dimAxes) {
+    SmallVector<DimensionShardingAttr> dimShardings;
+    for (ArrayRef<StringRef> axes : dimAxes) {
+      SmallVector<AxisRefAttr> axisRefs;
+      for (StringRef axis : axes) {
+        axisRefs.push_back(AxisRefAttr::get(&context, axis));
+      }
+      dimShardings.push_back(
+          DimensionShardingAttr::get(&context, axisRefs, /*isClosed=*/true));
+    }
+    return TensorShardingAttr::get(&context, mesh, dimShardings,
+                                   /*replicatedAxes=*/{}, /*unreducedAxes=*/{});
   }
 
   Type f32Type;
@@ -959,6 +975,350 @@ TEST_F(ExportUtilsTest, GetUndilatedInputRange) {
             (std::pair<int64_t, int64_t>{-1, 0}));
   EXPECT_EQ(getUndilatedInputRange(-5, 3, 3),
             (std::pair<int64_t, int64_t>{-1, -1}));
+}
+
+TEST_F(ExportUtilsTest, IsCommunicationFreeWindowDim) {
+  // Unsharded dimension is always communication-free.
+  EXPECT_TRUE(isCommunicationFreeWindowDim(
+      /*shardCount=*/1, /*inDimSize=*/8, /*outDimSize=*/8, /*windowDimSize=*/3,
+      /*stride=*/1, /*winDilation=*/1, /*baseDilation=*/1, /*padLow=*/1));
+  // Zero-sized input, output, or window is communication-free.
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 0, 4, 2, 1, 1, 2, 3));
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 4, 0, 2, 1, 1, 1, 0));
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 8, 8, 0, 1, 1, 1, 0));
+  // Dynamic shapes return false conservatively.
+  EXPECT_FALSE(
+      isCommunicationFreeWindowDim(2, ShapedType::kDynamic, 4, 1, 1, 1, 1, 0));
+  EXPECT_FALSE(
+      isCommunicationFreeWindowDim(2, 4, ShapedType::kDynamic, 1, 1, 1, 1, 0));
+  EXPECT_FALSE(
+      isCommunicationFreeWindowDim(2, 4, 4, ShapedType::kDynamic, 1, 1, 1, 0));
+  // Unit window with base dilation 3: shard 0 -> [0, 1], shard 1 -> [2, 3].
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 4, 10, 1, 1, 1, 3, 0));
+  // Unit window with window dilation 2 stays local.
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 8, 8, 1, 1, 2, 1, 0));
+  // Non-unit window with window dilation > 1: dilated window size is
+  // 2 + (2 - 1) * (winDilation - 1). With winDilation = 2 (size 3), shard 0
+  // reads [0, 2] and shard 1 reads [4, 6] (local). With winDilation = 4
+  // (size 5), shard 0 reads [0, 4], crossing into shard 1.
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 8, 2, 2, 4, 2, 1, 0));
+  EXPECT_FALSE(isCommunicationFreeWindowDim(2, 8, 2, 2, 4, 4, 1, 0));
+  // Stride 2, window 3, baseDilation 3 on 4 -> 4 across 2 shards stays local.
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 4, 4, 3, 2, 1, 3, 0));
+  // Adding padLow = 1 and window = 4 causes shard 1 to read index 1 (shard 0).
+  EXPECT_FALSE(isCommunicationFreeWindowDim(2, 4, 4, 4, 2, 1, 3, 1));
+  // Indivisible input/output with trailing inactive shard stays local.
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 7, 3, 1, 3, 1, 1, 0));
+  EXPECT_TRUE(isCommunicationFreeWindowDim(3, 7, 7, 2, 2, 1, 2, 1));
+  // Standard overlapping window=3, stride=1, padLow=1 crosses shards.
+  EXPECT_FALSE(isCommunicationFreeWindowDim(2, 8, 8, 3, 1, 1, 1, 1));
+  // Negative padLow (low-side cropping) shifts window starts right.
+  // Shard 0 reads [1, 1] and shard 1 reads [5, 5] (local to 4-element shards).
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 8, 2, 1, 4, 1, 1, -1));
+  // Shard 0 reads [2, 3] and shard 1 reads [4, 5].
+  EXPECT_TRUE(isCommunicationFreeWindowDim(2, 8, 4, 1, 1, 1, 1, -2));
+  // Shard 0 reads [3, 4], crossing into shard 1.
+  EXPECT_FALSE(isCommunicationFreeWindowDim(2, 8, 4, 1, 1, 1, 1, -3));
+  // Upper-boundary check at inDimSize - 1: sIn = 2, shard 0 owns [0, 1],
+  // shard 1 owns [2], and shard 0 reads [0, 2], crossing into shard 1 solely
+  // at index inDimSize - 1.
+  EXPECT_FALSE(isCommunicationFreeWindowDim(
+      /*shardCount=*/2, /*inDimSize=*/3, /*outDimSize=*/1, /*windowDimSize=*/3,
+      /*stride=*/1, /*winDilation=*/1, /*baseDilation=*/1, /*padLow=*/0));
+}
+
+TEST_F(ExportUtilsTest, IsCommunicationFreeReduceWindowDim) {
+  OwningOpRef<ModuleOp> module = mlir::parseSourceString<ModuleOp>(
+      R"mlir(
+        func.func @rw_default_attrs(%arg0: tensor<8xi32>) -> tensor<8xi32> {
+          %init = stablehlo.constant dense<0> : tensor<i32>
+          %0 = "stablehlo.reduce_window"(%arg0, %init) <{
+            window_dimensions = array<i64: 1>
+          }> ({
+          ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+            %s = stablehlo.add %a, %b : tensor<i32>
+            stablehlo.return %s : tensor<i32>
+          }) : (tensor<8xi32>, tensor<i32>) -> tensor<8xi32>
+          return %0 : tensor<8xi32>
+        }
+
+        func.func @rw_empty_optional_attrs(%arg0: tensor<8xi32>) -> tensor<8xi32> {
+          %init = stablehlo.constant dense<0> : tensor<i32>
+          %0 = "stablehlo.reduce_window"(%arg0, %init) <{
+            base_dilations = array<i64>,
+            padding = dense<> : tensor<0x2xi64>,
+            window_dilations = array<i64>,
+            window_dimensions = array<i64: 1>,
+            window_strides = array<i64>
+          }> ({
+          ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+            %s = stablehlo.add %a, %b : tensor<i32>
+            stablehlo.return %s : tensor<i32>
+          }) : (tensor<8xi32>, tensor<i32>) -> tensor<8xi32>
+          return %0 : tensor<8xi32>
+        }
+
+        func.func @rw_overlapping(%arg0: tensor<8xi32>) -> tensor<8xi32> {
+          %init = stablehlo.constant dense<0> : tensor<i32>
+          %0 = "stablehlo.reduce_window"(%arg0, %init) <{
+            padding = dense<[[1, 1]]> : tensor<1x2xi64>,
+            window_dimensions = array<i64: 3>
+          }> ({
+          ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+            %s = stablehlo.add %a, %b : tensor<i32>
+            stablehlo.return %s : tensor<i32>
+          }) : (tensor<8xi32>, tensor<i32>) -> tensor<8xi32>
+          return %0 : tensor<8xi32>
+        }
+
+        func.func @rw_variadic(%arg0: tensor<4x7xf32>, %arg1: tensor<4x7xi32>)
+            -> (tensor<4x7xf32>, tensor<4x7xi32>) {
+          %init0 = stablehlo.constant dense<0.0> : tensor<f32>
+          %init1 = stablehlo.constant dense<0> : tensor<i32>
+          %0, %1 = "stablehlo.reduce_window"(%arg0, %arg1, %init0, %init1) <{
+            base_dilations = array<i64: 1, 2>,
+            padding = dense<[[0, 0], [1, 0]]> : tensor<2x2xi64>,
+            window_dimensions = array<i64: 1, 2>,
+            window_strides = array<i64: 1, 2>
+          }> ({
+          ^bb0(%a0: tensor<f32>, %a1: tensor<i32>,
+               %b0: tensor<f32>, %b1: tensor<i32>):
+            %s0 = stablehlo.add %a0, %b0 : tensor<f32>
+            %s1 = stablehlo.add %a1, %b1 : tensor<i32>
+            stablehlo.return %s0, %s1 : tensor<f32>, tensor<i32>
+          }) : (tensor<4x7xf32>, tensor<4x7xi32>, tensor<f32>, tensor<i32>)
+            -> (tensor<4x7xf32>, tensor<4x7xi32>)
+          return %0, %1 : tensor<4x7xf32>, tensor<4x7xi32>
+        }
+      )mlir",
+      &context);
+  ASSERT_TRUE(module);
+
+  MeshAttr mesh =
+      MeshAttr::get(&context, {MeshAxisAttr::get(&context, "x", 2),
+                               MeshAxisAttr::get(&context, "y", 4),
+                               MeshAxisAttr::get(&context, "z", 1)});
+
+  TensorShardingAttr sharding1dX = makeSharding(mesh, {{"x"}});
+  TensorShardingAttr sharding1dUnsharded = makeSharding(mesh, {{}});
+  TensorShardingAttr scalarSharding = makeSharding(mesh, {});
+
+  auto getRwOp = [&](StringRef name) {
+    auto funcOp = cast<func::FuncOp>(module->lookupSymbol(name));
+    return *funcOp.getOps<stablehlo::ReduceWindowOp>().begin();
+  };
+
+  // Omitted optional attrs (strides, dilations, padding) with sharded and
+  // unsharded dims, plus inShardings containing trailing init-value shardings.
+  stablehlo::ReduceWindowOp defaultOp = getRwOp("rw_default_attrs");
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(0, defaultOp, {sharding1dX},
+                                                 {sharding1dX}, mesh));
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(
+      0, defaultOp, {sharding1dX, scalarSharding}, {sharding1dX}, mesh));
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(
+      0, defaultOp, {sharding1dUnsharded}, {sharding1dUnsharded}, mesh));
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(
+      0, defaultOp, {TensorShardingAttr()}, {TensorShardingAttr()}, mesh));
+  EXPECT_FALSE(isCommunicationFreeReduceWindowDim(0, defaultOp, {},
+                                                  {sharding1dX}, mesh));
+  EXPECT_FALSE(isCommunicationFreeReduceWindowDim(0, defaultOp, {sharding1dX},
+                                                  {}, mesh));
+  // Null mesh returns true when unsharded and false when sharded.
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(
+      0, defaultOp, {sharding1dUnsharded}, {sharding1dUnsharded}, MeshAttr()));
+  EXPECT_FALSE(isCommunicationFreeReduceWindowDim(0, defaultOp, {sharding1dX},
+                                                  {sharding1dX}, MeshAttr()));
+
+  // Present but empty optional window attributes fall back to defaults.
+  stablehlo::ReduceWindowOp emptyAttrsOp = getRwOp("rw_empty_optional_attrs");
+  ASSERT_TRUE(emptyAttrsOp.getWindowStrides().has_value());
+  EXPECT_TRUE(emptyAttrsOp.getWindowStrides()->empty());
+  ASSERT_TRUE(emptyAttrsOp.getPadding().has_value());
+  EXPECT_TRUE(emptyAttrsOp.getPadding()->empty());
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(0, emptyAttrsOp, {sharding1dX},
+                                                 {sharding1dX}, mesh));
+
+  // Overlapping window with omitted strides/dilations crosses shards when
+  // sharded, but is communication-free when unsharded or sharded on a size-1
+  // mesh axis.
+  stablehlo::ReduceWindowOp overlapOp = getRwOp("rw_overlapping");
+  EXPECT_FALSE(isCommunicationFreeReduceWindowDim(0, overlapOp, {sharding1dX},
+                                                  {sharding1dX}, mesh));
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(
+      0, overlapOp, {sharding1dUnsharded}, {sharding1dUnsharded}, mesh));
+  TensorShardingAttr sharding1dZ = makeSharding(mesh, {{"z"}});
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(0, overlapOp, {sharding1dZ},
+                                                 {sharding1dZ}, mesh));
+
+  // Variadic reduce_window with 2 inputs, 2 init-value shardings, 2 results.
+  stablehlo::ReduceWindowOp variadicOp = getRwOp("rw_variadic");
+  TensorShardingAttr sharding2dX = makeSharding(mesh, {{}, {"x"}});
+  TensorShardingAttr sharding2dY = makeSharding(mesh, {{}, {"y"}});
+  TensorShardingAttr sharding2dUnsharded = makeSharding(mesh, {{}, {}});
+  // Matching axes across both inputs and both results (with trailing init
+  // shardings in inShardings).
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(
+      0, variadicOp, {sharding2dX, sharding2dX, scalarSharding, scalarSharding},
+      {sharding2dX, sharding2dX}, mesh));
+  EXPECT_TRUE(isCommunicationFreeReduceWindowDim(
+      1, variadicOp, {sharding2dX, sharding2dX, scalarSharding, scalarSharding},
+      {sharding2dX, sharding2dX}, mesh));
+  // Mismatched input axes along dim 1.
+  EXPECT_FALSE(isCommunicationFreeReduceWindowDim(
+      1, variadicOp,
+      {sharding2dX, sharding2dUnsharded, scalarSharding, scalarSharding},
+      {sharding2dX, sharding2dX}, mesh));
+  // Mismatched result axes along dim 1.
+  EXPECT_FALSE(isCommunicationFreeReduceWindowDim(
+      1, variadicOp, {sharding2dX, sharding2dX, scalarSharding, scalarSharding},
+      {sharding2dX, sharding2dY}, mesh));
+}
+
+TEST_F(ExportUtilsTest, IsCommunicationFreeConvolutionSpatialDim) {
+  OwningOpRef<ModuleOp> module = mlir::parseSourceString<ModuleOp>(
+      R"mlir(
+        func.func @conv_nontrivial_dims(%lhs: tensor<6x1x1xf32>,
+                                        %rhs: tensor<1x1x1xf32>)
+            -> tensor<1x1x3xf32> {
+          %0 = stablehlo.convolution(%lhs, %rhs)
+            dim_numbers = [0, b, f]x[i, o, 0]->[f, b, 0],
+            window = {stride = [2]} {
+              batch_group_count = 1 : i64,
+              feature_group_count = 1 : i64
+            } : (tensor<6x1x1xf32>, tensor<1x1x1xf32>) -> tensor<1x1x3xf32>
+          return %0 : tensor<1x1x3xf32>
+        }
+
+        func.func @conv_omitted_window_comm_free(%lhs: tensor<1x8x1xf32>,
+                                                 %rhs: tensor<1x1x1xf32>)
+            -> tensor<1x8x1xf32> {
+          %0 = stablehlo.convolution(%lhs, %rhs)
+            dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+            window = {} {
+              batch_group_count = 1 : i64,
+              feature_group_count = 1 : i64
+            } : (tensor<1x8x1xf32>, tensor<1x1x1xf32>) -> tensor<1x8x1xf32>
+          return %0 : tensor<1x8x1xf32>
+        }
+
+        func.func @conv_empty_optional_attrs(%lhs: tensor<1x8x1xf32>,
+                                             %rhs: tensor<1x1x1xf32>)
+            -> tensor<1x8x1xf32> {
+          %0 = "stablehlo.convolution"(%lhs, %rhs) <{
+            batch_group_count = 1 : i64,
+            dimension_numbers = #stablehlo.conv<[b, 0, f]x[0, i, o]->[b, 0, f]>,
+            feature_group_count = 1 : i64,
+            lhs_dilation = array<i64>,
+            padding = dense<> : tensor<0x2xi64>,
+            rhs_dilation = array<i64>,
+            window_strides = array<i64>
+          }> : (tensor<1x8x1xf32>, tensor<1x1x1xf32>) -> tensor<1x8x1xf32>
+          return %0 : tensor<1x8x1xf32>
+        }
+
+        func.func @conv_omitted_window_overlap(%lhs: tensor<1x8x1xf32>,
+                                               %rhs: tensor<3x1x1xf32>)
+            -> tensor<1x6x1xf32> {
+          %0 = stablehlo.convolution(%lhs, %rhs)
+            dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+            window = {} {
+              batch_group_count = 1 : i64,
+              feature_group_count = 1 : i64
+            } : (tensor<1x8x1xf32>, tensor<3x1x1xf32>) -> tensor<1x6x1xf32>
+          return %0 : tensor<1x6x1xf32>
+        }
+      )mlir",
+      &context);
+  ASSERT_TRUE(module);
+
+  MeshAttr mesh =
+      MeshAttr::get(&context, {MeshAxisAttr::get(&context, "x", 2),
+                               MeshAxisAttr::get(&context, "y", 4),
+                               MeshAxisAttr::get(&context, "z", 1)});
+
+  auto getConvOp = [&](StringRef name) {
+    auto funcOp = cast<func::FuncOp>(module->lookupSymbol(name));
+    return *funcOp.getOps<stablehlo::ConvolutionOp>().begin();
+  };
+
+  // Non-trivial dim_numbers mapping spatialIdx=0 to lhsDim=0, rhsDim=2,
+  // outDim=2, with omitted pad/lhs_dilate/rhs_dilate attrs.
+  stablehlo::ConvolutionOp nontrivialOp = getConvOp("conv_nontrivial_dims");
+  TensorShardingAttr lhsSharded = makeSharding(mesh, {{"x"}, {"y"}, {}});
+  TensorShardingAttr rhsKernelUnsharded = makeSharding(mesh, {{"y"}, {}, {}});
+  TensorShardingAttr rhsKernelSharded = makeSharding(mesh, {{}, {}, {"y"}});
+  TensorShardingAttr outSharded = makeSharding(mesh, {{}, {"y"}, {"x"}});
+  TensorShardingAttr outMismatched = makeSharding(mesh, {{}, {}, {"y"}});
+  TensorShardingAttr unsharded3d = makeSharding(mesh, {{}, {}, {}});
+
+  EXPECT_TRUE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, lhsSharded, rhsKernelUnsharded, outSharded, mesh));
+  // Sharded kernel spatial dim (rhsDim=2) must return false.
+  EXPECT_FALSE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, lhsSharded, rhsKernelSharded, outSharded, mesh));
+  EXPECT_FALSE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, unsharded3d, rhsKernelSharded, unsharded3d, mesh));
+  // Mismatched LHS (dim 0) and output (dim 2) spatial axes must return false.
+  EXPECT_FALSE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, lhsSharded, rhsKernelUnsharded, outMismatched, mesh));
+  EXPECT_FALSE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, lhsSharded, rhsKernelUnsharded, unsharded3d, mesh));
+  // Unsharded spatial dim is communication-free.
+  EXPECT_TRUE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, unsharded3d, rhsKernelUnsharded, unsharded3d, mesh));
+  // Null mesh returns true when unsharded and false when sharded.
+  EXPECT_TRUE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, unsharded3d, rhsKernelUnsharded, unsharded3d,
+      MeshAttr()));
+  EXPECT_FALSE(isCommunicationFreeConvolutionSpatialDim(
+      0, nontrivialOp, lhsSharded, rhsKernelUnsharded, outSharded, MeshAttr()));
+
+  // Omitted optional window attrs (strides, padding, lhs/rhs dilations).
+  TensorShardingAttr dim1X = makeSharding(mesh, {{}, {"x"}, {}});
+  stablehlo::ConvolutionOp omittedCommFree =
+      getConvOp("conv_omitted_window_comm_free");
+  EXPECT_FALSE(omittedCommFree.getWindowStrides().has_value());
+  EXPECT_FALSE(omittedCommFree.getPadding().has_value());
+  EXPECT_FALSE(omittedCommFree.getLhsDilation().has_value());
+  EXPECT_FALSE(omittedCommFree.getRhsDilation().has_value());
+  EXPECT_TRUE(isCommunicationFreeConvolutionSpatialDim(
+      0, omittedCommFree, dim1X, unsharded3d, dim1X, mesh));
+
+  // Present but empty optional window attributes fall back to defaults.
+  stablehlo::ConvolutionOp emptyAttrsConv =
+      getConvOp("conv_empty_optional_attrs");
+  ASSERT_TRUE(emptyAttrsConv.getWindowStrides().has_value());
+  EXPECT_TRUE(emptyAttrsConv.getWindowStrides()->empty());
+  ASSERT_TRUE(emptyAttrsConv.getPadding().has_value());
+  EXPECT_TRUE(emptyAttrsConv.getPadding()->empty());
+  EXPECT_TRUE(isCommunicationFreeConvolutionSpatialDim(
+      0, emptyAttrsConv, dim1X, unsharded3d, dim1X, mesh));
+
+  stablehlo::ConvolutionOp omittedOverlap =
+      getConvOp("conv_omitted_window_overlap");
+  EXPECT_FALSE(isCommunicationFreeConvolutionSpatialDim(
+      0, omittedOverlap, dim1X, unsharded3d, dim1X, mesh));
+  TensorShardingAttr dim1Z = makeSharding(mesh, {{}, {"z"}, {}});
+  EXPECT_TRUE(isCommunicationFreeConvolutionSpatialDim(
+      0, omittedOverlap, dim1Z, unsharded3d, dim1Z, mesh));
+  EXPECT_TRUE(isCommunicationFreeConvolutionSpatialDim(
+      0, omittedOverlap, TensorShardingAttr(), TensorShardingAttr(),
+      TensorShardingAttr(), mesh));
+}
+
+TEST_F(ExportUtilsTest, MakeWindowPaddingAttr) {
+  OpBuilder builder(moduleOp.get().getBodyRegion());
+
+  DenseIntElementsAttr attr = makeWindowPaddingAttr(builder, {1, -2, 0, 3});
+  EXPECT_EQ(attr.getType(),
+            RankedTensorType::get({2, 2}, builder.getI64Type()));
+  EXPECT_EQ(llvm::to_vector(attr.getValues<int64_t>()),
+            (SmallVector<int64_t>{1, -2, 0, 3}));
+
+  DenseIntElementsAttr emptyAttr = makeWindowPaddingAttr(builder, {});
+  EXPECT_EQ(emptyAttr.getType(),
+            RankedTensorType::get({0, 2}, builder.getI64Type()));
+  EXPECT_EQ(emptyAttr.getNumElements(), 0);
 }
 }  // namespace
 }  // namespace sdy

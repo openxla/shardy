@@ -45,6 +45,7 @@ limitations under the License.
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
+#include "shardy/dialect/sdy/transforms/common/util.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 namespace mlir {
@@ -90,6 +91,16 @@ SmallVector<AxisRefAttr> getOrderedAxes(ArrayRef<AxisList> axesPerDim) {
 int64_t getDimShardedSize(TensorShardingAttr sharding, int64_t dim,
                           MeshAttr mesh) {
   return sharding ? sharding.getDimSharding(dim).getShardedSize(mesh) : 1;
+}
+
+ArrayRef<AxisRefAttr> getDimAxes(TensorShardingAttr sharding, int64_t dim) {
+  return sharding ? sharding.getDimSharding(dim).getAxes()
+                  : ArrayRef<AxisRefAttr>();
+}
+
+int64_t getAttrOrDefault(std::optional<ArrayRef<int64_t>> attr, int64_t idx,
+                         int64_t defaultVal = 1) {
+  return (attr && !attr->empty()) ? (*attr)[idx] : defaultVal;
 }
 
 }  // namespace
@@ -229,6 +240,129 @@ bool isCommunicationFreePadDim(int64_t dimIdx, stablehlo::PadOp padOp,
     }
   }
   return true;
+}
+
+bool isCommunicationFreeWindowDim(int64_t shardCount, int64_t inDimSize,
+                                  int64_t outDimSize, int64_t windowDimSize,
+                                  int64_t stride, int64_t winDilation,
+                                  int64_t baseDilation, int64_t padLow) {
+  if (shardCount <= 1) {
+    return true;
+  }
+  if (ShapedType::isDynamic(inDimSize) || ShapedType::isDynamic(outDimSize) ||
+      ShapedType::isDynamic(windowDimSize)) {
+    return false;
+  }
+  int64_t sIn = llvm::divideCeil(inDimSize, shardCount);
+  int64_t sOut = llvm::divideCeil(outDimSize, shardCount);
+  if (sOut == 0 || inDimSize == 0 || windowDimSize <= 0) {
+    return true;
+  }
+  int64_t dilatedWinSize = getDilatedDimSize(windowDimSize, winDilation - 1);
+  for (int64_t t = 0; t < shardCount; ++t) {
+    int64_t outStart = t * sOut;
+    if (outStart >= outDimSize) {
+      break;
+    }
+    int64_t outEnd = std::min(outDimSize, outStart + sOut) - 1;
+    auto [start, limit] = getUndilatedInputRange(
+        outStart * stride - padLow,
+        (outEnd - outStart) * stride + dilatedWinSize, baseDilation);
+    int64_t validStart = std::max<int64_t>(0, start);
+    int64_t validLimit = std::min<int64_t>(inDimSize - 1, limit);
+    if (validStart <= validLimit) {
+      if (validStart / sIn != t || validLimit / sIn != t) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool isCommunicationFreeReduceWindowDim(
+    int64_t dimIdx, stablehlo::ReduceWindowOp rwOp,
+    ArrayRef<TensorShardingAttr> inShardings,
+    ArrayRef<TensorShardingAttr> outShardings, MeshAttr mesh) {
+  int64_t numInputs = rwOp.getInputs().size();
+  int64_t numResults = rwOp.getNumResults();
+  if (numInputs == 0 || numResults == 0 ||
+      static_cast<int64_t>(inShardings.size()) < numInputs ||
+      static_cast<int64_t>(outShardings.size()) < numResults) {
+    return false;
+  }
+  ArrayRef<AxisRefAttr> axes = getDimAxes(inShardings[0], dimIdx);
+  for (int64_t k = 1; k < numInputs; ++k) {
+    if (getDimAxes(inShardings[k], dimIdx) != axes) {
+      return false;
+    }
+  }
+  for (int64_t k = 0; k < numResults; ++k) {
+    if (getDimAxes(outShardings[k], dimIdx) != axes) {
+      return false;
+    }
+  }
+  if (axes.empty()) {
+    return true;
+  }
+  if (!mesh) {
+    return false;
+  }
+  int64_t shardCount = getTotalAxesSize(axes, mesh);
+  if (shardCount <= 1) {
+    return true;
+  }
+  auto inType = dyn_cast<RankedTensorType>(rwOp.getInputs()[0].getType());
+  auto outType = dyn_cast<RankedTensorType>(rwOp.getResult(0).getType());
+  if (!inType || !outType) {
+    return false;
+  }
+  return isCommunicationFreeWindowDim(
+      shardCount, inType.getDimSize(dimIdx), outType.getDimSize(dimIdx),
+      rwOp.getWindowDimensions()[dimIdx],
+      getAttrOrDefault(rwOp.getWindowStrides(), dimIdx),
+      getAttrOrDefault(rwOp.getWindowDilations(), dimIdx),
+      getAttrOrDefault(rwOp.getBaseDilations(), dimIdx),
+      getWindowPadding(rwOp.getPadding(), dimIdx).first);
+}
+
+bool isCommunicationFreeConvolutionSpatialDim(int64_t spatialIdx,
+                                              stablehlo::ConvolutionOp convOp,
+                                              TensorShardingAttr lhsSharding,
+                                              TensorShardingAttr rhsSharding,
+                                              TensorShardingAttr outSharding,
+                                              MeshAttr mesh) {
+  stablehlo::ConvDimensionNumbersAttr dimNums = convOp.getDimensionNumbers();
+  int64_t lhsDim = dimNums.getInputSpatialDimensions()[spatialIdx];
+  int64_t rhsDim = dimNums.getKernelSpatialDimensions()[spatialIdx];
+  int64_t outDim = dimNums.getOutputSpatialDimensions()[spatialIdx];
+
+  if (!getDimAxes(rhsSharding, rhsDim).empty()) {
+    return false;
+  }
+  ArrayRef<AxisRefAttr> lhsAxes = getDimAxes(lhsSharding, lhsDim);
+  if (lhsAxes != getDimAxes(outSharding, outDim)) {
+    return false;
+  }
+  if (lhsAxes.empty()) {
+    return true;
+  }
+  if (!mesh) {
+    return false;
+  }
+  int64_t shardCount = getTotalAxesSize(lhsAxes, mesh);
+  if (shardCount <= 1) {
+    return true;
+  }
+  RankedTensorType lhsType = convOp.getLhs().getType();
+  RankedTensorType rhsType = convOp.getRhs().getType();
+  RankedTensorType outType = convOp.getType();
+  return isCommunicationFreeWindowDim(
+      shardCount, lhsType.getDimSize(lhsDim), outType.getDimSize(outDim),
+      rhsType.getDimSize(rhsDim),
+      getAttrOrDefault(convOp.getWindowStrides(), spatialIdx),
+      getAttrOrDefault(convOp.getRhsDilation(), spatialIdx),
+      getAttrOrDefault(convOp.getLhsDilation(), spatialIdx),
+      getWindowPadding(convOp.getPadding(), spatialIdx).first);
 }
 
 bool isCommunicationFreeDynamicUpdateSliceDim(
@@ -569,6 +703,14 @@ Value createScalarIntConstant(Location loc, Type type, int64_t val,
       DenseIntElementsAttr::get(tensorType, APInt(bitWidth, val, isSigned)));
 }
 
+DenseIntElementsAttr makeWindowPaddingAttr(OpBuilder& builder,
+                                           ArrayRef<int64_t> padding) {
+  SDY_CHECK_EQ(padding.size() % 2, 0);
+  auto padType = RankedTensorType::get(
+      {static_cast<int64_t>(padding.size() / 2), 2}, builder.getI64Type());
+  return DenseIntElementsAttr::get(padType, padding);
+}
+
 DenseIntElementsAttr create1DOffsetsAttr(OpBuilder& builder,
                                          ArrayRef<int64_t> offsets,
                                          std::optional<bool> useI64) {
@@ -832,8 +974,8 @@ Attribute getReductionIdentityAttr(Type elementType, ReductionOp reductionOp,
     if (reductionOp != ReductionOp::SUM) {
       return Attribute();
     }
-    Attribute zeroAttr = getReductionIdentityAttr(
-        complexType.getElementType(), ReductionOp::SUM, builder);
+    Attribute zeroAttr = getReductionIdentityAttr(complexType.getElementType(),
+                                                  ReductionOp::SUM, builder);
     return zeroAttr ? builder.getArrayAttr({zeroAttr, zeroAttr}) : Attribute();
   }
   SDY_CHECK(false) << "Unsupported element type for reduction identity";
