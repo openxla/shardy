@@ -4012,19 +4012,8 @@ class StablehloWindowedOpPattern : public OpConversionPattern<OpTy> {
 
         int64_t shardedSize = getTotalAxesSize(axes, mesh);
         if (shardedSize > 1) {
-          bool isPassthrough = true;
-
-          if (padding.has_value()) {
-            // The padding attribute is conceptually a 2D tensor of shape
-            // [rank, 2], where each row contains the start and end padding for
-            // a dimension. As such, the start padding for dimension `dim` is
-            // at index 2 * dim in the flattened attribute.
-            mlir::DenseElementsAttr::ElementIterator<int64_t> paddingStart =
-                padding->getValues<int64_t>().begin() + 2 * dim;
-            if (*paddingStart != 0 || *std::next(paddingStart) != 0) {
-              isPassthrough = false;
-            }
-          }
+          auto [padLow, padHigh] = getWindowPadding(padding, dim);
+          bool isPassthrough = padLow == 0 && padHigh == 0;
 
           if (isPassthrough) {
             isPassthrough =

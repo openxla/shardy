@@ -121,6 +121,7 @@ cc_library(
         ":op_sharding_rule_builder",
         "//shardy/common:logging",
         "//shardy/dialect/sdy/ir:dialect",
+        "//shardy/dialect/sdy/transforms/common:util",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",

@@ -16,6 +16,13 @@ limitations under the License.
 #ifndef SHARDY_DIALECT_SDY_TRANSFORMS_COMMON_UTIL_H_
 #define SHARDY_DIALECT_SDY_TRANSFORMS_COMMON_UTIL_H_
 
+#include <cassert>
+#include <cstdint>
+#include <iterator>
+#include <optional>
+#include <utility>
+
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/Support/LLVM.h"
 
@@ -26,6 +33,24 @@ namespace sdy {
 // 'attributesToExclude'.
 void copyAttributes(Operation* op, Operation* newOp,
                     ArrayRef<StringRef> attributesToExclude);
+
+// Returns the (low, high) padding for 'dim' from an optional [N, 2] window
+// padding attribute, defaulting to {0, 0} when absent, null, or empty.
+inline std::pair<int64_t, int64_t> getWindowPadding(
+    std::optional<DenseIntElementsAttr> padding, int64_t dim) {
+  assert(dim >= 0 && "expected non-negative window dimension index");
+  if (!padding.has_value() || !*padding || padding->empty()) {
+    return {0, 0};
+  }
+  assert(padding->getType().getRank() == 2 &&
+         padding->getType().getDimSize(1) == 2 &&
+         "expected padding attribute of shape [N, 2]");
+  assert(dim < padding->getType().getDimSize(0) &&
+         2 * dim + 1 < padding->size() &&
+         "window dimension index out of range for padding attribute");
+  auto it = padding->getValues<int64_t>().begin() + 2 * dim;
+  return {*it, *std::next(it)};
+}
 
 }  // namespace sdy
 }  // namespace mlir

@@ -388,6 +388,18 @@ func.func @conv_passthrough_spatial_dim(%arg0: tensor<2x16x192xf32>, %arg1: tens
   return %0 : tensor<2x16x64xf32>
 }
 
+// CHECK-LABEL: func @conv_passthrough_spatial_dim_empty_padding
+func.func @conv_passthrough_spatial_dim_empty_padding(%arg0: tensor<2x16x192xf32>, %arg1: tensor<1x192x64xf32>) -> tensor<2x16x64xf32> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, l], [k, l, m])->([i, j, m]) {i=2, j=16, k=1, l=192, m=64} reduction={l} need_replication={k}>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [1], pad = []} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64
+    } : (tensor<2x16x192xf32>, tensor<1x192x64xf32>) -> tensor<2x16x64xf32>
+  return %0 : tensor<2x16x64xf32>
+}
+
 // CHECK-LABEL: func @conv_batch_as_spatial_dim
 func.func @conv_batch_as_spatial_dim(%arg0: tensor<8x24x64x4xf32>, %arg1: tensor<8x38x64x1xf32>) -> tensor<8x24x38x4xf32> {
   // NO-CG2L: sdy.sharding_rule = #sdy.op_sharding_rule<([j, i, n, l], [k, o, n, m])->([j, i, o, l]) {i=24, j=8, k=8, l=4, m=1, n=64, o=38} reduction={n} need_replication={m} permutation={j, k}>
@@ -395,6 +407,19 @@ func.func @conv_batch_as_spatial_dim(%arg0: tensor<8x24x64x4xf32>, %arg1: tensor
   %0 = stablehlo.convolution(%arg0, %arg1)
     dim_numbers = [0, b, f, 1]x[0, o, i, 1]->[0, b, f, 1],
     window = {stride = [7, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [8, 1]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64
+    } : (tensor<8x24x64x4xf32>, tensor<8x38x64x1xf32>) -> tensor<8x24x38x4xf32>
+  return %0 : tensor<8x24x38x4xf32>
+}
+
+// CHECK-LABEL: func @conv_batch_as_spatial_dim_empty_padding
+func.func @conv_batch_as_spatial_dim_empty_padding(%arg0: tensor<8x24x64x4xf32>, %arg1: tensor<8x38x64x1xf32>) -> tensor<8x24x38x4xf32> {
+  // NO-CG2L: sdy.sharding_rule = #sdy.op_sharding_rule<([j, i, n, l], [k, o, n, m])->([j, i, o, l]) {i=24, j=8, k=8, l=4, m=1, n=64, o=38} reduction={n} need_replication={m} permutation={j, k}>
+  // CG2L: sdy.sharding_rule = #sdy.op_sharding_rule<([j, i, m, k], [j, n, m, l])->([j, i, n, k]) {i=24, j=8, k=4, l=1, m=64, n=38} reduction={m} need_replication={l}>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [0, b, f, 1]x[0, o, i, 1]->[0, b, f, 1],
+    window = {stride = [7, 1], pad = [], lhs_dilate = [8, 1]} {
       batch_group_count = 1 : i64,
       feature_group_count = 1 : i64
     } : (tensor<8x24x64x4xf32>, tensor<8x38x64x1xf32>) -> tensor<8x24x38x4xf32>
@@ -875,6 +900,20 @@ func.func @reduce_window_passthrough_dim(%arg0: tensor<8x16xf32>, %arg1: tensor<
   func.return %0 : tensor<8x16xf32>
 }
 
+// CHECK-LABEL: func @reduce_window_passthrough_dim_empty_padding
+func.func @reduce_window_passthrough_dim_empty_padding(%arg0: tensor<8x16xf32>, %arg1: tensor<f32>)
+    -> tensor<8x16xf32> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [])->([i, j]) {i=8, j=16}>
+  %0 = "stablehlo.reduce_window"(%arg0, %arg1) ({
+  ^bb0(%arg4: tensor<f32>, %arg5: tensor<f32>):
+    %1 = stablehlo.maximum %arg4, %arg5 : tensor<f32>
+    stablehlo.return %1 : tensor<f32>
+  }) {window_dimensions = array<i64: 1, 1>,
+      padding = dense<> : tensor<0x2xi64>}
+      : (tensor<8x16xf32>, tensor<f32>) -> tensor<8x16xf32>
+  func.return %0 : tensor<8x16xf32>
+}
+
 // CHECK-LABEL: func @reduce_window_base_dilation
 func.func @reduce_window_base_dilation(%arg0: tensor<2x16xf32>, %arg1: tensor<f32>)
     -> tensor<4x16xf32> {
@@ -1216,6 +1255,26 @@ func.func @select_and_scatter(%arg0: tensor<10x24x24x64xf32>, %arg1: tensor<9x12
     padding = dense<[[-1, 0], [0, 0], [0, 0], [0, 0]]> : tensor<4x2xi64>,
     window_strides = array<i64: 1, 2, 2, 1>
   } : (tensor<10x24x24x64xf32>, tensor<9x12x12x64xf32>, tensor<f32>) -> tensor<10x24x24x64xf32>
+  return %1 : tensor<10x24x24x64xf32>
+}
+
+// CHECK-LABEL: func @select_and_scatter_empty_padding
+func.func @select_and_scatter_empty_padding(%arg0: tensor<10x24x24x64xf32>, %arg1: tensor<10x12x12x64xf32>, %arg2: tensor<f32>)
+   -> tensor<10x24x24x64xf32> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, k, m, n], [i, j, l, n], [])->([i, k, m, n]) {i=10, j=12, k=24, l=12, m=24, n=64} need_replication={j, l} permutation={k, m}>
+  %1 = "stablehlo.select_and_scatter"(%arg0, %arg1, %arg2) ({
+  ^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):
+    %2 = stablehlo.compare GT, %arg3, %arg4 : (tensor<f32>, tensor<f32>) -> tensor<i1>
+    stablehlo.return %2 : tensor<i1>
+  }, {
+  ^bb0(%arg3: tensor<f32>, %arg4: tensor<f32>):
+    %2 = stablehlo.add %arg3, %arg4 : tensor<f32>
+    stablehlo.return %2 : tensor<f32>
+  }) {
+    window_dimensions = array<i64: 1, 2, 2, 1>,
+    padding = dense<> : tensor<0x2xi64>,
+    window_strides = array<i64: 1, 2, 2, 1>
+  } : (tensor<10x24x24x64xf32>, tensor<10x12x12x64xf32>, tensor<f32>) -> tensor<10x24x24x64xf32>
   return %1 : tensor<10x24x24x64xf32>
 }
 

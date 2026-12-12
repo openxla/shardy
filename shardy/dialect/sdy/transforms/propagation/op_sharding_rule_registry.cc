@@ -20,7 +20,6 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iterator>
 #include <numeric>
 #include <optional>
 
@@ -45,6 +44,7 @@ limitations under the License.
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/enums.h"
 #include "shardy/dialect/sdy/ir/utils.h"
+#include "shardy/dialect/sdy/transforms/common/util.h"
 #include "shardy/dialect/sdy/transforms/propagation/op_sharding_rule_builder.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -228,15 +228,9 @@ bool isWindowPassthroughDim(std::optional<DenseIntElementsAttr> operandPadding,
                             ArrayRef<int64_t> windowStrides, int64_t dim,
                             ArrayRef<int64_t> lhsDilations,
                             ArrayRef<int64_t> rhsDilations) {
-  if (operandPadding.has_value()) {
-    // Check if start and end padding are 0.
-    auto paddingStart = operandPadding->getValues<int64_t>().begin() + 2 * dim;
-    if (*paddingStart != 0) {
-      return false;
-    }
-    if (*std::next(paddingStart) != 0) {
-      return false;
-    }
+  auto [padLow, padHigh] = getWindowPadding(operandPadding, dim);
+  if (padLow != 0 || padHigh != 0) {
+    return false;
   }
   // strides, dilations, and window dimensions are 1.
   return (windowStrides.empty() || windowStrides[dim] == 1) &&
@@ -260,13 +254,9 @@ bool isBatchAsSpatialDim(stablehlo::ConvolutionOp conv, int64_t spatialDimIdx) {
   if (lhsDimSize <= 1 || lhsDimSize != rhsDimSize || lhsDimSize != outDimSize) {
     return false;
   }
-  if (std::optional<DenseIntElementsAttr> padding = conv.getPadding();
-      padding.has_value()) {
-    auto paddingStart =
-        padding->getValues<int64_t>().begin() + 2 * spatialDimIdx;
-    if (*paddingStart != 0 || *std::next(paddingStart) != 0) {
-      return false;
-    }
+  auto [padLow, padHigh] = getWindowPadding(conv.getPadding(), spatialDimIdx);
+  if (padLow != 0 || padHigh != 0) {
+    return false;
   }
   ArrayRef<int64_t> windowStrides =
       conv.getWindowStrides().value_or(ArrayRef<int64_t>());

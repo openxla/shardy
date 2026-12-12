@@ -54,6 +54,7 @@ limitations under the License.
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/enums.h"
 #include "shardy/dialect/sdy/ir/utils.h"
+#include "shardy/dialect/sdy/transforms/common/util.h"
 #include "shardy/dialect/sdy/transforms/export/explicit_reshards_util.h"
 #include "shardy/dialect/sdy/transforms/export/passes.h"  // IWYU pragma: keep
 #include "shardy/dialect/sdy/transforms/export/utils.h"
@@ -559,32 +560,12 @@ SmallVector<int64_t> getSpatialProperties(const std::optional<T>& propertyAttr,
   return properties;
 }
 
-// Returns the low padding attribute value for a dimension, defaulting to 0.
-int64_t getPaddingLow(std::optional<DenseIntElementsAttr> paddingAttr,
-                      int64_t dim) {
-  // The padding attribute is a 2D array of shape [rank, 2], where each row
-  // contains the low and high padding values for a dimension.
-  return paddingAttr.has_value() ? paddingAttr->getValues<int64_t>()[2 * dim]
-                                 : 0;
-}
-
-// Returns the high padding attribute value for a dimension, defaulting to 0.
-int64_t getPaddingHigh(std::optional<DenseIntElementsAttr> paddingAttr,
-                       int64_t dim) {
-  return paddingAttr.has_value()
-             ? paddingAttr->getValues<int64_t>()[2 * dim + 1]
-             : 0;
-}
-
 // Returns the pad_low list for all dimensions of the sharded tensor.
 SmallVector<int64_t> getPaddingLows(
     std::optional<DenseIntElementsAttr> paddingAttr, int64_t rank) {
   SmallVector<int64_t> padLows(rank, 0);
-  if (paddingAttr.has_value()) {
-    auto paddingValues = paddingAttr->getValues<int64_t>();
-    for (int64_t dim = 0; dim < rank; ++dim) {
-      padLows[dim] = paddingValues[2 * dim];
-    }
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    padLows[dim] = getWindowPadding(paddingAttr, dim).first;
   }
   return padLows;
 }
@@ -595,12 +576,12 @@ DenseIntElementsAttr getReplicatedDimsPaddingAttr(
     std::optional<DenseIntElementsAttr> paddingAttr, int64_t rank,
     TensorShardingAttr sharding, MeshAttr mesh, OpBuilder& builder) {
   SmallVector<int64_t> localPadding(rank * 2, 0);
-  if (paddingAttr.has_value()) {
-    auto paddingValues = paddingAttr->getValues<int64_t>();
+  if (paddingAttr.has_value() && *paddingAttr && !paddingAttr->empty()) {
     for (int64_t i = 0; i < rank; ++i) {
       if (sharding.getDimShardings()[i].getShardedSize(mesh) <= 1) {
-        localPadding[2 * i] = paddingValues[2 * i];
-        localPadding[2 * i + 1] = paddingValues[2 * i + 1];
+        auto [padLow, padHigh] = getWindowPadding(paddingAttr, i);
+        localPadding[2 * i] = padLow;
+        localPadding[2 * i + 1] = padHigh;
       }
     }
   }
@@ -4650,8 +4631,10 @@ getSelectAndScatterDataExchangeInfo(
     int64_t windowDimSize =
         getDimProperty(selectAndScatterOp.getWindowDimensions(), dim);
     int64_t wdSize = std::max(windowDimSize, stride);
-    int64_t padLow = getPaddingLow(selectAndScatterOp.getPadding(), dim);
-    int64_t padHigh = getPaddingHigh(selectAndScatterOp.getPadding(), dim);
+    std::pair<int64_t, int64_t> padding =
+        getWindowPadding(selectAndScatterOp.getPadding(), dim);
+    int64_t padLow = padding.first;
+    int64_t padHigh = padding.second;
     if (padLow < 0 || padHigh < 0) {
       return std::nullopt;
     }
