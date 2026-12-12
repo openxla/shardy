@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -37,6 +38,7 @@ limitations under the License.
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/FuncConversions.h"
 #include "mlir/IR/AttrTypeSubElements.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -44,6 +46,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Location.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
@@ -2772,9 +2775,10 @@ LocalIndexAndOwnership computeLocalIndexAndOwnershipForDim(
 
 // Masks output with ownership predicates. For non-owning shards, the output
 // retains the original operand value.
-Value maskNonOwningShards(Location loc, Value updatedOperand,
-                          Value originalOperand, ArrayRef<Value> predicates,
-                          ConversionPatternRewriter& rewriter) {
+stablehlo::SelectOp maskNonOwningShards(Location loc, Value updatedOperand,
+                                        Value originalOperand,
+                                        ArrayRef<Value> predicates,
+                                        ConversionPatternRewriter& rewriter) {
   SDY_CHECK(!predicates.empty());
 
   // Create an AND tree for all ownership predicates.
@@ -2846,12 +2850,44 @@ Value rewriteSingleShardUpdate(stablehlo::DynamicUpdateSliceOp op,
     ownershipPredicates.push_back(dimInfo.isOwner);
   }
 
-  Value updatedOperand = stablehlo::DynamicUpdateSliceOp::create(
+  auto updatedOp = stablehlo::DynamicUpdateSliceOp::create(
       rewriter, loc, localOperandType, adaptor.getOperand(),
       adaptor.getUpdate(), localStartIndices);
-
-  return maskNonOwningShards(loc, updatedOperand, adaptor.getOperand(),
-                             ownershipPredicates, rewriter);
+  stablehlo::SelectOp resultOp = maskNonOwningShards(
+      loc, updatedOp, adaptor.getOperand(), ownershipPredicates, rewriter);
+  // Preserve discardable attributes outside the sdy dialect on both local ops,
+  // skipping mhlo.original_value on the intermediate unmasked update and
+  // stripping disjoint region markers invalidated by shard masking.
+  static constexpr std::array<StringRef, 2> kDisjointReadWriteRegionAttrs = {
+      "xla_disjoint_read_write_regions",
+      "xla.disjoint_read_write_regions",
+  };
+  for (NamedAttribute attr : op->getDiscardableAttrs()) {
+    StringAttr name = attr.getName();
+    if (name.strref().starts_with("sdy.")) {
+      continue;
+    }
+    Attribute value = attr.getValue();
+    if (name == "mhlo.frontend_attributes") {
+      if (auto dict = dyn_cast<DictionaryAttr>(value)) {
+        auto kvs = llvm::filter_to_vector(dict, [](NamedAttribute entry) {
+          return !llvm::is_contained(kDisjointReadWriteRegionAttrs,
+                                     entry.getName().strref());
+        });
+        if (kvs.size() != dict.size()) {
+          if (kvs.empty()) {
+            continue;
+          }
+          value = DictionaryAttr::get(value.getContext(), kvs);
+        }
+      }
+    }
+    if (name != "mhlo.original_value") {
+      updatedOp->setDiscardableAttr(name, value);
+    }
+    resultOp->setDiscardableAttr(name, value);
+  }
+  return resultOp;
 }
 
 class StablehloDynamicUpdateSliceOpPattern
