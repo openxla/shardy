@@ -55,7 +55,8 @@ namespace {
 // The factor sharding is compatible if it satisfies:
 // 1. Factors are sharded the same way across operands and results.
 // 2. Factors that need replication are unsharded.
-// 3. There is no overlap between the sharding axes across different factors.
+// 3. There is no overlap between the sharding axes across different factors,
+//    and all axes across different factors can coexist.
 //
 // Assumes factor shardings do not have overflow axes.
 AxesPerFactor getCompatibleFactorShardings(
@@ -79,7 +80,7 @@ AxesPerFactor getCompatibleFactorShardings(
       continue;
     }
 
-    if (overlaps(*compatibleSharding, seenAxisRefs)) {
+    if (!canCoexistWithoutOverlap(*compatibleSharding, seenAxisRefs)) {
       return {};
     }
 

@@ -43,9 +43,9 @@ sdy.mesh @mesh_ab = <["a"=6, "b"=2]>
 
 // CHECK-LABEL: func @dot_non_coexisting_sub_axes_when_false
 func.func @dot_non_coexisting_sub_axes_when_false(%arg0: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_ab, [{"a":(1)2}, {"b"}]>}, %arg1: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_ab, [{"b"}, {"a":(3)2}]>}) -> (tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_ab, [{"b"}, {"a":(3)2}]>}) {
-  // CHECK-NEXT: %[[DOT:.*]] = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_ab, [{"a":(1)2}, {"a":(3)2}]>]>}
-  // CHECK-NEXT: %[[R:.*]] = sdy.reshard %[[DOT]] <@mesh_ab, [{"b"}, {"a":(3)2}]>
-  // CHECK-NEXT: return %[[R]]
+  // CHECK-NOT: sdy.reshard
+  // CHECK-NEXT: %[[DOT:.*]] = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_ab, [{"b"}, {"a":(3)2}]>]>}
+  // CHECK-NEXT: return %[[DOT]]
   %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_ab, [{"b"}, {"a":(3)2}]>]>} : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
   return %0 : tensor<4x4xf32>
 }

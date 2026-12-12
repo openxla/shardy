@@ -1587,6 +1587,33 @@ module {
             /*expectNullResults=*/!hasOutShardings);
   }
 }
+
+TEST_F(UtilsTest, CanCoexistWithoutOverlap) {
+  EXPECT_TRUE(canCoexistWithoutOverlap(ArrayRef<AxisRefAttr>{},
+                                       ArrayRef<AxisRefAttr>{}));
+  EXPECT_TRUE(canCoexistWithoutOverlap(
+      ArrayRef<AxisRefAttr>{}, AxisRefVector{createSubAxis("a", 1, 2)}));
+  EXPECT_TRUE(canCoexistWithoutOverlap(AxisRefVector{createSubAxis("a", 1, 2)},
+                                       ArrayRef<AxisRefAttr>{}));
+  EXPECT_TRUE(canCoexistWithoutOverlap(
+      AxisRefVector{createSubAxis("a", 1, 2), createAxis("b")},
+      AxisRefVector{createSubAxis("a", 2, 3)}));
+  EXPECT_TRUE(canCoexistWithoutOverlap(
+      AxisRefVector{createSubAxis("a", 1, 2)},
+      AxisRefVector{createSubAxis("a", 6, 2), createAxis("b")}));
+  EXPECT_FALSE(canCoexistWithoutOverlap(
+      AxisRefVector{createAxis("b"), createSubAxis("a", 1, 2)},
+      AxisRefVector{createSubAxis("a", 3, 2)}));
+  EXPECT_FALSE(canCoexistWithoutOverlap(
+      AxisRefVector{createSubAxis("a", 1, 2)},
+      AxisRefVector{createAxis("b"), createSubAxis("a", 3, 2)}));
+  EXPECT_FALSE(
+      canCoexistWithoutOverlap(AxisRefVector{createSubAxis("a", 1, 4)},
+                               AxisRefVector{createSubAxis("a", 2, 2)}));
+  EXPECT_FALSE(canCoexistWithoutOverlap(
+      AxisRefVector{createAxis("a")},
+      AxisRefVector{createAxis("a"), createAxis("b")}));
+}
 }  // namespace
 
 }  // namespace sdy
