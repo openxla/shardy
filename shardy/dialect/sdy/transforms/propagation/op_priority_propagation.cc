@@ -19,7 +19,6 @@ limitations under the License.
 #include <cassert>
 #include <cstdint>
 #include <memory>
-#include <numeric>
 
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -89,17 +88,19 @@ bool isMemoryAnnotationCustomCallOp(Operation* op) {
   return false;
 }
 
-PropagationDirection isPassThroughOp(Operation* op, int64_t factorIndex,
+PropagationDirection isPassThroughOp(Operation* op, int64_t,
                                      bool allowMultiUse) {
+  if (!allowMultiUse && getDirectionBasedOnUses(op, /*allowMultiUse=*/false) ==
+                            PropagationDirection::NONE) {
+    return PropagationDirection::NONE;
+  }
   if (isElementwise(op) || isMemoryAnnotationCustomCallOp(op) ||
       isa<stablehlo::ReshapeOp, stablehlo::TransposeOp, DataFlowEdgeOp,
           FuncDataFlowEdgeOp>(op)) {
-    return getDirectionBasedOnUses(op, allowMultiUse);
+    return PropagationDirection::BOTH;
   }
   if (isa<stablehlo::DynamicSliceOp, stablehlo::DynamicUpdateSliceOp>(op)) {
-    return intersectionOfPropagationDirections(
-        getDirectionBasedOnUses(op, allowMultiUse),
-        PropagationDirection::FORWARD);
+    return PropagationDirection::FORWARD;
   }
   return PropagationDirection::NONE;
 }
@@ -137,9 +138,21 @@ PropagationDirection propagateAnyExceptBroadcastForward(Operation* op,
   return PropagationDirection::BOTH;
 }
 
+PropagationDirection isPassThroughOpOrPassThroughFactor(Operation* op,
+                                                        int64_t factorIndex) {
+  PropagationDirection dir = isPassThroughOpMultiUse(op, factorIndex);
+  return dir == PropagationDirection::BOTH
+             ? dir
+             : unionOfPropagationDirections(
+                   dir,
+                   onlyPassThroughFactorsBroadcastBackward(op, factorIndex));
+}
+
+// Cumulative union of per-priority direction predicates:
+// p0 <= p1 <= p2 <= p3 <= p4 (since `BroadcastInDimOp` is not pass-through).
 constexpr std::array<GetDirectionToPropagateFnPtr, 5> opPropagationSchedule = {
     isPassThroughOpSingleUse, isPassThroughOpMultiUse,
-    onlyPassThroughFactorsBroadcastBackward, propagateAnyExceptBroadcastForward,
+    isPassThroughOpOrPassThroughFactor, propagateAnyExceptBroadcastForward,
     propagateAny};
 
 // Returns the direction in which the given operation should be propagated.
@@ -148,19 +161,19 @@ constexpr std::array<GetDirectionToPropagateFnPtr, 5> opPropagationSchedule = {
 // a caller. It will return the intersection of the passed in
 // `getDirectionToPropagate` and the op based direction.
 GetDirectionToPropagateFn getOpBasedDirectionToPropagate(
-    int64_t currentPriority,
-    GetDirectionToPropagateFn getDirectionToPropagate) {
-  return [currentPriority, getDirectionToPropagate](Operation* op,
-                                                    int64_t factorIndex) {
-    PropagationDirection opBasedDirection = std::accumulate(
-        opPropagationSchedule.begin(),
-        opPropagationSchedule.begin() + currentPriority + 1,
-        PropagationDirection::NONE,
-        [&](PropagationDirection acc, GetDirectionToPropagateFnPtr dirFn) {
-          return unionOfPropagationDirections(acc, dirFn(op, factorIndex));
-        });
-    return intersectionOfPropagationDirections(
-        opBasedDirection, getDirectionToPropagate(op, factorIndex));
+    int64_t currentPriority, GetDirectionToPropagateFn getDirectionToPropagate,
+    bool useDefaultDirection) {
+  GetDirectionToPropagateFnPtr dirFn = opPropagationSchedule[currentPriority];
+  if (useDefaultDirection) return dirFn;
+  if (currentPriority + 1 == opPropagationSchedule.size()) {
+    return getDirectionToPropagate;
+  }
+  return [dirFn, getDirectionToPropagate](Operation* op, int64_t factorIndex) {
+    PropagationDirection dir = dirFn(op, factorIndex);
+    return dir == PropagationDirection::NONE
+               ? dir
+               : intersectionOfPropagationDirections(
+                     dir, getDirectionToPropagate(op, factorIndex));
   };
 }
 
@@ -186,14 +199,16 @@ LogicalResult OpPriorityPropagationPassImpl::propagate(
                                                     userMap, shardingGroupMap,
                                                     getDirectionToPropagate);
   }
+  bool useDefaultDirection = getArgument() == "sdy-op-priority-propagate" ||
+                             getArgument() == "sdy-user-priority-propagate";
   // Reset currentPriority to 0. Before running the pass. This same instance
   // could have been run earlier already (e.g. with a different user priority).
   for (int64_t currentPriority = 0;
        currentPriority < opPropagationSchedule.size(); currentPriority++) {
     if (AggressivePropagationPassImpl::propagate(
             moduleOp, symbolTable, userMap, shardingGroupMap,
-            getOpBasedDirectionToPropagate(currentPriority,
-                                           getDirectionToPropagate))
+            getOpBasedDirectionToPropagate(
+                currentPriority, getDirectionToPropagate, useDefaultDirection))
             .failed()) {
       return failure();
     }
