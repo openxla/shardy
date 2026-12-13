@@ -23,6 +23,7 @@ limitations under the License.
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/Value.h"
@@ -47,7 +48,10 @@ using LiveMemoryMap = DenseMap<StringRef, double>;
 double GetMeshTensorSize(MeshTensorType mesh_tensor_type, Operation* op) {
   RankedTensorType local_tensor_type = mesh_tensor_type.getLocalTensorType(op);
   return local_tensor_type.getNumElements() *
-         (static_cast<double>(local_tensor_type.getElementTypeBitWidth()) / 8);
+         (static_cast<double>(
+              cast<DenseElementType>(local_tensor_type.getElementType())
+                  .getDenseElementBitSize()) /
+          8);
 }
 
 // Gets the current amount of live memory on the mesh the fragment lives
