@@ -44,15 +44,16 @@ using ValueToReturnIndices = llvm::MapVector<Value, SmallVector<int64_t>>;
 void CreateReturnFragmentForMesh(StringRef mesh_name, Operation* return_op,
                                  ValueToReturnIndices& value_to_return_indices,
                                  OpBuilder& builder) {
-  // We remove any entries that require no work, in order to avoid too many
-  // checks.
-  value_to_return_indices.remove_if([](const auto& it) {
-    if (it.second.size() == 1) {
-      Value v = it.first;
-      return !isa<BlockArgument>(v);
+  // Keep the first return position on the original value when it is not a block
+  // argument (matching uniquifyReturnsWithTransferOps), and remove any entries
+  // that require no work.
+  for (auto& [value, return_indices] : value_to_return_indices) {
+    if (!isa<BlockArgument>(value) && !return_indices.empty()) {
+      return_indices.erase(return_indices.begin());
     }
-    return it.second.empty();
-  });
+  }
+  value_to_return_indices.remove_if(
+      [](const auto& it) { return it.second.empty(); });
 
   if (value_to_return_indices.empty()) {
     return;
