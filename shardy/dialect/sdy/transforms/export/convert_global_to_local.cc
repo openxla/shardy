@@ -1260,7 +1260,21 @@ class CollectivePermuteOpPattern
         << "collective-permute between meshes of different sizes is not "
            "supported.";
 
-    // Collective all AxisRef to produce an ordered list of all sharding axes.
+    int64_t inUnreducedSize =
+        getTotalAxesSize(inSharding.getUnreducedAxes(), inMesh);
+    int64_t outUnreducedSize =
+        getTotalAxesSize(outSharding.getUnreducedAxes(), outMesh);
+    if (inUnreducedSize != outUnreducedSize) {
+      return op.emitOpError("unreduced axes total size mismatch: input has ")
+             << inUnreducedSize << ", output has " << outUnreducedSize;
+    }
+    if (inUnreducedSize > 1 &&
+        inSharding.getReductionOp() != outSharding.getReductionOp()) {
+      return op.emitOpError(
+          "unreduced reduction op mismatch between input and output sharding");
+    }
+
+    // Collect all AxisRef to produce an ordered list of all sharding axes.
     SmallVector<AxisRefAttr> allAxisRefs;
     for (TensorShardingAttr sharding : {inSharding, outSharding}) {
       if (sharding) {
@@ -1277,8 +1291,8 @@ class CollectivePermuteOpPattern
     // a unique logical ID in the space defined by these sharding axes.
     auto getShardingAxes = [&](TensorShardingAttr sharding) {
       SmallVector<AxisRefAttr> axes;
-      for (DimensionShardingAttr dimSharding : sharding.getDimShardings()) {
-        for (AxisRefAttr axis : dimSharding.getAxes()) {
+      auto appendAtomicAxes = [&](ArrayRef<AxisRefAttr> axisRefs) {
+        for (AxisRefAttr axis : axisRefs) {
           for (AxisRefAttr atomic : allOrderedAxes) {
             if (axis.getName() == atomic.getName() && axis.contains(atomic)) {
               if (!llvm::is_contained(axes, atomic)) {
@@ -1287,8 +1301,15 @@ class CollectivePermuteOpPattern
             }
           }
         }
+      };
+      for (DimensionShardingAttr dimSharding : sharding.getDimShardings()) {
+        appendAtomicAxes(dimSharding.getAxes());
       }
-      // Add axes not involved in slicing.
+      // Keep unreduced axes in their own radix tier after dimension axes and
+      // before replicated axes so each output unreduced group receives a
+      // bijection of input partial sums.
+      appendAtomicAxes(sharding.getUnreducedAxes());
+      // Add remaining axes not involved in slicing or unreduced reductions.
       for (AxisRefAttr atomic : allOrderedAxes) {
         if (!llvm::is_contained(axes, atomic)) {
           axes.push_back(atomic);
