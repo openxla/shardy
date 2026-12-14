@@ -686,6 +686,62 @@ func.func @scatter_complex_mul_sharded_batch_dim(
   return %0 : tensor<4x2xcomplex<f32>>
 }
 
+// CHECK-LABEL: func @variadic_scatter_heterogeneous_types_sharded_batch_dim(
+// CHECK-SAME: %[[ARG0:.*]]: tensor<5x3xf32>,
+// CHECK-SAME: %[[ARG1:.*]]: tensor<5x3xi32>,
+// CHECK-SAME: %[[INDICES:.*]]: tensor<2x1xi32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
+// CHECK-SAME: %[[UPD0:.*]]: tensor<2x3xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
+// CHECK-SAME: %[[UPD1:.*]]: tensor<2x3xi32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>})
+func.func @variadic_scatter_heterogeneous_types_sharded_batch_dim(
+    %arg0: tensor<5x3xf32>,
+    %arg1: tensor<5x3xi32>,
+    %indices: tensor<4x1xi32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
+    %upd0: tensor<4x3xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>},
+    %upd1: tensor<4x3xi32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}]>})
+    -> (tensor<5x3xf32>, tensor<5x3xi32>) {
+  // CHECK: %[[ID0:.*]] = stablehlo.constant dense<-0.000000e+00> : tensor<f32>
+  // CHECK: %[[BCAST0:.*]] = stablehlo.broadcast_in_dim %[[ID0]], dims = [] : (tensor<f32>) -> tensor<5x3xf32>
+  // CHECK: %[[ID1:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK: %[[BCAST1:.*]] = stablehlo.broadcast_in_dim %[[ID1]], dims = [] : (tensor<i32>) -> tensor<5x3xi32>
+  // CHECK: %[[SEL0:.*]] = stablehlo.select %[[LEADER:.*]], %[[ARG0]], %[[BCAST0]] : tensor<i1>, tensor<5x3xf32>
+  // CHECK: %[[SEL1:.*]] = stablehlo.select %[[LEADER]], %[[ARG1]], %[[BCAST1]] : tensor<i1>, tensor<5x3xi32>
+  // CHECK: %[[SCATTER:.*]]:2 = "stablehlo.scatter"(%[[SEL0]], %[[SEL1]], %[[INDICES]], %[[UPD0]], %[[UPD1]])
+  // CHECK: %[[AR0:.*]] = "stablehlo.all_reduce"(%[[SCATTER]]#0) <{
+  // CHECK-SAME:   replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @mesh_2_4, axes = [#stablehlo.axis_ref<name = "x">]>,
+  // CHECK-SAME:   use_global_device_ids
+  // CHECK-SAME: }> ({
+  // CHECK-NEXT: ^bb0(%[[L0:.*]]: tensor<f32>, %[[R0:.*]]: tensor<f32>):
+  // CHECK-NEXT:   %[[ADD0:.*]] = stablehlo.add %[[L0]], %[[R0]] : tensor<f32>
+  // CHECK-NEXT:   stablehlo.return %[[ADD0]] : tensor<f32>
+  // CHECK-NEXT: }) : (tensor<5x3xf32>) -> tensor<5x3xf32>
+  // CHECK: %[[AR1:.*]] = "stablehlo.all_reduce"(%[[SCATTER]]#1) <{
+  // CHECK-SAME:   replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @mesh_2_4, axes = [#stablehlo.axis_ref<name = "x">]>,
+  // CHECK-SAME:   use_global_device_ids
+  // CHECK-SAME: }> ({
+  // CHECK-NEXT: ^bb0(%[[L1:.*]]: tensor<i32>, %[[R1:.*]]: tensor<i32>):
+  // CHECK-NEXT:   %[[ADD1:.*]] = stablehlo.add %[[L1]], %[[R1]] : tensor<i32>
+  // CHECK-NEXT:   stablehlo.return %[[ADD1]] : tensor<i32>
+  // CHECK-NEXT: }) : (tensor<5x3xi32>) -> tensor<5x3xi32>
+  // CHECK-NEXT: return %[[AR0]], %[[AR1]] : tensor<5x3xf32>, tensor<5x3xi32>
+  %0:2 = "stablehlo.scatter"(%arg0, %arg1, %indices, %upd0, %upd1) ({
+  ^bb0(%lhs0: tensor<f32>, %lhs1: tensor<i32>, %rhs0: tensor<f32>, %rhs1: tensor<i32>):
+    %sum0 = stablehlo.add %lhs0, %rhs0 : tensor<f32>
+    %sum1 = stablehlo.add %lhs1, %rhs1 : tensor<i32>
+    stablehlo.return %sum0, %sum1 : tensor<f32>, tensor<i32>
+  }) {
+    scatter_dimension_numbers = #stablehlo.scatter<
+      update_window_dims = [1],
+      inserted_window_dims = [0],
+      scatter_dims_to_operand_dims = [0],
+      index_vector_dim = 1>,
+    sdy.sharding = #sdy.sharding_per_value<[
+      #sdy.sharding<@mesh_2_4, [{}, {}]>,
+      #sdy.sharding<@mesh_2_4, [{}, {}]>]>
+  } : (tensor<5x3xf32>, tensor<5x3xi32>, tensor<4x1xi32>, tensor<4x3xf32>, tensor<4x3xi32>)
+      -> (tensor<5x3xf32>, tensor<5x3xi32>)
+  return %0#0, %0#1 : tensor<5x3xf32>, tensor<5x3xi32>
+}
+
 // -----
 
 sdy.mesh @empty = <[]>
