@@ -58,6 +58,7 @@ symlink_inputs(
 py_library(
     name = "mlir",
     imports = [".."],
+    type_checking = False,
     deps = [
         ":mlir_libs",
         "//third_party/py/mlir/_mlir_libs:_mlir",
