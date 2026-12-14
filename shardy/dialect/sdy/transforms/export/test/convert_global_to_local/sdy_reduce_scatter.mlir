@@ -134,3 +134,31 @@ func.func @reduce_scatter_min(%arg0: tensor<8x8xf32> {sdy.sharding = #sdy.shardi
   // CHECK: return %[[RES]] : tensor<2x4xf32>
   return %0 : tensor<8x8xf32>
 }
+
+// CHECK-LABEL: func @three_dim_with_non_scattered_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<6x5x28xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {}, {}]>})
+// CHECK-SAME: -> (tensor<3x5x7xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {"y"}]>})
+func.func @three_dim_with_non_scattered_dim(
+    %arg0: tensor<6x5x28xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {}, {}]>})
+    -> (tensor<6x5x28xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{"x"}, {}, {"y"}]>}) {
+  // AR-DS: %[[ALL_REDUCE:.*]] = "stablehlo.all_reduce"(%[[ARG0]])
+  // AR-DS: %[[RESULT:.*]] = stablehlo.dynamic_slice %[[ALL_REDUCE]], %{{.*}}, %{{.*}}, %{{.*}}, sizes = [3, 5, 7] : (tensor<6x5x28xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<3x5x7xf32>
+  // COMBINED-NEXT: %[[RESHAPE0:.*]] = stablehlo.reshape %[[ARG0]] : (tensor<6x5x28xf32>) -> tensor<2x3x5x4x7xf32>
+  // COMBINED-NEXT: %[[TRANSPOSE:.*]] = stablehlo.transpose %[[RESHAPE0]], dims = [0, 3, 1, 2, 4] : (tensor<2x3x5x4x7xf32>) -> tensor<2x4x3x5x7xf32>
+  // COMBINED-NEXT: %[[RESHAPE1:.*]] = stablehlo.reshape %[[TRANSPOSE]] : (tensor<2x4x3x5x7xf32>) -> tensor<8x3x5x7xf32>
+  // COMBINED-NEXT: %[[RS:.*]] = "stablehlo.reduce_scatter"(%[[RESHAPE1]]) <{
+  // COMBINED-SAME:   channel_handle = #stablehlo.channel_handle<handle = 6, type = 1>,
+  // COMBINED-V1-SAME{LITERAL}: replica_groups = dense<[[0, 1, 2, 3, 4, 5, 6, 7]]>
+  // COMBINED-V3-SAME: replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @mesh_2_4, axes = [#stablehlo.axis_ref<name = "x">, #stablehlo.axis_ref<name = "y">]>
+  // COMBINED-SAME:   scatter_dimension = 0 : i64,
+  // COMBINED-SAME:   use_global_device_ids
+  // COMBINED-SAME: }> ({
+  // COMBINED-NEXT: ^bb0(%[[RED_ARG1:.*]]: tensor<f32>, %[[RED_ARG2:.*]]: tensor<f32>):
+  // COMBINED-NEXT:   %[[SUM:.*]] = stablehlo.add %[[RED_ARG1]], %[[RED_ARG2]] : tensor<f32>
+  // COMBINED-NEXT:   stablehlo.return %[[SUM]] : tensor<f32>
+  // COMBINED-NEXT: }) : (tensor<8x3x5x7xf32>) -> tensor<1x3x5x7xf32>
+  // COMBINED-NEXT: %[[RESULT:.*]] = stablehlo.reshape %[[RS]] : (tensor<1x3x5x7xf32>) -> tensor<3x5x7xf32>
+  %0 = sdy.reduce_scatter [{"x"}, {}, {"y"}] %arg0 out_sharding=<@mesh_2_4, [{"x"}, {}, {"y"}]> : tensor<6x5x28xf32>
+  // CHECK: return %[[RESULT]] : tensor<3x5x7xf32>
+  return %0 : tensor<6x5x28xf32>
+}

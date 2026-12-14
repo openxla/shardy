@@ -1657,16 +1657,19 @@ class ReduceScatterOpPattern : public OpConversionPattern<ReduceScatterOp> {
     // splitShape.
     SmallVector<int64_t> factorDimIndices;
     for (int64_t i = 0; i < rank; ++i) {
+      if (inputShape[i] == ShapedType::kDynamic) {
+        return op.emitOpError("dynamic shape not supported");
+      }
       auto* it = llvm::find(scatteredDims, i);
       if (it == scatteredDims.end()) {
         splitShape.push_back(inputShape[i]);
+        continue;
       }
       int64_t factor =
           scatteredFactors[std::distance(scatteredDims.begin(), it)];
       factorDimIndices.push_back(splitShape.size());
       splitShape.push_back(factor);
-      if (inputShape[i] == ShapedType::kDynamic ||
-          inputShape[i] % factor != 0) {
+      if (inputShape[i] % factor != 0) {
         return op.emitOpError("dimension not divisible by scattering factor");
       }
       splitShape.push_back(inputShape[i] / factor);
