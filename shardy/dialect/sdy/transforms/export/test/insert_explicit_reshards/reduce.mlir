@@ -322,3 +322,29 @@ func.func @reduce_multi_result_subset_unreduced_with_kept_reduction_axis(
   }
   return %0#0, %0#1 : tensor<8xf32>, tensor<8xf32>
 }
+
+// CHECK-LABEL: func @reduce_max_scalar_with_mismatched_unreduced_sum
+func.func @reduce_max_scalar_with_mismatched_unreduced_sum(%arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [{"y"}, {"x"}], unreduced={"z"}>}) -> (tensor<f32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [], unreduced={"z"}>}) {
+  // CHECK:      %[[REDUCE:.*]] = stablehlo.reduce(%arg0 init: %cst) applies stablehlo.maximum across dimensions = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [], unreduced={"z"}>]>} : (tensor<8x16xf32>, tensor<f32>) -> tensor<f32>
+  // CHECK-NEXT: %[[AR:.*]] = sdy.all_reduce max {"x", "y"} %[[REDUCE]] out_sharding=<@mesh_xyz, [], unreduced={"z"}> : tensor<f32>
+  // CHECK-NEXT: return %[[AR]] : tensor<f32>
+  %0 = stablehlo.constant dense<0xFF800000> : tensor<f32>
+  %1 = stablehlo.reduce(%arg0 init: %0) applies stablehlo.maximum across dimensions = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [], unreduced={"z"}>]>} : (tensor<8x16xf32>, tensor<f32>) -> tensor<f32>
+  return %1 : tensor<f32>
+}
+
+// CHECK-LABEL: func @reduce_max_scalar_with_matching_unreduced_max
+func.func @reduce_max_scalar_with_matching_unreduced_max(%arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [{"y"}, {"x"}], unreduced=max{"z"}>}) -> (tensor<f32> {sdy.sharding = #sdy.sharding<@mesh_xyz, [], unreduced=max{"z"}>}) {
+  // UNREDUCED:            %[[REDUCE:.*]] = stablehlo.reduce(%arg0 init: %cst) applies stablehlo.maximum across dimensions = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [], unreduced=max{"x", "y", "z"}>]>} : (tensor<8x16xf32>, tensor<f32>) -> tensor<f32>
+  // UNREDUCED-SDY-NEXT:   %[[AR_X:.*]] = sdy.all_reduce max {"x"} %[[REDUCE]] out_sharding=<@mesh_xyz, [], unreduced=max{"y", "z"}> : tensor<f32>
+  // UNREDUCED-SDY-NEXT:   %[[AR_Y:.*]] = sdy.all_reduce max {"y"} %[[AR_X]] out_sharding=<@mesh_xyz, [], unreduced=max{"z"}> : tensor<f32>
+  // UNREDUCED-SDY-NEXT:   return %[[AR_Y]] : tensor<f32>
+  // UNREDUCED-GSPMD-NEXT: %[[AR:.*]] = sdy.all_reduce max {"x", "y"} %[[REDUCE]] out_sharding=<@mesh_xyz, [], unreduced=max{"z"}> : tensor<f32>
+  // UNREDUCED-GSPMD-NEXT: return %[[AR]] : tensor<f32>
+  // NOUNREDUCED:          %[[REDUCE:.*]] = stablehlo.reduce(%arg0 init: %cst) applies stablehlo.maximum across dimensions = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [], unreduced=max{"z"}>]>} : (tensor<8x16xf32>, tensor<f32>) -> tensor<f32>
+  // NOUNREDUCED-NEXT:     %[[AR:.*]] = sdy.all_reduce max {"x", "y"} %[[REDUCE]] out_sharding=<@mesh_xyz, [], unreduced=max{"z"}> : tensor<f32>
+  // NOUNREDUCED-NEXT:     return %[[AR]] : tensor<f32>
+  %0 = stablehlo.constant dense<0xFF800000> : tensor<f32>
+  %1 = stablehlo.reduce(%arg0 init: %0) applies stablehlo.maximum across dimensions = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xyz, [], unreduced=max{"z"}>]>} : (tensor<8x16xf32>, tensor<f32>) -> tensor<f32>
+  return %1 : tensor<f32>
+}

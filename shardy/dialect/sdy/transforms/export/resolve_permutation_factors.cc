@@ -6175,66 +6175,56 @@ void resolvePermutationFactorsViaReplication(Operation* op,
   }
 
   SmallVector<AllReduceOp> survivingAllReduces;
-  if (!removedReductionAxes.empty() && !outShardings.empty() &&
-      outShardings[0]) {
-    TensorShardingAttr oldOutSharding = outShardings[0];
-    ArrayRef<AxisRefAttr> oldUnreduced = oldOutSharding.getUnreducedAxes();
-    if (!oldUnreduced.empty()) {
-      SmallVector<AxisRefAttr> newUnreduced;
-      for (AxisRefAttr axis : oldUnreduced) {
-        SmallVector<AxisRefAttr> curAxes = {axis};
-        for (AxisRefAttr removed : removedReductionAxes) {
-          SmallVector<AxisRefAttr> nextAxes;
-          for (AxisRefAttr cur : curAxes) {
-            if (!cur.overlaps(removed)) {
-              nextAxes.push_back(cur);
-              continue;
-            }
-            if (auto prefix = cur.getPrefixWithoutOverlap(removed)) {
-              nextAxes.push_back(*prefix);
-            }
-            if (auto suffix =
-                    cur.getSuffixWithoutOverlap(removed, meshOp.getMesh())) {
-              nextAxes.push_back(*suffix);
-            }
-          }
-          curAxes = std::move(nextAxes);
-        }
-        llvm::append_range(newUnreduced, curAxes);
-      }
-      if (newUnreduced != oldUnreduced) {
-        // Remove the replicated reduction axes from the op's result unreduced
-        // sharding annotation and update/remove reachable downstream
-        // sdy.all_reduce users before inserting explicit reshards.
-        SDY_CHECK(oldOutSharding.getReductionOp() == ReductionOp::SUM);
+  if (!removedReductionAxes.empty() && op->getNumResults() > 0) {
+    MeshAttr mesh = meshOp.getMesh();
+    TensorShardingAttr oldOutSharding =
+        outShardings.empty() ? TensorShardingAttr() : outShardings[0];
+    ArrayRef<AxisRefAttr> oldUnreduced = getUnreducedAxes(oldOutSharding);
+    bool updatedMarkedUnreduced = false;
+    if (!oldUnreduced.empty() &&
+        oldOutSharding.getReductionOp() == ReductionOp::SUM) {
+      SmallVector<AxisRefAttr> newUnreduced =
+          getAxisSetDiff(oldUnreduced, removedReductionAxes, mesh);
+      if (ArrayRef<AxisRefAttr>(newUnreduced) != oldUnreduced) {
+        updatedMarkedUnreduced = true;
         outShardings[0] = oldOutSharding.replaceUnreducedAxes(newUnreduced);
         sdy::setShardings(op, outShardings[0]);
         projection.getMutableResult(0).unreducedAxes = newUnreduced;
-        MeshAttr mesh = meshOp.getMesh();
-        for (SmallVector<Operation*> worklist(op->getResult(0).getUsers());
-             !worklist.empty();) {
-          if (auto allReduceOp = dyn_cast<AllReduceOp>(worklist.pop_back_val());
-              allReduceOp &&
-              getAxisSetDiff(allReduceOp.getReductionAxes(), oldUnreduced, mesh)
-                  .empty()) {
-            llvm::append_range(worklist, allReduceOp->getUsers());
-            SmallVector<AxisRefAttr> stepAxes = getAxisSetDiff(
-                allReduceOp.getReductionAxes(), removedReductionAxes, mesh);
-            if (stepAxes.empty()) {
-              allReduceOp.replaceAllUsesWith(allReduceOp.getTensor());
-              allReduceOp->dropAllReferences();
-              state.opsToErase.push_back(allReduceOp);
-            } else {
-              allReduceOp.setReductionAxesAttr(
-                  AxisRefListAttr::get(op->getContext(), stepAxes));
-              allReduceOp.setOutShardingAttr(
-                  allReduceOp.getOutSharding().replaceUnreducedAxes(
-                      getAxisSetDiff(getUnreducedAxes(allReduceOp),
-                                     removedReductionAxes, mesh)));
-              survivingAllReduces.push_back(allReduceOp);
-            }
-          }
+      }
+    }
+    // Strip replicated reduction axes from downstream SUM sdy.all_reduce users
+    // (walking chains when tracked in oldUnreduced, or direct users otherwise).
+    for (SmallVector<Operation*> worklist(op->getResult(0).getUsers());
+         !worklist.empty();) {
+      auto allReduceOp = dyn_cast<AllReduceOp>(worklist.pop_back_val());
+      if (!allReduceOp || allReduceOp.getReductionOp() != ReductionOp::SUM) {
+        continue;
+      }
+      SmallVector<AxisRefAttr> stepAxes = getAxisSetDiff(
+          allReduceOp.getReductionAxes(), removedReductionAxes, mesh);
+      if (updatedMarkedUnreduced) {
+        if (!getAxisSetDiff(allReduceOp.getReductionAxes(), oldUnreduced, mesh)
+                 .empty()) {
+          continue;
         }
+        llvm::append_range(worklist, allReduceOp->getUsers());
+      } else if (ArrayRef<AxisRefAttr>(stepAxes) ==
+                 allReduceOp.getReductionAxes()) {
+        continue;
+      }
+      if (stepAxes.empty()) {
+        allReduceOp.replaceAllUsesWith(allReduceOp.getTensor());
+        allReduceOp->dropAllReferences();
+        state.opsToErase.push_back(allReduceOp);
+      } else {
+        allReduceOp.setReductionAxesAttr(
+            AxisRefListAttr::get(op->getContext(), stepAxes));
+        if (updatedMarkedUnreduced) {
+          allReduceOp.setOutShardingAttr(
+              allReduceOp.getOutSharding().replaceUnreducedAxes(getAxisSetDiff(
+                  getUnreducedAxes(allReduceOp), removedReductionAxes, mesh)));
+        }
+        survivingAllReduces.push_back(allReduceOp);
       }
     }
   }

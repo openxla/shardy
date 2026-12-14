@@ -531,3 +531,30 @@ func.func @dot_general_foreign_unreduced_operand_preserves_contracting_unreduced
       : (tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<8x8xf32>
   return %0 : tensor<8x8xf32>
 }
+
+// CHECK-LABEL: func @gather_reduction_preserves_mismatched_unreduced_max_until_return
+func.func @gather_reduction_preserves_mismatched_unreduced_max_until_return(
+    %arg0: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}], unreduced=max{"y"}>},
+    %arg1: tensor<2x1xi32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
+    -> (tensor<2x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
+  // CHECK-NEXT: %[[GATHER:.*]] = "stablehlo.gather"(%arg0, %arg1)
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced=max{"y"}>]>
+  // CHECK-NEXT: %[[AR_X:.*]] = sdy.all_reduce {"x"} %[[GATHER]] out_sharding=<@mesh, [{}, {}], unreduced=max{"y"}> : tensor<2x4xf32>
+  // CHECK-NEXT: %[[AR_Y:.*]] = sdy.all_reduce max {"y"} %[[AR_X]] out_sharding=<@mesh, [{}, {}]> : tensor<2x4xf32>
+  // CHECK-NEXT: return %[[AR_Y]] : tensor<2x4xf32>
+  %0 = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced=max{"y"}>]>} : (tensor<8x4xf32>, tensor<2x1xi32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
+
+// CHECK-LABEL: func @gather_reduction_preserves_mismatched_unreduced_sub_axis
+func.func @gather_reduction_preserves_mismatched_unreduced_sub_axis(
+    %arg0: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x":(2)2}, {}], unreduced=max{"x":(1)2}>},
+    %arg1: tensor<2x1xi32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
+    -> (tensor<2x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced=max{"x":(1)2}>}) {
+  // CHECK-NEXT: %[[GATHER:.*]] = "stablehlo.gather"(%arg0, %arg1)
+  // CHECK-SAME: sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced=max{"x":(1)2}>]>
+  // CHECK-NEXT: %[[AR:.*]] = sdy.all_reduce {"x":(2)2} %[[GATHER]] out_sharding=<@mesh, [{}, {}], unreduced=max{"x":(1)2}> : tensor<2x4xf32>
+  // CHECK-NEXT: return %[[AR]] : tensor<2x4xf32>
+  %0 = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced=max{"x":(1)2}>]>} : (tensor<8x4xf32>, tensor<2x1xi32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}

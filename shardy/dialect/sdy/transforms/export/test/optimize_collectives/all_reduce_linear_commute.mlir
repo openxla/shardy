@@ -335,3 +335,31 @@ func.func @both_all_reduces_with_matching_non_sdy_attr_not_folded(
   %2 = stablehlo.maximum %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : tensor<8x16xbf16>
   return %2 : tensor<8x16xbf16>
 }
+
+// CHECK-LABEL: func @add_of_two_all_reduces_with_mismatched_unreduced_max_not_folded
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{}, {}], unreduced=max{"y"}> : tensor<8x16xf32>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{}, {}], unreduced=max{"y"}> : tensor<8x16xf32>
+// CHECK-NEXT:  %[[ADD:.*]] = stablehlo.add %[[AR0]], %[[AR1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced=max{"y"}>]>} : tensor<8x16xf32>
+// CHECK-NEXT:  return %[[ADD]] : tensor<8x16xf32>
+func.func @add_of_two_all_reduces_with_mismatched_unreduced_max_not_folded(
+    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced=max{"y"}>},
+    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced=max{"y"}>}) -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced=max{"y"}>}) {
+  %0 = sdy.all_reduce {"x"} %arg0 out_sharding=<@mesh, [{}, {}], unreduced=max{"y"}> : tensor<8x16xf32>
+  %1 = sdy.all_reduce {"x"} %arg1 out_sharding=<@mesh, [{}, {}], unreduced=max{"y"}> : tensor<8x16xf32>
+  %2 = stablehlo.add %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced=max{"y"}>]>} : tensor<8x16xf32>
+  return %2 : tensor<8x16xf32>
+}
+
+// CHECK-LABEL: func @max_of_two_max_all_reduces_with_mismatched_unreduced_sum_not_folded
+// CHECK-NEXT:  %[[AR0:.*]] = sdy.all_reduce max {"x"} %arg0 out_sharding=<@mesh, [{}, {}], unreduced={"y"}> : tensor<8x16xf32>
+// CHECK-NEXT:  %[[AR1:.*]] = sdy.all_reduce max {"x"} %arg1 out_sharding=<@mesh, [{}, {}], unreduced={"y"}> : tensor<8x16xf32>
+// CHECK-NEXT:  %[[MAX:.*]] = stablehlo.maximum %[[AR0]], %[[AR1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced={"y"}>]>} : tensor<8x16xf32>
+// CHECK-NEXT:  return %[[MAX]] : tensor<8x16xf32>
+func.func @max_of_two_max_all_reduces_with_mismatched_unreduced_sum_not_folded(
+    %arg0: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced={"y"}>},
+    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced={"y"}>}) -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced={"y"}>}) {
+  %0 = sdy.all_reduce max {"x"} %arg0 out_sharding=<@mesh, [{}, {}], unreduced={"y"}> : tensor<8x16xf32>
+  %1 = sdy.all_reduce max {"x"} %arg1 out_sharding=<@mesh, [{}, {}], unreduced={"y"}> : tensor<8x16xf32>
+  %2 = stablehlo.maximum %0, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced={"y"}>]>} : tensor<8x16xf32>
+  return %2 : tensor<8x16xf32>
+}

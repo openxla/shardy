@@ -1052,6 +1052,14 @@ void insertAllReducesForReductionFactors(
       continue;
     }
 
+    // A TensorShardingAttr stores a single ReductionOp for all unreduced axes.
+    // If `result` already carries unreduced axes with a different op, keep its
+    // sharding (and a single all-reduce) and preserve its op on step outputs.
+    const bool canMarkPartialResultWithUnreducedAxes =
+        markPartialResultWithUnreducedAxes &&
+        (resultUnreducedAxes.empty() ||
+         resultSharding.getReductionOp() == redOp);
+
     SmallVector<AxisRefAttr> unreducedAxes = allReduceAxes;
     llvm::append_range(unreducedAxes, resultUnreducedAxes);
     sortAndMergeAxes(unreducedAxes, mesh);
@@ -1060,7 +1068,7 @@ void insertAllReducesForReductionFactors(
     // When Shardy generates device code, split sub-mesh local-scalar reductions
     // per factor (minor-to-major) to run over smaller orthogonal subgroups.
     AxesPerFactor allReduceAxesPerFactor;
-    if (onFullVersion && markPartialResultWithUnreducedAxes &&
+    if (onFullVersion && canMarkPartialResultWithUnreducedAxes &&
         shardyGeneratesDeviceCode &&
         AxisListRef(allReduceAxes).getShardingSize(mesh) <
             mesh.getTotalSize()) {
@@ -1075,7 +1083,7 @@ void insertAllReducesForReductionFactors(
       }
     }
 
-    if (markPartialResultWithUnreducedAxes) {
+    if (canMarkPartialResultWithUnreducedAxes) {
       setSharding(result,
                   resultSharding.replaceUnreducedAxes(unreducedAxes, redOp));
     }
@@ -1089,14 +1097,11 @@ void insertAllReducesForReductionFactors(
     SmallVector<AxisRefAttr> curUnreducedAxes = unreducedAxes;
     for (const auto& stepAxes : reductionSteps) {
       curUnreducedAxes = getAxisSetDiff(curUnreducedAxes, stepAxes, mesh);
-      TensorShardingAttr stepOutSharding =
-          curUnreducedAxes.empty()
-              ? TensorShardingAttr::get(rewriter.getContext(),
-                                        resultSharding.getMeshOrRef(),
-                                        resultSharding.getDimShardings(),
-                                        resultSharding.getReplicatedAxes(),
-                                        /*unreducedAxes=*/{})
-              : resultSharding.replaceUnreducedAxes(curUnreducedAxes, redOp);
+      TensorShardingAttr stepOutSharding = resultSharding.replaceUnreducedAxes(
+          curUnreducedAxes,
+          !curUnreducedAxes.empty() && resultUnreducedAxes.empty()
+              ? std::optional<ReductionOp>(redOp)
+              : std::nullopt);
       auto allReduceOp =
           AllReduceOp::create(rewriter, result.getLoc(), curValue, stepAxes,
                               redOp, stepOutSharding);

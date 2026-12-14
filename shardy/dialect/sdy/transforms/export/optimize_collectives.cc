@@ -150,14 +150,19 @@ class BinaryOpOfAllReducePattern : public OpRewritePattern<BinaryOpTy> {
       return failure();
     }
 
-    if (getSharding(lhsTensor) != getSharding(rhsTensor)) {
+    TensorShardingAttr inSharding = getSharding(lhsTensor);
+    // Keep unmarked partial reductions attached to their direct sdy.all_reduce
+    // user when operands carry unreduced axes with a different reduction op.
+    if (inSharding != getSharding(rhsTensor) ||
+        (inSharding && !inSharding.getUnreducedAxes().empty() &&
+         inSharding.getReductionOp() != kReductionOp)) {
       return failure();
     }
 
     auto newBinaryOp = BinaryOpTy::create(
         rewriter, binaryOp.getLoc(), lhsTensor, rhsTensor);
 
-    if (TensorShardingAttr inSharding = getSharding(lhsTensor)) {
+    if (inSharding) {
       setSharding(newBinaryOp.getResult(), inSharding);
     }
 
