@@ -604,9 +604,7 @@ class PartitioningOpInterfacePattern
 
 class FuncOpSignaturePattern : public OpConversionPattern<func::FuncOp> {
  public:
-  FuncOpSignaturePattern(TypeConverter& converter, MLIRContext* ctx,
-                         PaddingCache& cache)
-      : OpConversionPattern<func::FuncOp>(converter, ctx), cache(cache) {}
+  using OpConversionPattern::OpConversionPattern;
 
   LogicalResult matchAndRewrite(
       func::FuncOp op, OpAdaptor adaptor,
@@ -639,9 +637,7 @@ class FuncOpSignaturePattern : public OpConversionPattern<func::FuncOp> {
     }
 
     TypeConverter::SignatureConversion signature(op.getNumArguments());
-    SmallVector<Type> origTypes;
     for (auto [index, arg] : llvm::enumerate(op.getArguments())) {
-      origTypes.push_back(arg.getType());
       signature.addInputs(index, converter->convertArgType(arg));
     }
     SmallVector<Type> newResultTypes;
@@ -658,17 +654,12 @@ class FuncOpSignaturePattern : public OpConversionPattern<func::FuncOp> {
       return failure();
     }
 
-    for (auto [index, arg] : llvm::enumerate(op.getArguments())) {
-      if (arg.getType() != origTypes[index]) {
-        cache.setPadding(arg, kDefaultPaddingValueKind);
-      }
-    }
-
+    // Leave private args out of `PaddingCache`: callers do not enforce
+    // zero-padding before `func.call`, so callees mask padded lanes lazily.
+    // TODO(b/479832972): Revisit call-site enforcement if redundant callee
+    // masking shows up in practice.
     return success();
   }
-
- private:
-  PaddingCache& cache;
 };
 
 // Returns the dimension indices of `op` that are gathered across devices and
@@ -2096,11 +2087,9 @@ struct PadForDivisibilityPass
     });
 
     RewritePatternSet patterns(&getContext());
-    patterns.add<FuncOpSignaturePattern>(typeConverter, &getContext(),
-                                         paddingCache);
-    patterns.add<GenericOpPattern, PartitioningOpInterfacePattern,
-                 StablehloGatherOpPattern, StablehloReshapeOpPattern>(
-        typeConverter, &getContext());
+    patterns.add<FuncOpSignaturePattern, GenericOpPattern,
+                 PartitioningOpInterfacePattern, StablehloGatherOpPattern,
+                 StablehloReshapeOpPattern>(typeConverter, &getContext());
     patterns.add<StablehloScatterOpPattern>(typeConverter, &getContext());
     patterns.add<StablehloSliceOpPattern, StablehloPadOpPattern>(
         typeConverter, &getContext(), paddingCache);
