@@ -98,10 +98,6 @@ void SdyDialect::initialize() {
 #define GET_ATTRDEF_LIST
 #include "shardy/dialect/sdy/ir/attrs.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "shardy/dialect/sdy/ir/ops.cc.inc"
-      >();
   registerStablehloExtensions(getContext());
   detail::addBytecodeInterface(this);
 }
