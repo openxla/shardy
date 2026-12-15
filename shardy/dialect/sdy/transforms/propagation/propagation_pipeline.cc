@@ -118,6 +118,10 @@ struct PropagationOptionsOptions
       *this, "dedup-functions-fully",
       llvm::cl::desc("Whether to dedup functions fully."),
       llvm::cl::init(false)};
+  Option<bool> updateNonDivisibleInputOutputShardings{
+      *this, "update-non-divisible-input-output-shardings",
+      llvm::cl::desc("Update axes with non-divisible input/output shardings."),
+      llvm::cl::init(true)};
 };
 
 }  // namespace
@@ -130,6 +134,8 @@ void registerPropagationPipeline() {
       [](OpPassManager& pm, const PropagationOptionsOptions& options) {
         PropagationOptions propOptions;
         propOptions.dedupFunctionsFully = options.dedupFunctionsFully;
+        propOptions.updateNonDivisibleInputOutputShardings =
+            options.updateNonDivisibleInputOutputShardings;
         propOptions.inlineMeshes = false;
 
         return addPropagationPipeline(pm, propOptions);
