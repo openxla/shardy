@@ -18,14 +18,14 @@ introducing TransferOps when necessary.
 #### Options
 
 ```
--constraints : A list of constraint, each enforcing that an input and output should be assigned to the same mesh.
+-constraints : A list of constraints, each enforcing that an input and output should be assigned to the same mesh.
 ```
 
 ### `-mpmd-generate-sdy-meshes-from-topology`
 
 _Generates shardy meshes based on the MPMD topology._
 
-This pass generates removes any existing shardy mesh ops and replaces them
+This pass removes any existing shardy mesh ops and replaces them
 with ops based on the MPMD topology. It also updates tensor shardings to
 refer to the new mesh ops.
 
@@ -81,7 +81,7 @@ we should not run `populate-src-set` after this pass.
 Where a well-defined use-set of a value includes all the meshes the value is
 (transitively) assigned to, via mpmd.assign ops and no other mesh. A
 well-defined src-set includes all the meshes where the tensor is allowed to
-live and no other mesh..
+live and no other mesh.
 
 Although this only runs on entry point functions, we make this a module op
 pass because this requires all passes on existing functions to complete
@@ -93,7 +93,7 @@ point functions.
 
 ```
 -verbose-logging : Whether to enable verbose logging
--constraints     : A list of constraint, each enforcing that an input and output should be assigned to the same mesh.
+-constraints     : A list of constraints, each enforcing that an input and output should be assigned to the same mesh.
 ```
 
 ### `-mpmd-infer-mesh-convert-reduce-ops`
@@ -105,20 +105,28 @@ chains of these reduce ops.
 
 In symbols:
 
-x = add(w0, w1) {mpmd.reduce = #mpmd.reduce<add>}
-y = add(x, w2) {mpmd.reduce = #mpmd.reduce<add>}
+```mlir
+x = add(w0, w1) {mpmd.reduce = #mpmd.reduction<add>}
+y = add(x, w2) {mpmd.reduce = #mpmd.reduction<add>}
   ~~>
-r = mpmd.reduce<add>(w0,w1,w2)
+r = mpmd.reduce<add>(w0, w1, w2)
+```
 
 #### Options
 
 ```
--infer-cross-mesh-reductions : Whether to infer cross-mesh reductions. Will be enabled by default once stable.
+-infer-cross-mesh-reductions : Whether to infer cross-mesh reductions.
 ```
 
 ### `-mpmd-infer-mesh-finalize`
 
-_Applies final clean up after patterns mesh inference._
+_Applies final cleanup after mesh inference._
+
+Eliminates remaining temporary `mpmd.assign`, `mpmd.unassign`,
+`mpmd.broadcast`, and `mpmd.reduce` ops (replacing cross-mesh pairs with
+transfers or chained transfers when `infer-transfers` is enabled) and
+verifies that all function inputs, outputs, and ops have valid mesh
+assignments.
 
 #### Options
 
@@ -135,11 +143,13 @@ with the src_set info.
 
 Pre-condition: for func args to have src_sets, the use_set must be populated.
 
-Initialization: the src_set of an UnassignOp is set to the mesh that it
-assigns to. The src_set of a func arg is set to its use_set.
+Initialization: the `src_set` of an `UnassignOp` is initialized to the
+source mesh that it unassigns from (plus destination meshes of any direct
+`TransferOp` users of that mesh tensor). The `src_set` of a func arg is
+initialized to its `use_set`.
 
-Propagation: src_sets propagate forwards from operands to the op itself,
-taking the intersection of operands. See `PropagateSrcSet` for details.
+Propagation: `src_set`s propagate forwards from operands to the op itself by
+taking the intersection of operand `src_set`s.
 
 ### `-mpmd-infer-mesh-populate-use-set`
 
@@ -168,9 +178,6 @@ the analyses are no longer needed after this.
 Pre-condition: every op has a use_set, i.e. analysis is complete.
 Pre-condition: every argument of a non-entry point function is used at least
 by one non-terminator op.
-
-TODO: jupvfranco - consider renaming this pass given that it doesn't depend
-on the analysis so much anymore.
 
 #### Options
 
@@ -264,7 +271,7 @@ assignments. This includes:
 
 ### `-mpmd-map-input-output-to-mesh`
 
-_Assigns meshes to function inputs and output._
+_Assigns meshes to function inputs and outputs._
 
 Creates a pass that maps function inputs/outputs to meshes given a
 user-defined mesh assignment.
@@ -284,8 +291,8 @@ is a valid mesh in the topology.
 #### Options
 
 ```
--input-assignment  : Mapping between function input indices and assigned mesh names.E.g., '0@m0,1@m1' defines that input with index 0 will be assigned to mesh m0 and input with index 1 will be assigned to mesh m1.
--output-assignment : Mapping between function output indices and assigned mesh names.E.g., '0@m0,1@m1' defines that output with index 0 will be assigned to mesh m0 and output with index 1 will be assigned to mesh m1.
+-input-assignment  : Mapping between function input indices and assigned mesh names. E.g., '0@m0,1@m1' defines that input with index 0 will be assigned to mesh m0 and input with index 1 will be assigned to mesh m1.
+-output-assignment : Mapping between function output indices and assigned mesh names. E.g., '0@m0,1@m1' defines that output with index 0 will be assigned to mesh m0 and output with index 1 will be assigned to mesh m1.
 ```
 
 ### `-mpmd-map-named-ops-to-mpmd-ops`

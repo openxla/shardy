@@ -47,11 +47,12 @@ class Mpmd_Op<string mnemonic, list<Trait> traits = []> :
 //===----------------------------------------------------------------------===//
 
 def ReturnOp : Mpmd_Op<"return", [Pure, Terminator]> {
-  let summary = [{
-    The `mpmd.return` operation terminates the regions attached to mpmd
-    region-based ops. It is variadic: it takes as arguments a list of values
-    whose types can be any (but of the same kind, e.g. `AnyTensor`) and
-    therefore can be reused at various levels of the MPMD IR stack.
+  let summary = "Terminates regions attached to MPMD region-based ops.";
+  let description = [{
+    The `mpmd.return` operation terminates the regions attached to MPMD
+    region-based ops (`mpmd.named_computation`, `mpmd.fragment`, and
+    `mpmd.for`). It is variadic and accepts values of any type so it can be
+    reused across different levels of the MPMD IR stack.
   }];
 
   let arguments = (ins Variadic<AnyType>:$results);
@@ -79,8 +80,17 @@ def NamedComputationOp : Mpmd_Op<"named_computation", [
     been produced by a certain number of JAX AD transpose transformations.
 
     The op's region shouldn't have any free variables, and the type of
-    each block arguments and returned values in the region must be the same as
+    each block argument and returned value in the region must be the same as
     the type of the inputs and the return type of the op.
+
+    Example:
+
+    ```mlir
+    %0 = mpmd.named_computation<"stage1"> (%arg0) (%arg1: tensor<4x8xf32>) {
+      %1 = stablehlo.add %arg1, %arg1 : tensor<4x8xf32>
+      mpmd.return %1 : tensor<4x8xf32>
+    } : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    ```
   }];
 
   let arguments = (ins
@@ -108,12 +118,14 @@ def NamedComputationOp : Mpmd_Op<"named_computation", [
 def NamedTensorOp : Mpmd_Op<"named_tensor", [Pure, SameOperandsAndResultType]> {
   let summary = "Assign a tensor to a mesh";
   let description = [{
-    An identity op that associates the result of the tensor with a given name.
-    This NamedTensor can be used to assign a mesh to the tensor in MPMD.
+    An identity op that associates a tensor with a given name so it can be
+    explicitly assigned to a mesh in MPMD.
 
-    NOTE: this is different than TagOp in that TagOp is used for naming a tensor
-    and can be used to partition that tensor. NamedTensorOp is for MPMD programs
-    for tensors that may be explicitly assigned to meshes.
+    Example:
+
+    ```mlir
+    %0 = mpmd.named_tensor %arg0 name="my_tensor" : tensor<4x8xf32>
+    ```
   }];
 
   let arguments = (ins
@@ -145,21 +157,31 @@ def FragmentOp : Mpmd_Op<"fragment", [
     MPMD topology, that is intended to be executed as an individual SPMD program
     fragment.
 
-    The fragment takes and returns only mesh tensors that are assigned to the
-    same mesh as the fragment.
+    The fragment takes and returns mesh tensors assigned to the same mesh as the
+    fragment.
 
     The mesh name of the fragment should correspond to a mesh in the topology.
 
-    The fragment includes a list of origins, i.e., metadata with information re
-    the original named_computations that formed this fragment, and a staged_id
-    defined _iff_ it is a user defined fragment, i.e., it has a non-empty list
-    of origins. The optional in_shardings specifies the sharding of the
-    block arguments of a fragment, which correspond to the operands.
-    The optional out_shardings specifies the shardings of the results.
+    The fragment includes a list of origins (metadata regarding the original
+    `named_computation` ops that formed this fragment) and an optional
+    `stage_id` (printed as `stage=...`), which may only be set on user-defined
+    fragments (fragments with a non-empty list of origins). The optional
+    `in_shardings` attribute specifies the shardings of the block arguments,
+    which correspond to the operands; the optional `out_shardings` attribute
+    specifies the shardings of the results.
 
     The fragment's region shouldn't have any free variables, and the type of
-    each block arguments and returned values in the region is the global tensor
+    each block argument and returned value in the region is the global tensor
     type of the corresponding mesh tensor.
+
+    Example:
+
+    ```mlir
+    %0 = mpmd.fragment<mesh="mesh1", origin=["f1"], stage=0> (%arg0) (%arg1: tensor<12x16xf32>) {
+      mpmd.return %arg1 : tensor<12x16xf32>
+    } : (!mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>>)
+      -> (!mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>>)
+    ```
   }];
 
   let arguments = (ins
@@ -242,7 +264,7 @@ def FragmentCallOp : Mpmd_Op<"fragment_call",
     The origin specifies the user named computations that contributed to this
     fragment call e.g. through merging.
 
-    The function input and result types of the callee must be the local tensor
+    The function input and result types of the callee must be the global tensor
     types of the corresponding mesh tensors of this op's operands and results
     respectively.
 
@@ -250,7 +272,8 @@ def FragmentCallOp : Mpmd_Op<"fragment_call",
 
     ```mlir
     %2 = mpmd.fragment_call<mesh="m1", origin=[]> @my_fragment(%0, %1) :
-      (mesh_tensor<...>, mesh_tensor<...>) -> mesh_tensor<...>
+      (!mpmd.mesh_tensor<"m1", tensor<4x8xf32>>, !mpmd.mesh_tensor<"m1", tensor<4x8xf32>>)
+      -> !mpmd.mesh_tensor<"m1", tensor<4x8xf32>>
     ```
   }];
 
@@ -299,7 +322,9 @@ def TransferOp : Mpmd_Op<"transfer", [Pure, HasParent<"::mlir::func::FuncOp">, D
        /*methodOverrides=*/["shouldKeepOutputShardingsDivisible"]>]> {
   let summary = "transfer operation";
   let description = [{
-    Transfers a distributed tensor from one mesh to another.
+    Transfers a distributed tensor across meshes (inter-mesh transfer) or
+    within the same mesh (intra-mesh transfer) to change its `memory_kind`
+    (such as between `"device"` and `"pinned_host"`) or its SPMD sharding.
 
     The mesh names of the operand and result types should correspond to meshes
     in the topology, and their global types should be identical.
@@ -331,17 +356,18 @@ def AssignOp : Mpmd_Op<"assign",
     [Pure, HasParent<"::mlir::func::FuncOp, ForOp">]> {
   let summary = "assign operation";
   let description = [{
-    Assigns a local tensor to a mesh as fully replicated within that mesh.
+    Assigns an unassigned (regular) tensor to a mesh as fully replicated within
+    that mesh.
 
-    This is a temporary op that is introduced when lowering jax ops, to move
-    from local types to mesh types. These ops will be eliminated during import,
-    when the inputs and results of the func op become mesh tensors.
+    This is a temporary op introduced during lowering to move from unassigned
+    tensor types to mesh tensor types. These ops are eliminated during import
+    once the inputs and results of the function become mesh tensors.
 
     The mesh name of the result type should correspond to a mesh in the
     topology, and its global type should be identical to the operand type.
 
-    The origin of the assign op is the origin of mesh, e.g. named_computation,
-    mesh inference, etc.
+    The optional `origin` attribute records where the mesh assignment came from
+    (e.g., `named_computation`, mesh inference, etc.).
   }];
 
   let arguments = (
@@ -401,14 +427,18 @@ def UnassignOp : Mpmd_Op<"unassign",
     [Pure, HasParent<"::mlir::func::FuncOp, ForOp">, InferTensorType]> {
   let summary = "unassign operation";
   let description = [{
-    Unassigns a fully replicated tensor from a mesh.
+    Unassigns a fully replicated tensor from a mesh back to an unassigned
+    (regular) tensor.
 
-    This is a temporary op that is introduced when lowering jax ops, to move
-    from local types to mesh types. These ops will be eliminated during import,
-    when the inputs and results of the func op become mesh tensors.
+    This is a temporary op introduced during lowering to move from mesh tensor
+    types to unassigned tensor types. These ops are eliminated during import
+    once the inputs and results of the function become mesh tensors.
 
     The mesh name of the operand type should correspond to a mesh in the
     topology, and its global type should be identical to the result type.
+
+    The optional `origin` attribute records the source origin of the mesh
+    assignment.
   }];
 
   let arguments = (
@@ -523,6 +553,16 @@ def ForOp : Mpmd_Op<"for",
     must be the same -- e.g. all tensor types or all MPMD mesh types etc. This
     allows us to use the op at various levels, sharing implementation and
     transformations.
+
+    Example:
+
+    ```mlir
+    %0 = mpmd.for (%arg0) {iterations = 3 : ui32, unroll_factor = 3 : ui32}
+        (%arg1: tensor<10xui32>, %index: tensor<ui32>) {
+      %1 = stablehlo.add %arg1, %arg1 : tensor<10xui32>
+      mpmd.return %1 : tensor<10xui32>
+    } : tensor<10xui32>
+    ```
   }];
 
   let arguments = (ins
