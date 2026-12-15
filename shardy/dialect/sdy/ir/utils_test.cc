@@ -1614,6 +1614,25 @@ TEST_F(UtilsTest, CanCoexistWithoutOverlap) {
       AxisRefVector{createAxis("a")},
       AxisRefVector{createAxis("a"), createAxis("b")}));
 }
+
+TEST_F(UtilsTest, IsZerolessFloat) {
+  Type f8e8m0fnu = Float8E8M0FNUType::get(&context);
+  EXPECT_TRUE(isZerolessFloat(f8e8m0fnu));
+  EXPECT_TRUE(isZerolessFloat(RankedTensorType::get({4, 8}, f8e8m0fnu)));
+
+  EXPECT_FALSE(isZerolessFloat(Float32Type::get(&context)));
+  EXPECT_FALSE(isZerolessFloat(BFloat16Type::get(&context)));
+  EXPECT_FALSE(isZerolessFloat(Float16Type::get(&context)));
+  EXPECT_FALSE(isZerolessFloat(Float8E4M3FNType::get(&context)));
+  EXPECT_FALSE(isZerolessFloat(Float8E5M2Type::get(&context)));
+  EXPECT_FALSE(isZerolessFloat(Float4E2M1FNType::get(&context)));
+  EXPECT_FALSE(isZerolessFloat(Float8E5M3FNUType::get(&context)));
+  EXPECT_FALSE(
+      isZerolessFloat(RankedTensorType::get({4}, Float32Type::get(&context))));
+  EXPECT_FALSE(isZerolessFloat(IntegerType::get(&context, 32)));
+  EXPECT_FALSE(isZerolessFloat(ComplexType::get(Float32Type::get(&context))));
+  EXPECT_FALSE(isZerolessFloat(Type()));
+}
 }  // namespace
 
 }  // namespace sdy

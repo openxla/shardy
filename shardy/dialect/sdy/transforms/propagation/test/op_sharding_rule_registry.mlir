@@ -1528,3 +1528,41 @@ func.func @triangular_solve_right_side_transpose(%arg0: tensor<8x3x3xf32>, %arg1
   } : (tensor<8x3x3xf32>, tensor<8x5x3xf32>) -> tensor<8x5x3xf32>
   return %0 : tensor<8x5x3xf32>
 }
+
+// CHECK-LABEL: @scatter_f8e8m0fnu_add_need_replication
+func.func @scatter_f8e8m0fnu_add_need_replication(%arg0: tensor<8x4xf8E8M0FNU>, %arg1: tensor<4x1xi32>, %arg2: tensor<4x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([k, j], [i, l], [i, j])->([k, j]) {i=4, j=4, k=8, l=1} need_replication={i, l}>
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) ({
+    ^bb0(%arg3: tensor<f8E8M0FNU>, %arg4: tensor<f8E8M0FNU>):
+      %1 = stablehlo.add %arg3, %arg4 : tensor<f8E8M0FNU>
+      stablehlo.return %1 : tensor<f8E8M0FNU>
+  }) {
+    scatter_dimension_numbers = #stablehlo.scatter<
+      update_window_dims = [1],
+      inserted_window_dims = [0],
+      scatter_dims_to_operand_dims = [0],
+      index_vector_dim = 1>,
+    indices_are_sorted = false,
+    unique_indices = false
+  } : (tensor<8x4xf8E8M0FNU>, tensor<4x1xi32>, tensor<4x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU>
+  return %0 : tensor<8x4xf8E8M0FNU>
+}
+
+// CHECK-LABEL: @scatter_f8e8m0fnu_max_reduction
+func.func @scatter_f8e8m0fnu_max_reduction(%arg0: tensor<8x4xf8E8M0FNU>, %arg1: tensor<4x1xi32>, %arg2: tensor<4x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([k, j], [i, l], [i, j])->([k, j]) {i=4, j=4, k=8, l=1} reduction={i} need_replication={l}>
+  %0 = "stablehlo.scatter"(%arg0, %arg1, %arg2) ({
+    ^bb0(%arg3: tensor<f8E8M0FNU>, %arg4: tensor<f8E8M0FNU>):
+      %1 = stablehlo.maximum %arg3, %arg4 : tensor<f8E8M0FNU>
+      stablehlo.return %1 : tensor<f8E8M0FNU>
+  }) {
+    scatter_dimension_numbers = #stablehlo.scatter<
+      update_window_dims = [1],
+      inserted_window_dims = [0],
+      scatter_dims_to_operand_dims = [0],
+      index_vector_dim = 1>,
+    indices_are_sorted = false,
+    unique_indices = false
+  } : (tensor<8x4xf8E8M0FNU>, tensor<4x1xi32>, tensor<4x4xf8E8M0FNU>) -> tensor<8x4xf8E8M0FNU>
+  return %0 : tensor<8x4xf8E8M0FNU>
+}

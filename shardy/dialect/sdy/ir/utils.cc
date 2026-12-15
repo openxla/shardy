@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -52,6 +53,7 @@ limitations under the License.
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeRange.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
@@ -1145,6 +1147,15 @@ void iterateFuncs(ModuleOp moduleOp, ProcessFuncOpFn processFuncOp,
   }
 }
 
+bool isZerolessFloat(Type type) {
+  if (!type) {
+    return false;
+  }
+  auto floatType = dyn_cast<FloatType>(getElementTypeOrSelf(type));
+  return floatType &&
+         !llvm::APFloat::semanticsHasZero(floatType.getFloatSemantics());
+}
+
 Operation* getCommonSupportedReductionOp(stablehlo::ScatterOp scatter) {
   Region& region = scatter.getUpdateComputation();
   if (region.empty()) {
@@ -1183,8 +1194,9 @@ Operation* getCommonSupportedReductionOp(stablehlo::ScatterOp scatter) {
     // Complex types have no total order for min/max reductions.
     bool isMinMax = isa<stablehlo::MaxOp, stablehlo::MinOp>(curOp) &&
                     !isa<ComplexType>(elementType);
-    if (!isLogical && !isMinMax &&
-        !isa<stablehlo::AddOp, stablehlo::MulOp>(curOp)) {
+    // Zeroless float types lack an additive identity.
+    bool isAdd = isa<stablehlo::AddOp>(curOp) && !isZerolessFloat(elementType);
+    if (!isLogical && !isMinMax && !isAdd && !isa<stablehlo::MulOp>(curOp)) {
       return nullptr;
     }
 
