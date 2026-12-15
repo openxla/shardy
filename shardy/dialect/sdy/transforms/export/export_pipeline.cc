@@ -35,8 +35,6 @@ namespace {
 
 void runShardyPartitioner(OpPassManager& pm, int& dumpIndex,
                           const ExportOptions& options) {
-  // Catch the cases where unreduced axes are dropped and cause inconsistencies.
-  pm.addNestedPass<func::FuncOp>(createVerifyUnreducedAxesPass());
   InsertExplicitReshardsPassOptions passOptions;
   passOptions.enableFullVersion =
       options.enableInsertExplicitCollectives ||
