@@ -1688,6 +1688,8 @@ class ReduceScatterOpPattern : public OpConversionPattern<ReduceScatterOp> {
       }
       auto* it = llvm::find(scatteredDims, i);
       if (it == scatteredDims.end()) {
+        // This dimension is not scattered; keep its original size and do not
+        // emit a factor sub-dimension for it.
         splitShape.push_back(inputShape[i]);
         continue;
       }
