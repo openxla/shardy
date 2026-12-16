@@ -1,33 +1,63 @@
 # Compatibility test workflow
 
-For each new change in Shardy attributes we follow the process:
+For each new change in the Shardy dialect (ops, attributes, or types), follow
+this process:
 
-1. Bump the version of SdyDialect in [SdyDialectVersion::getCurrentVersion()](../dialect.h) (refer to [Version changes](#versioning)).
-2. Copy the latest `compatibility_test.{Major}_{Minor}_{Patch}.mlir` file and
- create a new one with new version number in the filename
-3. Inside the `mlir` test change the mentions of previous version to new version
-4. Append tests for new functionality to the file
-5. Generate `bc` file for this test:
+1.  Bump the version of `SdyDialect` in
+    [`SdyDialectVersion::getCurrentVersion()`](../dialect.h) (see
+    [Version changes](#version-changes)) and record the change in the
+    `Version log` inside [`dialect.td`](../dialect.td).
+2.  Update bytecode serialization and deserialization in
+    [`bytecode.td`](../bytecode.td) and [`bytecode.cc`](../bytecode.cc) (and
+    update `downgradeModule` in [`compatibility.cc`](../compatibility.cc) or
+    `SdyDialectBytecodeInterface::upgradeFromVersion` if needed).
+3.  Copy the latest `compatibility_test.{Major}_{Minor}_{Patch}.mlir` file to a
+    new file with the new version number in the filename.
+4.  Update version references inside the new `.mlir` test file to the new
+    version and append tests for the new functionality.
+5.  Generate the `.mlir.bc` file for this test:
 
-```sh
-bazel build //shardy/tools:sdy_translate
+    ```sh
+    bazel build //shardy/tools:sdy_translate
 
-# change the version to the correct one
-./bazel-bin/shardy/tools/sdy_translate --strip-debuginfo --serialize shardy/dialect/sdy/ir/compatibility_test/compatibility_test.0_0_0.mlir > shardy/dialect/sdy/ir/compatibility_test/compatibility_test.0_0_0.mlir.bc
-```
+    # Replace 0_0_2 with the new version (pass --target-version=<M.m.p> when
+    # regenerating an older version).
+    ./bazel-bin/shardy/tools/sdy_translate --strip-debuginfo --serialize \
+      shardy/dialect/sdy/ir/compatibility_test/compatibility_test.0_0_2.mlir \
+      > shardy/dialect/sdy/ir/compatibility_test/compatibility_test.0_0_2.mlir.bc
+    ```
 
-Note: **forward compatibility** is supported by keeping old .bc files and
-running checks that compiler can still generate old .bc files (when asked for
-certain target_version) and the test works as expected
+6.  Register the new `:compatibility_test.{Major}_{Minor}_{Patch}.mlir.bc` file
+    in the `test_data` `filegroup` in [`BUILD`](BUILD).
+7.  Run the compatibility test suite to verify forward and backward
+    compatibility:
 
-Note: **backward compatibility** is supported by running old tests and being
-able to deserialize with new compiler and test works as expected
+    ```sh
+    bazel test //shardy/dialect/sdy/ir/compatibility_test/...
+    ```
 
-## Version changes {#versioning}
+Note: **forward compatibility** is verified by checking that the current
+compiler can still serialize modules targeting older versions (using
+`--target-version`) and match the checked-in `.bc` tests.
 
-When the module is serialized, extra passes can be added to downgrade
-the module to older version in `compatibility.cc` `downgradeModule`.
+Note: **backward compatibility** is verified by checking that the current
+compiler can deserialize older `.bc` files and upgrade them cleanly.
 
-When the module is deserialized, extra passes can be added to
-upgrade the module from older (dumped) version to current (latest) in
-`SdyDialectBytecodeInterface::upgradeFromVersion`.
+## Version changes
+
+When a module is serialized to an older version, downgrade logic can be added in
+`downgradeModule` ([`compatibility.cc`](../compatibility.cc)) and versioned
+attribute/type writers in [`bytecode.cc`](../bytecode.cc).
+
+When a module is deserialized from an older version, upgrade logic can be added
+in `SdyDialectBytecodeInterface::upgradeFromVersion`
+([`bytecode.cc`](../bytecode.cc)).
+
+[`dialect.h`](../dialect.h) also defines:
+
+-   `SdyDialectVersion::getMinimumVersion()`: the oldest supported dialect
+    version.
+-   `CompatibilityRequirement` (`NONE`, `WEEK_4`, `WEEK_12`, `MAX`) and
+    `SdyDialectVersion::fromCompatibilityRequirement(...)`: maps compatibility
+    windows to target dialect versions (keep the `WEEK_4 ANCHOR` /
+    `WEEK_12 ANCHOR` comments in `dialect.h` intact when editing).

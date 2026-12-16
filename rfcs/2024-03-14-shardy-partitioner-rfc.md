@@ -1,5 +1,12 @@
 # Shardy RFC
 
+> **Historical document:** This RFC is the original March 2024 design proposal
+> for Shardy and is preserved for historical context. Some details have evolved
+> since this proposal was written. For up-to-date documentation, see
+> [`docs/overview.md`](../docs/overview.md),
+> [`docs/sharding_representation.md`](../docs/sharding_representation.md), and
+> <https://openxla.org/shardy>.
+
 
 ## Overview
 
@@ -48,8 +55,6 @@ Sharding representation can either be:
 ### Objective
 
 Design a new **axis-based** sharding representation that is general enough to handle all existing use cases of both GSPMD and PartIR.
-
-See for more information on the requirements.
 
 ### Overview
 
@@ -276,7 +281,7 @@ replicated={"y":(4)2, "x", "y":(1)2} ~> replicated={"x", "y":(1)2, "y":(4)2}
 
 One logical mesh is a multi-dimensional view of devices. We may need multiple views of the devices to represent our shardings, especially for arbitrary device assignments.
 
-For example, the sharding representation in some frameworks can be an ordered list of devices and dimension sizes, but this can't be represented with the [axis splitting](?tab=t.0#heading=h.a7ox3x4zr5br) above.
+For example, the sharding representation in some frameworks can be an ordered list of devices and dimension sizes, but this can't be represented with the [axis splitting](#axis-splitting-and-sub-axes) above.
 
 We propose to overcome this limitation and handle existing corner cases by defining **multiple logical meshes** at the top level of the program. Each mesh can have a different number of axes with different names, as well as its own arbitrary assignment for the same set of devices, i.e. each mesh refers to the same set of devices (by their unique logical ID) but with an arbitrary order, similar to the GSPMD representation.
 
