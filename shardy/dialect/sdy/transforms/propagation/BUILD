@@ -113,6 +113,19 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "op_sharding_rule_builder_test",
+    srcs = ["op_sharding_rule_builder_test.cc"],
+    deps = [
+        ":op_sharding_rule_builder",
+        "//shardy/dialect/sdy/ir:dialect",
+        "//shardy/dialect/sdy/ir:testing_utils",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
 cc_library(
     name = "op_sharding_rule_registry",
     srcs = ["op_sharding_rule_registry.cc"],
