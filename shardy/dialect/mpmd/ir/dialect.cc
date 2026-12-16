@@ -106,10 +106,6 @@ void MpmdDialect::initialize() {
 #define GET_TYPEDEF_LIST
 #include "shardy/dialect/mpmd/ir/types.cc.inc"
       >();
-  addOperations<
-#define GET_OP_LIST
-#include "shardy/dialect/mpmd/ir/ops.cc.inc"
-      >();
 }
 
 //===----------------------------------------------------------------------===//
