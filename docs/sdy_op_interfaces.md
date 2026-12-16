@@ -5,7 +5,7 @@
 ## CollectiveOpInterface (`Sdy_CollectiveOpInterface`)
 
 Interface for all collective ops. Encapsulates common get/set for
-outSharding attribute.
+the `out_sharding` attribute.
 
 **Constraints:**
 - Operand must have a sharding or `allowMissingInputSharding()` returns
@@ -63,8 +63,10 @@ NOTE: This method *must* be implemented by the user.
 bool allowDifferentMeshes();
 ```
 
-Indicated whether the collective op allows the input and output sharding
+Indicates whether the collective op allows the input and output sharding
 to have different meshes.
+
+Optional: defaults to returning `false`.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -74,8 +76,10 @@ NOTE: This method *must* be implemented by the user.
 bool allowMissingInputSharding();
 ```
 
-Indicated whether the collective op allows the input to have no
-sharding, i.e, implicitly fully replicated.
+Indicates whether the collective op allows the input to have no
+sharding, i.e., implicitly fully replicated.
+
+Optional: defaults to returning `false`.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -95,8 +99,10 @@ std::optional<mlir::LogicalResult> resolvePermutationFactors(mlir::sdy::OpShardi
 
 Resolves ops with permutation factors or custom partitioning
 (`shardingRule` may be null or custom), updating `nextChannelId` and
-`symbolTable` if needed. Returning `std::nullopt` falls back to generic
-op handling.
+`symbolTable` if needed.
+
+Optional: defaults to returning `std::nullopt`, which falls back to
+generic op handling.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -107,8 +113,10 @@ std::optional<mlir::LogicalResult> padForDivisibility(mlir::ValueRange operands,
 ```
 
 Rewrites the op using already-padded `operands` to make sharded
-dimensions divisible. Returning `std::nullopt` falls back to generic op
-handling.
+dimensions divisible.
+
+Optional: defaults to returning `std::nullopt`, which falls back to
+generic op handling.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -118,14 +126,16 @@ NOTE: This method *must* be implemented by the user.
 std::optional<mlir::LogicalResult> convertGlobalToLocal(mlir::ValueRange operands, mlir::ConversionPatternRewriter&rewriter, const mlir::TypeConverter&typeConverter, const mlir::SymbolTable&symbolTable);
 ```
 
-Converts the op from global to shard-local tensor shapes. Returning
-`std::nullopt` falls back to generic op handling.
+Converts the op from global to shard-local tensor shapes.
+
+Optional: defaults to returning `std::nullopt`, which falls back to
+generic op handling.
 
 NOTE: This method *must* be implemented by the user.
 
 ## ShardableDataFlowOpInterface (`Sdy_ShardableDataFlowOpInterface`)
 
-An op interface that allows shardy to propagate shardings through data flow
+An op interface that allows Shardy to propagate shardings through data flow
 edges of ops that extend this interface.
 
 A data flow edge of some op X defines a bridge between a set of sources
@@ -134,7 +144,7 @@ a set of targets (each is either a result of X or a block argument of X),
 such that all sources and targets should be sharded in the same way.
 An op can have multiple data flow edges that are orthogonal to one another.
 
-An owner is a user specified target of the data flow edge used by shardy's
+An owner is a user specified target of the data flow edge used by Shardy's
 propagation. The user can choose it arbitrarily but it needs to be static.
 
 For example:
@@ -148,7 +158,7 @@ For example:
 ```
 This custom_op has two types for data flow edges, n edges each between
 `return_value_i` (sources) and `y_i` (targets) and n edges between
-`x_i`(sources) and `body_arg_i`(targets). In this case the edge owners are
+`x_i` (sources) and `body_arg_i` (targets). In this case the edge owners are
 the same as the targets.
 
 Here is an example of an op with multiple targets:
@@ -161,7 +171,7 @@ Here is an example of an op with multiple targets:
                   })
 ```
 
-This while op has n data flow edges, the i-th data flow edges is between
+This while op has n+1 data flow edges; the i-th data flow edge is between
 sources `x_i`, `return_value_i` and targets `y_i`, `pred_arg_i`,
 `body_arg_i`.
 
@@ -175,6 +185,9 @@ mlir::sdy::TensorShardingAttr getBlockArgumentEdgeOwnerSharding(unsigned index);
 
 Gets the sharding of the block argument edge owner with the given index.
 
+Optional: defaults to reading the sharding from
+`getBlockArgumentEdgeOwnerShardings`.
+
 NOTE: This method *must* be implemented by the user.
 
 #### `getBlockArgumentEdgeOwnerShardings`
@@ -184,6 +197,8 @@ mlir::SmallVector<mlir::sdy::TensorShardingAttr> getBlockArgumentEdgeOwnerShardi
 ```
 
 Returns the shardings of all block argument data flow edge owners.
+
+Optional: defaults to returning an empty vector.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -195,6 +210,8 @@ void setBlockArgumentEdgeOwnerShardings(mlir::ArrayRef<mlir::sdy::TensorSharding
 
 Sets `shardings` of all block argument edge owners.
 
+Optional: defaults to a no-op.
+
 NOTE: This method *must* be implemented by the user.
 
 #### `getOpResultEdgeOwnerSharding`
@@ -204,6 +221,9 @@ mlir::sdy::TensorShardingAttr getOpResultEdgeOwnerSharding(unsigned index);
 ```
 
 Gets the sharding of the op result edge owner with the given index.
+
+Optional: defaults to reading the sharding from the op's `sdy.sharding`
+attribute.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -215,6 +235,8 @@ mlir::SmallVector<mlir::sdy::TensorShardingAttr> getOpResultEdgeOwnerShardings()
 
 Returns the shardings of all op result data flow edge owners.
 
+Optional: defaults to reading from the op's `sdy.sharding` attribute.
+
 NOTE: This method *must* be implemented by the user.
 
 #### `setOpResultEdgeOwnerShardings`
@@ -225,6 +247,8 @@ void setOpResultEdgeOwnerShardings(mlir::ArrayRef<mlir::sdy::TensorShardingAttr>
 
 Sets `shardings` of all op result edge owners.
 
+Optional: defaults to updating the op's `sdy.sharding` attribute.
+
 NOTE: This method *must* be implemented by the user.
 
 #### `transformTargetSharding`
@@ -233,9 +257,10 @@ NOTE: This method *must* be implemented by the user.
 mlir::sdy::TensorShardingAttr transformTargetSharding(mlir::Value target, mlir::sdy::TensorShardingAttr sharding, mlir::sdy::DataFlowShardingTransformType transformType);
 ```
 
-Transforms the `sharding` of the target depending on `transformType`
+Transforms the `sharding` of the target depending on `transformType`.
 
-See `DataFlowShardingTransformType` for more information.
+See `DataFlowShardingTransformType` for more information. Optional:
+defaults to returning `sharding` unchanged.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -246,6 +271,8 @@ mlir::ArrayRef<mlir::BlockArgument> getBlockArgumentEdgeOwners();
 ```
 
 Gets all block argument edge owners.
+
+Optional: defaults to returning an empty list.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -298,6 +325,8 @@ mlir::SmallVector<mlir::Value> getNonEdgeOwnerTargets(mlir::Value owner);
 
 Gets the non-owner targets of a data flow edge given the edge `owner`.
 
+Optional: defaults to returning an empty vector.
+
 NOTE: This method *must* be implemented by the user.
 
 #### `shouldKeepEdgeOwnerShardingsDivisible`
@@ -306,8 +335,12 @@ NOTE: This method *must* be implemented by the user.
 bool shouldKeepEdgeOwnerShardingsDivisible();
 ```
 
-Returns true if the sharding of the edge owners divides the
-dimension size, to avoid the need for padding.
+Returns true if this op requires its edge owner shardings to evenly
+divide dimension sizes (to avoid padding), causing
+`sdy-update-non-divisible-input-output-shardings` to truncate
+non-divisible shardings.
+
+Optional: defaults to returning `false`.
 
 NOTE: This method *must* be implemented by the user.
 
@@ -337,7 +370,11 @@ NOTE: This method *must* be implemented by the user.
 bool shouldKeepOutputShardingsDivisible();
 ```
 
-Returns true if the output sharding divides the dimension size,
-to avoid the need for padding.
+Returns true if this op requires its output shardings to evenly divide
+dimension sizes (to avoid padding), causing
+`sdy-update-non-divisible-input-output-shardings` to truncate
+non-divisible shardings.
+
+Optional: defaults to returning `false`.
 
 NOTE: This method *must* be implemented by the user.

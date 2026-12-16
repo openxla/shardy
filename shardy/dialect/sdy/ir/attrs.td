@@ -30,6 +30,12 @@ include "shardy/dialect/sdy/ir/enums.td"
 def Sdy_MeshAxis : AttrDef<Sdy_Dialect, "MeshAxis"> {
   let mnemonic = "mesh_axis";
   let summary = "Named axis in a mesh";
+  let description = [{
+    A named axis with a positive size inside a `MeshAttr`.
+
+    **Constraints:**
+    - `size` must be at least 1.
+  }];
   let parameters = (ins
       StringRefParameter<"name">:$name,
       AttrOrTypeParameter<"int64_t", "size of this axis">:$size
@@ -194,9 +200,9 @@ def Sdy_SubAxisInfo : AttrDef<Sdy_Dialect, "SubAxisInfo"> {
     **Constraints:**
     - `pre-size` is at least 1.
     - `size` is greater than 1.
-    - `pre-size` must divide the size of the full axis, i.e., both `pre-size`
-      and `size` divide the size of the full axis, and the sub-axis doesn't go
-      beyond the full axis.
+    - `next pre-size` (`pre-size * size`) must divide the size of the full axis,
+      so both `pre-size` and `size` divide the size of the full axis and the
+      sub-axis does not go beyond the full axis.
     - The size of the sub-axis isn't equal to the size of the corresponding full
       axis, in which case the full axis should be used instead.
   }];
@@ -517,7 +523,7 @@ def Sdy_DimensionSharding : AttrDef<Sdy_Dialect, "DimensionSharding"> {
     List of axis names to shard a tensor dimension on from major to minor, a
     boolean indicating whether the dimension can be further sharded, and an
     optional integer denoting the priority of this dimension sharding, which
-    will respected during sharding propagation. Priorities originate from user
+    will be respected during sharding propagation. Priorities originate from user
     sharding annotations and a lower value denotes a higher priority. The
     highest priority is assumed when the priority is missing in the annotation.
 
@@ -606,7 +612,7 @@ def Sdy_TensorSharding : AttrDef<Sdy_Dialect, "TensorSharding"> {
     A tensor sharding is bound to a specific mesh, and can only reference axis
     names from that mesh. The dimension shardings tell us for each dimension of
     the tensor, along which axes (or sub-axes) it is sharded from major to
-    minor. All other axes that don’t shard a dimension are either implicitly or
+    minor. All other axes that don't shard a dimension are either implicitly or
     explicitly (if they appear in the list of replicated axes) replicated.
 
     Note that no sharding attribute on a tensor is equivalent to a fully open
@@ -623,8 +629,9 @@ def Sdy_TensorSharding : AttrDef<Sdy_Dialect, "TensorSharding"> {
     However, a tensor with unreduced axes doesn't have to be all-reduced
     immediately, it can remain unreduced when passed to linear operations like
     `stablehlo.add` (as long as both lhs and rhs are unreduced) and all-reduced
-    afterwards. We assume the reduction type is sum, other reductions may be
-    supported in the future.
+    afterwards. The reduction type (`reduction_op`) defaults to `sum` (printed
+    as `unreduced={...}`), and also supports `max` and `min` (printed as
+    `unreduced=max{...}` and `unreduced=min{...}`).
 
     **Constraints:**
     - Elements in `dim_shardings` must satisfy the constraints listed in
@@ -633,12 +640,12 @@ def Sdy_TensorSharding : AttrDef<Sdy_Dialect, "TensorSharding"> {
       `AxisRefListAttr`.
     - Elements in `unreduced_axes` must satisfy the constraints listed in
       `AxisRefListAttr`.
-    - If the corresponding tensor type isn't a `ShapedType`, the sharding must
-      have rank 0 and no replicated axes.
-    - If it is a `ShapedType`, then:
-      - The tensor should have a rank.
+    - If `mesh_or_ref` is a single-device mesh, or if the corresponding type
+      isn't a `ShapedType`, the sharding must have rank 0 and no replicated or
+      unreduced axes.
+    - Otherwise, if the corresponding type is a `ShapedType`:
+      - The tensor must be ranked.
       - The number of dimension shardings is equal to the rank of the tensor.
-      - Dimensions of size 0 aren't sharded.
     - There are no duplicate axis-refs or sub-axes that overlap with one another
       across `dim_shardings`, `replicated_axes`, and `unreduced_axes`.
     - Items in `replicated_axes` and `unreduced_axes` are ordered w.r.t.
@@ -1013,12 +1020,12 @@ def Sdy_DimMapping : AttrDef<Sdy_Dialect, "DimMapping"> {
   let mnemonic = "dim_mapping";
   let summary = "List of factor indices for a dimension";
   let description = [{
-    An empty list indicates that this is a null mapping (this is parsed/printed
-    with `*`), i.e. the dimension isn't mapped to any factors.
+    Maps a single tensor dimension to an ordered list of factor indices from
+    major to minor.
 
     **Constraints:**
     - There is at least one factor index.
-    - Factor indices must be in range [0, `$factor_sizes`).
+    - Factor indices must be in range `[0, $factor_sizes.size())`.
     - If there are multiple factors, none of them can have size 1.
     - No duplicate factor indices.
    }];
@@ -1044,7 +1051,7 @@ def Sdy_TensorMapping : AttrDef<Sdy_Dialect, "TensorMapping"> {
   let description = [{
       **Constraints:**
       - Elements in `dim_mappings` must satisfy the constraints in `DimMappingAttr`.
-      - No duplicate factors indices across dimensions.
+      - No duplicate factor indices across dimensions.
   }];
   let parameters = (ins
       OptionalArrayRefParameter<"DimMappingAttr",
@@ -1070,7 +1077,7 @@ def Sdy_OpShardingRule : AttrDef<Sdy_Dialect, "OpShardingRule"> {
     various properties on the op - any attributes, the shape of operands,
     the shape of the results, etc. For example:
 
-    ```
+    ```mlir
     %0 = stablehlo.add %arg0, %arg1 {
         sdy.sharding_rule = #sdy.op_sharding_rule<
             ([i, j],[i, j])->([i, j])
@@ -1078,12 +1085,12 @@ def Sdy_OpShardingRule : AttrDef<Sdy_Dialect, "OpShardingRule"> {
     } : tensor<8x8xf32>
     ```
 
-    ```
+    ```mlir
     %1 = stablehlo.dot_general %arg2, %arg3, contracting_dims = [1] x [0] {
       sdy.sharding_rule = #sdy.op_sharding_rule<
           ([i, k],[k, j])->([i, j])
-          {i=8, j=16, k=8}>
-    }: (tensor<8x8xf32>, tensor<8x16xf32>) -> tensor<8x16xf32>
+          {i=8, j=16, k=8} reduction={k}>
+    } : (tensor<8x8xf32>, tensor<8x16xf32>) -> tensor<8x16xf32>
     ```
 
     Note that we allow factors with size 1 even though they cannot be sharded,
@@ -1119,10 +1126,15 @@ def Sdy_OpShardingRule : AttrDef<Sdy_Dialect, "OpShardingRule"> {
       operands/results).
     - Rank of each `TensorMappingAttr` matches the rank of the corresponding
       tensor type.
-    - For each group of factors (`reduction_factors`,
-      `need_replication_factors`, `permutation_factors`):
-      * Elements must be in range [0, `$factor_sizes`].
-      * No duplicate factor indices within each group and across groups.
+    - Every declared factor in `factor_sizes` must be used in at least one
+      operand or result mapping.
+    - Factors in `reduction_factors` cannot appear in result mappings.
+    - For each factor list (`reduction_factors`, `need_replication_factors`,
+      `permutation_factors`, `blocked_propagation_factors`):
+      * Elements must be in range `[0, $factor_sizes.size())` and sorted in
+        strictly ascending order.
+    - No duplicate factor indices across `reduction_factors`,
+      `need_replication_factors`, and `permutation_factors`.
   }];
 
   let parameters = (ins
@@ -1141,7 +1153,7 @@ def Sdy_OpShardingRule : AttrDef<Sdy_Dialect, "OpShardingRule"> {
       OptionalArrayRefParameter<"int64_t",
           "factors along which shardings are not propagated">:$blocked_propagation_factors,
       DefaultValuedParameter<"bool", "false",
-          "whether the rule is for a stablehlo.custom_call">:$is_custom_rule
+          "whether the rule is user-defined (preserved across passes)">:$is_custom_rule
   );
 
   let assemblyFormat = [{
@@ -1235,7 +1247,7 @@ def Sdy_AxisRefList : ArrayOfAttr<Sdy_Dialect, "AxisRefList",
     **Constraints:**
     - Elements in `value` must satisfy the constraints of `AxisRefAttr`.
     - There are no duplicate axis-refs or sub-axes that overlap with one another.
-    - No two adjacent axis-refs are consecutive sub-axes of that same full axis,
+    - No two adjacent axis-refs are consecutive sub-axes of the same full axis,
       i.e., they can be merged into one sub-axis or the full axis.
   }];
 }
@@ -1244,6 +1256,15 @@ def Sdy_AxisRefList : ArrayOfAttr<Sdy_Dialect, "AxisRefList",
 def Sdy_ManualAxes : ArrayOfAttr<Sdy_Dialect, "ManualAxes",
                                  "manual_axes", "AxisRefAttr"> {
   let summary = "A list of axes that a ManualComputationOp is manual on";
+  let description = [{
+    An ordered list of full axes or sub-axes that a `ManualComputationOp`
+    treats as manual.
+
+    **Constraints:**
+    - Elements must satisfy the constraints of `AxisRefListAttr` (valid axes in
+      the common mesh, no overlaps, and no mergeable sub-axes, even if
+      non-adjacent).
+  }];
   let assemblyFormat = "`{` (`}`) : ($value^ `` `}`)?";
   let extraClassDeclaration = [{
     using iterator = const AxisRefAttr*;
@@ -1384,6 +1405,11 @@ def Sdy_PropagationEdges : ArrayOfAttr<Sdy_Dialect, "PropagationEdges",
   let summary = "Propagation edge metadata for all propagation steps.";
   let description = [{
     A list of per-axis propagation details for a value, grouped by step index.
+
+    **Constraints:**
+    - Each `step_index` must be non-negative and unique.
+    - Within each step, each axis entry must have `source != target` and unique
+      targets.
   }];
   let assemblyFormat = "`<` `[`$value`]` `>`";
   let genVerifyDecl = 1;

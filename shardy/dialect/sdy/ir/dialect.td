@@ -29,6 +29,8 @@ def Sdy_Dialect : Dialect {
 
     Version log:
       0.0.1: Add unreduced axes to TensorShardingAttr.
+      0.0.2: Add reduction_op (sum, max, min) to TensorShardingAttr and sub-axis
+             support to ManualAxesAttr.
   }];
 
   let useDefaultAttributePrinterParser = 1;

@@ -26,7 +26,7 @@ include "mlir/Interfaces/InferTypeOpInterface.td"
 
 def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface"> {
   let description = [{
-    An op interface that allows shardy to propagate shardings through data flow
+    An op interface that allows Shardy to propagate shardings through data flow
     edges of ops that extend this interface.
 
     A data flow edge of some op X defines a bridge between a set of sources
@@ -35,7 +35,7 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     such that all sources and targets should be sharded in the same way.
     An op can have multiple data flow edges that are orthogonal to one another.
 
-    An owner is a user specified target of the data flow edge used by shardy's
+    An owner is a user specified target of the data flow edge used by Shardy's
     propagation. The user can choose it arbitrarily but it needs to be static.
 
     For example:
@@ -49,7 +49,7 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     ```
     This custom_op has two types for data flow edges, n edges each between
     `return_value_i` (sources) and `y_i` (targets) and n edges between
-    `x_i`(sources) and `body_arg_i`(targets). In this case the edge owners are
+    `x_i` (sources) and `body_arg_i` (targets). In this case the edge owners are
     the same as the targets.
 
     Here is an example of an op with multiple targets:
@@ -62,7 +62,7 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
                       })
     ```
 
-    This while op has n data flow edges, the i-th data flow edges is between
+    This while op has n+1 data flow edges; the i-th data flow edge is between
     sources `x_i`, `return_value_i` and targets `y_i`, `pred_arg_i`,
     `body_arg_i`.
   }];
@@ -72,6 +72,9 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Gets the sharding of the block argument edge owner with the given index.
+
+        Optional: defaults to reading the sharding from
+        `getBlockArgumentEdgeOwnerShardings`.
       }],
       /*retType=*/"mlir::sdy::TensorShardingAttr",
       /*methodName=*/"getBlockArgumentEdgeOwnerSharding",
@@ -87,6 +90,8 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Returns the shardings of all block argument data flow edge owners.
+
+        Optional: defaults to returning an empty vector.
       }],
       /*retType=*/"mlir::SmallVector<mlir::sdy::TensorShardingAttr>",
       /*methodName=*/"getBlockArgumentEdgeOwnerShardings",
@@ -97,6 +102,8 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Sets `shardings` of all block argument edge owners.
+
+        Optional: defaults to a no-op.
       }],
       /*retType=*/"void",
       /*methodName=*/"setBlockArgumentEdgeOwnerShardings",
@@ -107,6 +114,9 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Gets the sharding of the op result edge owner with the given index.
+
+        Optional: defaults to reading the sharding from the op's `sdy.sharding`
+        attribute.
       }],
       /*retType=*/"mlir::sdy::TensorShardingAttr",
       /*methodName=*/"getOpResultEdgeOwnerSharding",
@@ -122,6 +132,8 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Returns the shardings of all op result data flow edge owners.
+
+        Optional: defaults to reading from the op's `sdy.sharding` attribute.
       }],
       /*retType=*/"mlir::SmallVector<mlir::sdy::TensorShardingAttr>",
       /*methodName=*/"getOpResultEdgeOwnerShardings",
@@ -134,6 +146,8 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Sets `shardings` of all op result edge owners.
+
+        Optional: defaults to updating the op's `sdy.sharding` attribute.
       }],
       /*retType=*/"void",
       /*methodName=*/"setOpResultEdgeOwnerShardings",
@@ -145,9 +159,10 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     >,
     InterfaceMethod<
       /*desc=*/[{
-        Transforms the `sharding` of the target depending on `transformType`
+        Transforms the `sharding` of the target depending on `transformType`.
 
-        See `DataFlowShardingTransformType` for more information.
+        See `DataFlowShardingTransformType` for more information. Optional:
+        defaults to returning `sharding` unchanged.
       }],
       /*retType=*/"mlir::sdy::TensorShardingAttr",
       /*methodName=*/"transformTargetSharding",
@@ -162,6 +177,8 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Gets all block argument edge owners.
+
+        Optional: defaults to returning an empty list.
       }],
       /*retType=*/"mlir::ArrayRef<mlir::BlockArgument>",
       /*methodName=*/"getBlockArgumentEdgeOwners",
@@ -204,6 +221,8 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     InterfaceMethod<
       /*desc=*/[{
         Gets the non-owner targets of a data flow edge given the edge `owner`.
+
+        Optional: defaults to returning an empty vector.
       }],
       /*retType=*/"mlir::SmallVector<mlir::Value>",
       /*methodName=*/"getNonEdgeOwnerTargets",
@@ -213,8 +232,12 @@ def Sdy_ShardableDataFlowOpInterface : OpInterface<"ShardableDataFlowOpInterface
     >,
     InterfaceMethod<
       /*desc=*/[{
-        Returns true if the sharding of the edge owners divides the
-        dimension size, to avoid the need for padding.
+        Returns true if this op requires its edge owner shardings to evenly
+        divide dimension sizes (to avoid padding), causing
+        `sdy-update-non-divisible-input-output-shardings` to truncate
+        non-divisible shardings.
+
+        Optional: defaults to returning `false`.
       }],
       /*retType=*/"bool",
       /*methodName=*/"shouldKeepEdgeOwnerShardingsDivisible",
@@ -266,8 +289,12 @@ def Sdy_ShardingRuleOpInterface : OpInterface<"ShardingRuleOpInterface"> {
     >,
     InterfaceMethod<
       /*desc=*/[{
-        Returns true if the output sharding divides the dimension size,
-        to avoid the need for padding.
+        Returns true if this op requires its output shardings to evenly divide
+        dimension sizes (to avoid padding), causing
+        `sdy-update-non-divisible-input-output-shardings` to truncate
+        non-divisible shardings.
+
+        Optional: defaults to returning `false`.
       }],
       /*retType=*/"bool",
       /*methodName=*/"shouldKeepOutputShardingsDivisible",
@@ -294,8 +321,10 @@ def Sdy_PartitioningOpInterface : OpInterface<"PartitioningOpInterface"> {
       /*desc=*/[{
         Resolves ops with permutation factors or custom partitioning
         (`shardingRule` may be null or custom), updating `nextChannelId` and
-        `symbolTable` if needed. Returning `std::nullopt` falls back to generic
-        op handling.
+        `symbolTable` if needed.
+
+        Optional: defaults to returning `std::nullopt`, which falls back to
+        generic op handling.
       }],
       /*retType=*/"std::optional<mlir::LogicalResult>",
       /*methodName=*/"resolvePermutationFactors",
@@ -311,8 +340,10 @@ def Sdy_PartitioningOpInterface : OpInterface<"PartitioningOpInterface"> {
     InterfaceMethod<
       /*desc=*/[{
         Rewrites the op using already-padded `operands` to make sharded
-        dimensions divisible. Returning `std::nullopt` falls back to generic op
-        handling.
+        dimensions divisible.
+
+        Optional: defaults to returning `std::nullopt`, which falls back to
+        generic op handling.
       }],
       /*retType=*/"std::optional<mlir::LogicalResult>",
       /*methodName=*/"padForDivisibility",
@@ -327,8 +358,10 @@ def Sdy_PartitioningOpInterface : OpInterface<"PartitioningOpInterface"> {
     >,
     InterfaceMethod<
       /*desc=*/[{
-        Converts the op from global to shard-local tensor shapes. Returning
-        `std::nullopt` falls back to generic op handling.
+        Converts the op from global to shard-local tensor shapes.
+
+        Optional: defaults to returning `std::nullopt`, which falls back to
+        generic op handling.
       }],
       /*retType=*/"std::optional<mlir::LogicalResult>",
       /*methodName=*/"convertGlobalToLocal",
@@ -351,7 +384,7 @@ def Sdy_PartitioningOpInterface : OpInterface<"PartitioningOpInterface"> {
 def Sdy_CollectiveOpInterface : OpInterface<"CollectiveOpInterface"> {
   let description = [{
     Interface for all collective ops. Encapsulates common get/set for
-    outSharding attribute.
+    the `out_sharding` attribute.
 
     **Constraints:**
     - Operand must have a sharding or `allowMissingInputSharding()` returns
@@ -390,8 +423,10 @@ def Sdy_CollectiveOpInterface : OpInterface<"CollectiveOpInterface"> {
     >,
     InterfaceMethod<
       /*desc=*/[{
-        Indicated whether the collective op allows the input and output sharding
+        Indicates whether the collective op allows the input and output sharding
         to have different meshes.
+
+        Optional: defaults to returning `false`.
       }],
       /*retType=*/"bool",
       /*methodName=*/"allowDifferentMeshes",
@@ -401,8 +436,10 @@ def Sdy_CollectiveOpInterface : OpInterface<"CollectiveOpInterface"> {
     >,
     InterfaceMethod<
       /*desc=*/[{
-        Indicated whether the collective op allows the input to have no
-        sharding, i.e, implicitly fully replicated.
+        Indicates whether the collective op allows the input to have no
+        sharding, i.e., implicitly fully replicated.
+
+        Optional: defaults to returning `false`.
       }],
       /*retType=*/"bool",
       /*methodName=*/"allowMissingInputSharding",
