@@ -64,15 +64,6 @@ class _MpmdPartitioningArgs:
       `types.MpmdConfig`.
     donate_argnums: A sequence of indices of function arguments whose buffers
       can be donated (reused).
-    input_output_constraints: Constraints that enforce that certain function
-      inputs and outputs have the same mesh assignment and sharding. Each
-      `tuple[int, int]` represents a constraint where the first `int` is the
-      flattened input index and the second `int` is the flattened output index
-      that it is constrained to. Also see `input_output_constraints` in
-      `types.MpmdConfig`.
-    device_type: See `types.MpmdConfig.device_type`.
-    tpu_topology_args_proto: See `types.MpmdConfig.tpu_info`. This is required
-      for TPUs when using GSPMD partitioning.
     partitioning_options: See `types.MpmdConfig.partitioning_options`.
     fragment_merge_rules: A sequence of fragment merge rules. Each merge rule
       contains a sequence of fragment metadata objects that should be merged
@@ -737,14 +728,13 @@ def jit(
 ) -> MpmdWrapped:
   """Partitions a function for MPMD and SPMD parallelism.
 
-  This uses PartIR as the MPMD partitioner and GSPMD as the SPMD partitioner.
-  This aims to have the same args as jax.jit, but at the moment only
-  `donate_argnums` is supported.
+  Uses Shardy MPMD for MPMD partitioning and Shardy SDY for intra-mesh SPMD
+  sharding propagation.
 
   Args:
-    func: Jax function to partition, with one or more named computations which
+    func: JAX function to partition, with one or more named computations which
       can be assigned to different meshes in the topology for MPMD partitioning.
-    mpmd_config: Config specific to Mpmd with PartIR. See `types.MpmdConfig`.
+    mpmd_config: Configuration for Shardy MPMD. See `types.MpmdConfig`.
     in_shardings: See `jax.jit`.
     out_shardings: See `jax.jit`.
     donate_argnums: See `jax.jit`.

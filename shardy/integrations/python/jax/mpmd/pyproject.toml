@@ -33,6 +33,7 @@ classifiers = [
 ]
 
 dependencies = [
+    "immutabledict>=4.0.0",
     "jax>=0.8.0",
     "jaxlib>=0.8.0",
     "jaxtyping>=0.3.3",

@@ -19,7 +19,7 @@ Central registry mapping schedule names to PipelineSchedule objects. Each
 schedule defines fragment merging and ordering using binary predicate functions.
 
 Usage:
-    schedule = get_pipeline_schedule('1F1B')
+    schedule = get_pipeline_schedule('ONE_FWD_ONE_BWD')
     config = make_config(
         topology=topology,
         name_to_mesh_assignment=mesh_assignment,

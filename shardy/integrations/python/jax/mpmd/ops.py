@@ -151,24 +151,24 @@ def named_computation(
 ) -> Callable[..., X]:
   """Returns a callable which has been given a name.
 
-  This operation enables MPMD partitioning in PartIR as it breaks a JAX
+  This operation enables MPMD partitioning in Shardy MPMD by breaking a JAX
   function into multiple sub-computations which can be assigned to different
   meshes.
 
   Example: We can define the following partitioned function:
 
     def f(x: Array, y: Array) -> Tuple[Array, Array]:
-      f1 = partir.named_computation(lambda a: a + a, name="foo")(x)
-      f2_0, f2_1 = partir.named_computation(lambda b: b, b @ y, name="bar")(f1)
+      f1 = mpmd.named_computation(lambda a: a + a, name="foo")(x)
+      f2_0, f2_1 = mpmd.named_computation(lambda b: (b, b @ y), name="bar")(f1)
       return f2_0, f2_1
 
   The array `x` is the input of the first named_computation (called `foo`),
   which returns the result of adding `x` to itself. The result of this op, `f1`,
-  is then passed to the second named_computation (called `bar`), which
-  returns the input tensor and result of a matmul between the named_computations
-  input and a free variable `y` (w.r.t. the named_computation's function).
+  is then passed to the second named_computation (called `bar`), which returns
+  the input tensor and result of a matmul between the named_computation's input
+  and a free variable `y` (w.r.t. the named_computation's function).
 
-  When this function is compiled with partir.mpmd_jit, the user can assign each
+  When this function is compiled with `mpmd.jit`, the user can assign each
   named_computation to a different SPMD mesh, meaning that each
   named_computation becomes a different MPMD program. If both named_computations
   are assigned to the same SPMD mesh, then together they will form a single
@@ -219,7 +219,7 @@ def named_computation_partir_lowering(
     transpose_count: int,
     call_jaxpr: jex.core.Jaxpr,
 ) -> Sequence[ir.Value]:
-  """Lowers a named_computation op to its PartIR:MPMD MLIR counterpart."""
+  """Lowers a named_computation op to its Shardy MPMD MLIR counterpart."""
   if not call_jaxpr.outvars:
     return []
   mpmd.register_dialect(ctx.module_context.context)
@@ -856,7 +856,7 @@ def fori_loop_mpmd_jit_lowering(
   """Lowers a fori_loop primitive when mpmd.jit'ing a function.
 
   `args` include [const_0, ..., const_n, carried_arg_0, ..., carried_arg_m],
-  such that `n + 1 == carried_arguments_start` and because the `partir_mpmd.for`
+  such that `n + 1 == carried_arguments_start` and because the `mpmd.for`
   primitive requires the number of operands to match the number of results, we
   make the loop return all the constants too, even though the respective results
   will be unused. I.e., we lower the `fori` loop to:
@@ -864,13 +864,13 @@ def fori_loop_mpmd_jit_lowering(
    ```mlir
    %consts = const_0, ..., const_n
    %carried_args = carried_arg_0, ..., carried_arg_m
-   partir_mpmd.for (%consts, %carried_args) {iterations = num_iterations : ui32}
+   mpmd.for (%consts, %carried_args) {iterations = num_iterations : ui32}
     (%consts_block_args, %carried_block_args, %index: tensor<ui32>) {
       // %call will return m+1 values which are the carried values of the loop.
       %call:{m+1} = mpmd.call @funcame(%consts_block_args,
                                        %carried_block_args,
                                        %index)
-      return %consts_block_args, %call#0, ..., %call#m
+      mpmd.return %consts_block_args, %call#0, ..., %call#m
     }
   ```
 
@@ -885,10 +885,7 @@ def fori_loop_mpmd_jit_lowering(
     wrap_with_mpmd_call: whether to wrap the body of the loop with an mpmd.call.
       This is necessary for pipeline scheduling which operates on mpmd.calls and
       for mesh inference. When set to false, we use a function call from the
-      `func` dialect. TODO: b/357831621: for now, we lower the body of the loop
-      as an mpmd.call. This is so that we can unroll the loop and make sure that
-      mesh inference and pipeline scheduling will still work. Though, once we
-      fully support the for-loop in our passes, we can remove this code/option.
+      `func` dialect.
 
   Returns:
     The results of the fori_loop ignoring any result that is not part of the

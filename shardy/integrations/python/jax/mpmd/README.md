@@ -10,19 +10,19 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ============================================================================== -->
 
-# Shardy MPMD
+# Shardy MPMD (JAX integration)
 
-Shardy MPMD JAX integration for multi-program multi-data parallelism.
+JAX frontend for Shardy MPMD (Multiple Program, Multiple Data) partitioning.
 
 ## Development Setup
 
-To set up a development environment:
+Requires Python `>=3.11` and `jax`/`jaxlib >= 0.8.0` (with `_sdy_mpmd` support).
 
-1.  **Clone the repository:**
+1.  **Clone the repository and navigate to the package directory:**
 
     ```bash
     git clone https://github.com/openxla/shardy.git
-    cd shardy/integrations/python/jax/mpmd
+    cd shardy/shardy/integrations/python/jax/mpmd
     ```
 
 2.  **Create and activate a virtual environment:**
@@ -46,53 +46,75 @@ To set up a development environment:
 
 ## Usage
 
-Here is a simple "Hello World" example demonstrating how to use Shardy MPMD to define a 2-stage pipeline.
-
-See also https://github.com/openxla/shardy/blob/main/rfcs/2025-06-18-mpmd-rfc-read-only-colab.ipynb
-(We'll convert this to a runnable colab soon...)
+Here is a 2-stage pipeline example that lowers an MPMD program on 8 host CPU
+devices (see `jit_test.py` and `test_utils.py` for more setup examples, and the
+historical
+[MPMD RFC notebook](https://github.com/openxla/shardy/blob/main/rfcs/2025-06-18-mpmd-rfc-read-only-colab.ipynb)
+for background):
 
 ```python
+import os
+
+os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=8'
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from shardy.integrations.python.jax import mpmd
-from shardy.integrations.python.jax.mpmd import stages
+
 
 def mpmd_hello_world():
-  # 1. Define the MPMD function
+  # 1. Define the MPMD function with named computations.
   def mpmd_fn(w1, w2, x):
-    # Stage 1: Matrix multiplication on mesh1
     stage1 = mpmd.named_computation(lambda a: a @ w1, name='stage1')(x)
-    # Stage 2: Matrix multiplication on mesh2
     stage2 = mpmd.named_computation(lambda a: a @ w2, name='stage2')(stage1)
     return stage2
 
-  # 2. Define the configuration (topology and mesh assignment)
-  # In a real scenario, you would define your mesh topology here.
-  # This example assumes a helper or existing topology.
-  # For demonstration, we'll use a mock topology setup.
-  # topology = ...
-  # mpmd_config = mpmd.make_config(
-  #     topology,
-  #     {'stage1': 'mesh1', 'stage2': 'mesh2'}
-  # )
+  # 2. Build a 2-mesh topology (4 devices per mesh) and config.
+  devices = np.array(jax.devices())
+  topology = {
+      'mesh1': jax.sharding.Mesh(devices[:4], ('x',)),
+      'mesh2': jax.sharding.Mesh(devices[4:], ('x',)),
+  }
+  mpmd_config = mpmd.make_config(
+      topology,
+      {'stage1': 'mesh1', 'stage2': 'mesh2'},
+  )
 
-  # NOTE: For this example to run, you need a valid topology.
-  # See tests/jit_test.py for full setup details.
+  # 3. Lower the MPMD function to MLIR.
+  lowered: mpmd.Lowered = mpmd.jit(mpmd_fn, mpmd_config).lower(
+      np.ones((3, 5), dtype=jnp.float32),
+      np.ones((5, 7), dtype=jnp.float32),
+      np.ones((10, 3), dtype=jnp.float32),
+  )
+  print(lowered.as_text())
 
-  # 3. JIT compile and lower
-  # lowered: stages.MpmdLowered = mpmd.jit(mpmd_fn, mpmd_config).lower(
-  #     np.ones((3, 5), dtype=jnp.float32),
-  #     np.ones((5, 7), dtype=jnp.float32),
-  #     np.ones((10, 3), dtype=jnp.float32),
-  # )
-
-  # 4. Compile (requires Pathways backend)
+  # 4. Compile and run (requires a multi-mesh runtime backend).
   # compiled = lowered.compile()
+
+
+mpmd_hello_world()
 ```
 
-## Concepts
+## Key APIs
 
--   **`mpmd.named_computation`**: Wraps a function to be executed on a specific named mesh.
--   **`mpmd.make_config`**: Creates a configuration object binding stage names to mesh names in the topology.
--   **`mpmd.jit`**: JIT compiles the MPMD function, handling the partitioning and communication between stages.
+-   **`mpmd.named_computation`**: Attaches a name to a JAX sub-computation so
+    it can be assigned to a mesh (and optional pipeline stage) in `make_config`.
+-   **`mpmd.named_tensor`**: Attaches a name to an intermediate tensor for
+    explicit mesh assignment.
+-   **`mpmd.make_config`**: Builds an `mpmd.Config` binding computation and
+    tensor names to meshes in a `Topology`, along with optional
+    `name_to_stage_assignment`, `input_mesh_assignment`,
+    `output_mesh_assignment`, `partitioning_options`,
+    `read_input_output_mesh_from_shardings`, and `pipeline_schedule`.
+-   **`mpmd.jit`**: Traces, lowers, and partitions an MPMD function using
+    Shardy MPMD and SDY propagation (supporting `in_shardings`, `out_shardings`,
+    `donate_argnums`, `keep_unused`, and `override_func_name`).
+-   **Additional primitives**: `mpmd.broadcast`, `mpmd.reduce`, `mpmd.call`,
+    `mpmd.fori_loop`, and `mpmd.enumerated_for`.
+-   **Pipeline schedules**: `pipeline_registry.get_pipeline_schedule(...)`
+    (imported via
+    `from shardy.integrations.python.jax.mpmd import pipeline_registry`; for
+    example `'ONE_FWD_ONE_BWD'`, `'GPIPE'`, `'CIRCULAR'`, `'ZERO_BUBBLE_H1'`,
+    etc.) and custom merge rules via `mpmd.FragmentInfo` /
+    `mpmd.FragmentMergeRule`.
