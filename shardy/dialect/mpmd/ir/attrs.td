@@ -50,8 +50,10 @@ def Mpmd_Topology : AttrDef<Mpmd_Dialect, "Topology"> {
 def Mpmd_UserOrigin : AttrDef<Mpmd_Dialect, "UserOrigin"> {
   let mnemonic = "user_origin";
   let summary = "Origin of user-specified computation.";
-  let parameters = (ins "::mlir::StringAttr":$userName,
-                        "int64_t":$transposeCount);
+  let parameters = (ins
+    AttrParameter<"::mlir::StringAttr", "user-provided computation name">:$userName,
+    AttrParameter<"int64_t", "AD transpose count (0 for forward, >0 for transposed/backward)">:$transposeCount
+  );
   let assemblyFormat = "`<` $userName `` custom<OptionalTransposeCount>($transposeCount) `>`";
 
   let extraClassDeclaration = [{
@@ -107,6 +109,10 @@ def Mpmd_MeshesWithOrigins : ArrayOfAttr<Mpmd_Dialect,
                                  "MeshesWithOrigins", "meshes_with_origins",
                                  "MeshWithOriginsAttr"> {
   let summary = "A list of meshes with their origins.";
+  let description = [{
+    An ordered list of `#mpmd.mesh_with_origins` attributes used during mesh
+    inference to track candidate meshes and their origins.
+  }];
   let assemblyFormat = "`<` (`>`) : ($value^ `>`)?";
 }
 

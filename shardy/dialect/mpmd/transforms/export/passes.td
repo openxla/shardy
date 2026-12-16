@@ -18,22 +18,19 @@ include "mlir/Pass/PassBase.td"
 def LowerToFragmentCallsPass : Pass<"mpmd-lower-to-fragment-calls", "ModuleOp"> {
   let summary = "Lowers MPMD fragments to fragment calls and functions.";
   let description = [{
-    Replaces all fragments with fragment calls.
+    Replaces all `mpmd.fragment` ops with `mpmd.fragment_call` ops and outlines
+    their bodies into callee `func.func` definitions.
 
-    This pass creates a function for every group of fragments that have an
-    identical body and mesh shape, with the name of the first encountered
-    fragment in the group as the symbol name, and adds it to the symbol table.
+    Fragments are deduplicated into groups that share the same mesh name,
+    `arg_attrs`, `res_attrs`, and equivalent body. Each group lowers to one
+    callee function named `p<group_id>_<call_sites_summary>.<module_name>`
+    (with any leading `jit_` stripped from `<module_name>` and the prefix
+    truncated to 200 characters).
 
-    The body of each function is extracted from the body of the first
-    encountered fragment in the respective group, and the mesh shape is taken
-    from the topology by the mesh name of that fragment. If the fragment has
-    argument attributes about input-output aliasing, they will be assigned to
-    the argument attributes of the lowered function.
-
-    Since functions must have unique names, this pass appends an index to the
-    name of all but the first function with the same original name, i.e., the
-    ith function with name "some_name" for i > 0 will have the name
-    "some_name_i".
+    The lowered function copies `arg_attrs`, `res_attrs`, and the maximum
+    `reserved_hbm_bytes` across the group, attaches `sdy.sharding` attributes
+    derived from the `MeshTensorType` operands and results, and rewrites nested
+    `sdy.manual_computation` shardings to reference the fragment mesh.
   }];
   let dependentDialects = ["mlir::mpmd::MpmdDialect", "mlir::sdy::SdyDialect"];
 
@@ -51,7 +48,7 @@ def MarkAliasingAndDonationPass :
     can be aliased with an output or donated. Each input that can be aliased
     will have a `tf.aliasing_output` attribute. Otherwise, a
     `jax.buffer_donor = true` attribute. For example, `{arg_attrs =
-    \[{tf.aliasing_output = 0 : i32}, {jax.buffer_donor = true}, {}\]}` shows
+    [{tf.aliasing_output = 0 : i32}, {jax.buffer_donor = true}, {}] # "}]" # [{}` shows
     the first input can be aliased with output 0, the second input can be
     donated so that XLA will find an aliased output, and the third input can't
     be aliased or donated.
@@ -63,7 +60,7 @@ def MarkFragmentReservedMemoryPass :
   let summary = "Mark each fragment with the amount of memory that needs to be "
                 "reserved for compilation.";
   let description = [{
-    Assigns an `reserved_hbm_bytes` attribute to each fragment which will tell
+    Assigns a `reserved_hbm_bytes` attribute to each fragment which will tell
     XLA how many bytes to keep around while compiling each fragment. By keeping
     track of live tensors on a mesh, XLA will know of actual minimum memory
     usage at the time of execution, and we can prevent it from applying
@@ -79,7 +76,7 @@ def MarkInputOutputWithLayoutsPass :
                 "args/results.";
   let description = [{
     Propagates `mhlo.layout_mode` attributes from program inputs to fragments
-    that are consumers of program input, and propagate `mhlo.layout_mode`
+    that are consumers of program input, and propagates `mhlo.layout_mode`
     attributes from program outputs to fragments that are output producers.
     If a program argument is returned then `mhlo.layout_mode` is propagated
     to/from program results. Inputs, outputs and fragment arguments/results
@@ -87,12 +84,12 @@ def MarkInputOutputWithLayoutsPass :
     layout if the destination device platform is "cpu".
 
     If a program argument is set to AUTO layout and is used in multiple
-    fragments, then we set it to be the DEFAULT layout to setup consistent
+    fragments, then we set it to be the DEFAULT layout to set up consistent
     layout across fragments.
 
     If program output, and also is a fragment result, is set to AUTO layout
     and used in other fragments as an input, we also set it to be the DEFAULT
-    layout to setup consistent layout across fragments.
+    layout to set up consistent layout across fragments.
   }];
 }
 
@@ -104,7 +101,7 @@ def MarkOffloadedInputOutputPass :
   let description = [{
     Marks fragment args and results with attributes to identify which values
     live in host memory, so that this information can be used by XLA. Also marks
-    the entrypoint func args and results so that Pathways can use this
+    the entrypoint func args and results so that the runtime can use this
     information.
   }];
 }
@@ -113,8 +110,8 @@ def DelayInferredFragmentsPass :
         PassBase<"mpmd-delay-inferred-fragments", "DistributedFunctionPass"> {
   let summary = "Delays inferred fragments to be executed as late as possible.";
   let description = [{
-     Moves inferred fragments to be executed as late as possible, i.e., right
-     before their first consumer.
+     Moves inferred fragments on entry-point functions to be executed as late
+     as possible, i.e., right before their first consumer.
   }];
 }
 
@@ -122,9 +119,9 @@ def DelayTransfersFromCpuPass :
         PassBase<"mpmd-delay-transfers-from-cpu", "DistributedFunctionPass"> {
   let summary = "Delays transfers from CPU to be executed as late as possible.";
   let description = [{
-    Moves cpu-to-device transfer ops right before their first consumer. This
-    means postponing the allocation of memory for the transferred buffers, which
-    can be beneficial for HBM usage.
+    Moves CPU-to-device and `pinned_host`-to-device transfer ops on entry-point
+    functions right before their first consumer. This postpones allocating
+    device memory for the transferred buffers, which can reduce peak HBM usage.
   }];
 }
 
@@ -132,11 +129,15 @@ def ValidateNoReshardsPass :
         PassBase<"mpmd-validate-no-reshards", "DistributedFunctionPass"> {
   let summary = "Validates that no reshard-only fragments exist.";
   let description = [{
-    A reshard-only fragment is a fragment that contains only a `mpmd.return` of
-    one of its arguments. These fragments usually indicate an unexpected reshard.
+    Runs after `-mpmd-lower-to-fragment-calls` and inspects `mpmd.fragment_call`
+    ops for reshard-only fragments: a fragment call whose callee `func.func`
+    contains only a `func.return` returning block arguments. These fragments
+    usually indicate an unexpected reshard.
 
-    By default, this pass emits a warning for each such fragment. If
-    `fail-on-reshard-only-fragments` is set, it emits an error and fails.
+    By default, this pass emits a warning for each inferred reshard-only
+    fragment call. If `fail-on-reshard-only-fragments` is set, or if the
+    reshard-only fragment call has a non-empty `origin` (user-defined), it emits
+    an error and fails.
   }];
 
   let options = [
@@ -150,16 +151,19 @@ def ValidateNoBackwardDepsPass :
         PassBase<"mpmd-validate-no-backward-deps", "DistributedFunctionPass"> {
   let summary = "Validates no backward dependencies exist in forward-only programs.";
   let description = [{
-    Checks that every data dependency between fragment calls goes from a
-    lexicographically earlier mesh name to a later one. A backward dependency
+    Checks that every data dependency between fragment calls goes from an
+    earlier mesh to a later mesh according to numeric-suffix-first mesh name
+    ordering (for example, `"mesh2"` comes before `"mesh10"`, falling back to
+    lexicographic order when numeric suffixes are absent). A backward dependency
     creates pipeline bubbles.
 
-    By default, this pass emits a warning for each such dependency. If
+    By default, this pass emits a warning for each backward dependency. If
     `fail-on-backward-deps` is set, it emits an error and fails.
 
-    This pass only applies to forward-only programs, i.e., programs where all
-    fragments have a transpose count of 0. Programs with backward fragments
-    (transpose count != 0) are skipped.
+    This pass expects forward-only programs (where all fragments have a
+    transpose count of 0). Programs containing backward fragments (transpose
+    count != 0) are skipped when `fail-on-backward-deps` is false, and emit an
+    error and fail when `fail-on-backward-deps` is true.
   }];
   let options = [
     Option<"failOnBackwardDeps", "fail-on-backward-deps", "bool",
@@ -188,10 +192,16 @@ def ValidateNoInferredFragmentsPass :
         PassBase<"mpmd-validate-no-inferred-fragments", "DistributedFunctionPass"> {
   let summary = "Validates that no inferred fragments exist.";
   let description = [{
-    Checks that all inferred fragments have been merged.
+    Checks that all inferred fragments (identified via `mpmd.inferred_by`) have
+    been merged.
 
-    By default, this pass emits an error if any inferred fragment remains. If
-    `fail-on-inferred-fragments` is set to false, it emits a warning instead.
+    By default (`fail-on-inferred-fragments=true`), this pass emits an error if
+    any inferred fragment remains, except for a small set of compiler-inferred
+    origins (`uniquify`, `infer_mesh_wrap_meshless_ops`, `extract_reshards`,
+    `infer_mesh_wrap_resultless_ops`, `infer_mesh_convert_reduce_ops`, and
+    `introduce_transfers`) that currently emit warnings only. If
+    `fail-on-inferred-fragments` is set to false, all remaining inferred
+    fragments emit warnings instead.
   }];
   let options = [
     Option<"failOnInferredFragments", "fail-on-inferred-fragments", "bool",
@@ -204,8 +214,8 @@ def ValidateNoParamTransfersPass :
         PassBase<"mpmd-validate-no-param-transfers", "DistributedFunctionPass"> {
   let summary = "Validates that no parameter tensors are transferred across meshes.";
   let description = [{
-    Checks that TransferOps do not transfer tensors whose JAX location info
-    matches a configurable pattern (default: "params['transformer"). Such
+    Checks that `TransferOp`s do not transfer tensors whose JAX location info
+    contains a configurable substring (default: `"params['transformer"`). Such
     transfers typically indicate that model parameters are being erroneously
     moved across meshes.
 
@@ -218,8 +228,8 @@ def ValidateNoParamTransfersPass :
            "Whether to emit an error (and fail) instead of a warning (default: false).">,
     Option<"paramPattern", "param-pattern", "std::string",
            /*default=*/"\"params['transformer\"",
-           "Pattern to match against the location info of transferred "
-           "tensors.">,
+           "Substring pattern to match against the location info of "
+           "transferred tensors.">,
   ];
 }
 

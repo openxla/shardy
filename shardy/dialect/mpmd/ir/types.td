@@ -31,18 +31,27 @@ def Mpmd_MeshTensorType : Mpmd_Type<"MeshTensor", "mesh_tensor",
   [DeclareTypeInterfaceMethods<ShapedTypeInterface>]> {
   let summary = "mesh tensor type";
   let description = [{
-    Assigns a RankedTensorType to a specific SPMD mesh in the program's
+    Assigns a `RankedTensorType` to a specific SPMD mesh in the program's
     MPMD topology of meshes.
-    The type holds an optional sharding that specifies how the tensor is
-    sharded w.r.t to the SPMD mesh.
-    If the sharding is not present the tensor is fully replicated.
+
+    The type holds an optional `sharding` (`#sdy.sharding`) specifying how the
+    tensor is sharded with respect to that SPMD mesh (if omitted, the tensor is
+    fully replicated), and an optional `memory_kind` string (such as `"device"`
+    or `"pinned_host"`) specifying where the tensor resides.
+
+    Example:
+
+    ```mlir
+    !mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>>
+    !mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>, sharding=<@mesh, [{?}, {"y"}] # "}]" # [{>, memory_kind="pinned_host">
+    ```
   }];
 
   let parameters = (ins
     StringRefParameter<"mesh name">:$mesh_name,
     TypeParameter<"::mlir::RankedTensorType", "ranked tensor type">:$ranked_tensor_type,
-    OptionalParameter<"::mlir::sdy::TensorShardingAttr">:$sharding,
-    OptionalParameter<"::mlir::StringAttr">:$memory_kind
+    OptionalParameter<"::mlir::sdy::TensorShardingAttr", "optional SPMD sharding on the mesh">:$sharding,
+    OptionalParameter<"::mlir::StringAttr", "optional memory kind (e.g. \"device\", \"pinned_host\")">:$memory_kind
   );
 
   let hasCustomAssemblyFormat = 1;

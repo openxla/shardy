@@ -13,14 +13,16 @@ since we are stripping shardings away from constants in
 
 _Moves shardings from op attrs to `!mpmd.mesh_tensor` types._
 
-Moves shardings from the attributes of MPMD ops (e.g. fragments, transfer)
-to the `MeshTensorType` of their results. Assuming we apply SDY propagation
-before this pass, the SPMD shardings are attached to the op's attributes.
-This pass moves the sharding to `MeshTensorType`s since later passes require
-the type to contain a sharding.
+Moves shardings from the attributes of MPMD ops (such as `mpmd.fragment`,
+`mpmd.transfer`, and `mpmd.for`) and `func.func` arguments/results onto the
+corresponding `MeshTensorType`s. Assuming SDY propagation ran before this
+pass, the SPMD shardings are stored on op/function attributes; this pass
+moves them onto `MeshTensorType`s as required by later passes.
 
-This pass also removes any sharding from ops that don't have a
-`MeshTensorType`, i.e., ops inside `mpmd.fragment` ops.
+This pass also removes `sdy.sharding` attributes from ops inside
+`mpmd.fragment` bodies that do not have a `MeshTensorType`, except for
+`stablehlo.send` and `stablehlo.recv` ops whose `sdy.sharding` attributes
+are preserved.
 
 ### `-mpmd-enforce-user-shardings`
 
@@ -28,7 +30,7 @@ _Enforces the user specified shardings for inputs and outputs._
 
 Enforces the input and output shardings of fragments that take function
 arguments or produce function results respectively, to be the ones specified
-by the user, i.e., the input and outputs shardings of the function.
+by the user, i.e., the input and output shardings of the function.
 
 After this pass, fragment and transfer users of function arguments and
 producers of function results should have the same shardings as the ones
@@ -64,9 +66,9 @@ _Populates unreduced out shardings for fragments._
 
 Iterates through each fragment, looks at its return values, checks if that
 value has an unreduced axis sharding constraint, and if so, amends the
-fragment `out_sharding` attribute to have the unreduced sharding.
+fragment `out_shardings` attribute to have the unreduced sharding.
 
-If the `out_sharding` attribute doesn't exist, it is added with default
+If the `out_shardings` attribute doesn't exist, it is added with default
 replicated shardings (with the exception of the unreduced axes).
 
 This is needed because the SDY propagation pipeline does not populate the
@@ -76,7 +78,7 @@ instead of SDY.
 
 ### `-mpmd-simplify-program`
 
-_Removes redundant arg/results from fragments._
+_Removes redundant args/results from fragments and loops._
 
 Simplifies a fragment or loop, its operands and results, and their
 corresponding block arguments and return values.
