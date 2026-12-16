@@ -9,49 +9,70 @@ both systems, and the shared experience of both teams and users.
 
 -   More control and predictability for users by combining GSPMD's propagation
     with PartIR's incremental partitioning.
--   New features driven by shared experience, e.g. novel support for reshapes
-    which notoriously generate extra communication unless users know how to work
-    around them.
--   Better usability and debuggability to increase end-user velocity, e.g. by
-    using an axis-based sharding representation.
--   A simple, open source codebase using MLIR, with a broader set of active
-    contributors (internal, external, and across various time zones) to support
-    users.
+-   New features driven by shared experience, such as sub-axis splitting for
+    operations like `reshape`, which often generate extra communication unless
+    users work around them manually.
+-   Better usability and debuggability to increase end-user velocity, including
+    an axis-based sharding representation, sharding origin tracking, and
+    propagation edge tracing.
+-   A clean, open-source codebase built on MLIR, with dialect-agnostic
+    interfaces that let any dialect participate in sharding propagation and
+    partitioning.
 
 ## Components
 
-*   Sharding Representation: An axis-based sharding representation that is bound
-    to a specific logical mesh (out of potentially multiple meshes), and
-    supports constraining dimension shardings and axes, splitting axes for
-    operations like reshape, priorities for incremental partitioning, and more.
-*   Compiler APIs: A set of compiler components that can be used alongside the
-    sharding representation to influence sharding propagation.
-    *   Input/output shardings - attach a sharding to an input or output of the
-        main function, to indicate that this is how the input/output tensor
-        should be sharded when given-to/returned-from the function.
-    *   Sharding Constraint - attach a sharding to an intermediate tensor (e.g.
-        the result of a matmul) to indicate that this is how that tensor, or a
-        subset of its uses, should be sharded.
-    *   Shard As/Like - group multiple tensors by an ID to indicate that they
-        should be sharded in the same way.
-    *   Manual Computation - Encloses a sub-computation that is manually
-        partitioned using a subset of mesh axes, where the shardings along those
-        manual axes are specified for all inputs and outputs, and inside the
-        sub-computation the tensor types are local w.r.t those shardings.
-*   Sharding Propagation: A propagation algorithm which combines user priorities
-    and sharding constraints, with compiler cost-models and heuristics:
-    *   User defined priorities, e.g. do batch parallelism then ZeRO
-    *   Op-based priorities, e.g. element-wise ops first then matmuls, etc.
-    *   More fine grained heuristics, e.g. prefer batch dimensions.
-*   SPMD Partitioner: A component which lowers sharding propagation decisions by
-    partitioning the program into a SPMD program, adding the necessary data
-    movement/formatting and collective operations in the process.
-    *   Short term, the initial implementation will use the current GSPMD SPMD
-        partitioner.
-    *   Long term, we plan to create a new MLIR-based SPMD partitioner.
+-   [Sharding Representation](sharding_representation.md): An axis-based
+    sharding representation bound to one or more logical meshes (named,
+    inlined, or single-device). It supports open and closed dimension shardings,
+    sub-axes, explicit replicated and unreduced axes, and per-dimension
+    priorities for incremental partitioning.
+-   [Compiler APIs](compiler_api.md): Compiler operations and attributes used
+    alongside the sharding representation to guide sharding propagation:
+    -   Input and output shardings: attach shardings to function arguments or
+        results to specify how tensors enter or leave a function.
+    -   Sharding Constraint (`sdy.sharding_constraint`): attach a sharding to
+        an intermediate tensor (or a subset of its uses).
+    -   Sharding Group (`sdy.sharding_group`): group multiple tensors by a
+        `group_id` so they receive the same sharding.
+    -   Propagation Barrier (`sdy.propagation_barrier`): restrict propagation
+        direction (forward, backward, or none) across a tensor boundary.
+    -   Named Computation (`sdy.named_computation`): group operations into a
+        named sub-computation with explicit input and output shardings.
+    -   Manual Computation (`sdy.manual_computation`): enclose a manually
+        partitioned sub-computation over a subset of mesh axes, where tensor
+        shapes inside the body are local with respect to those manual axes.
+    -   Explicit Reshard (`sdy.reshard`): explicitly reshard a tensor from its
+        current sharding to a target sharding.
+-   [Sharding Propagation](propagation.md): A propagation algorithm that
+    combines user priorities and sharding constraints with op-based priorities
+    and conflict-resolution heuristics, along with conservative propagation and
+    debug metadata for inspecting sharding origins and propagation edges:
+    -   User-defined priorities (for example, batch parallelism before ZeRO).
+    -   Op-based priorities (for example, elementwise ops before contractions).
+    -   Fine-grained conflict-resolution heuristics (for example, preferring
+        larger or batch dimensions).
+-   [SPMD Partitioner](spmd_partitioner.md): An MLIR-based SPMD partitioner,
+    ready for use, that lowers propagated shardings into an SPMD program with
+    per-device local tensor shapes. It inserts explicit reshards, resolves
+    permutation factors with halo exchanges, lowers and optimizes collectives,
+    pads non-divisible dimensions, resolves single-device shardings, and
+    converts global shapes to local shapes. Callers can also stop at earlier
+    partitioner stages to interoperate with GSPMD.
+-   [Automatic Partitioner](automatic_partitioner.md): An extension hook
+    (`AutoPartitionerRegistry`) for running a cost-model-driven automatic
+    partitioner after user sharding propagation.
+-   [Dialect-Agnostic Interfaces](dialect_agnostic_sharding.md): MLIR
+    interfaces (`ShardingRuleOpInterface`, `ShardableDataFlowOpInterface`,
+    `PartitioningOpInterface`, and `CollectiveOpInterface`) for integrating
+    custom dialects into propagation and partitioning.
+-   [Shardy MPMD](mpmd/overview.md): A multi-mesh MPMD dialect, pass pipeline
+    (mesh inference, pipeline scheduling, intra-mesh SDY propagation, and
+    fragment export), and JAX frontend for partitioning programs across
+    multiple homogeneous or heterogeneous meshes.
 
 ## Code repository
 
-The Shardy project is in active development, and we seek feedback from the open
-source community. The Shardy code is available at
-https://github.com/openxla/shardy.
+The Shardy code is available at <https://github.com/openxla/shardy>. Report
+issues or request features on
+[GitHub Issues](https://github.com/openxla/shardy/issues), or join discussions
+on the [OpenXLA Discord](https://discord.gg/ZKXq7b3V8A).
