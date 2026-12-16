@@ -501,8 +501,9 @@ std::pair<Attribute, int64_t> getReplicaGroupsAndSize(
   return {replicaGroups, groupSize};
 }
 
-// Returns whether the op introduces partial results related to the given
-// reductionAxes for its operands with kReduction factors.
+// Returns the reduction op if the op introduces partial results related to the
+// given reductionAxes for its operands with kReduction factors, or std::nullopt
+// otherwise.
 //
 // The op introduces partial results if either:
 //   - The result's sharding has unreduced axes containing reductionAxes, or
@@ -514,10 +515,9 @@ std::pair<Attribute, int64_t> getReplicaGroupsAndSize(
 // with the current StableHLO ops.
 //
 // Precondition: 'mesh' must be non-null.
-bool doesOpIntroducePartialResult(Operation* op,
-                                  ArrayRef<AxisRefAttr> reductionAxes,
-                                  StringRef opName, MeshAttr mesh,
-                                  const GlobalToLocalTypeConverter* converter) {
+std::optional<ReductionOp> getPartialResultReductionOp(
+    Operation* op, ArrayRef<AxisRefAttr> reductionAxes, StringRef opName,
+    MeshAttr mesh, const GlobalToLocalTypeConverter* converter) {
   SDY_CHECK(mesh);
   auto containsReductionAxes = [&](ArrayRef<AxisRefAttr> axes) {
     if (axes.empty()) {
@@ -543,25 +543,37 @@ bool doesOpIntroducePartialResult(Operation* op,
   Value res = op->getResult(0);
   TensorShardingAttr resSharding = converter->getSharding(res);
   if (resSharding && containsReductionAxes(resSharding.getUnreducedAxes())) {
-    return true;
+    return resSharding.getReductionOp();
   }
 
   // Otherwise, if the op is fed directly into an AllReduce or ReduceScatter on
-  // reductionAxes, we consider it introduce a partial result and the upstream
-  // passes forgot to properly annotate the result with unreduced axes.
-  return llvm::any_of(res.getUsers(), [&](Operation* user) {
+  // reductionAxes, we consider it to introduce a partial result and the
+  // upstream passes forgot to properly annotate the result with unreduced axes.
+  for (Operation* user : res.getUsers()) {
     if (auto allReduce = dyn_cast<sdy::AllReduceOp>(user)) {
-      return containsReductionAxes(allReduce.getReductionAxes());
+      if (containsReductionAxes(allReduce.getReductionAxes())) {
+        return allReduce.getReductionOp();
+      }
     }
     if (auto reduceScatter = dyn_cast<sdy::ReduceScatterOp>(user)) {
       SmallVector<AxisRefAttr> reduceScatterAxes;
       for (AxisRefListAttr axesList : reduceScatter.getReduceScatterAxes()) {
         llvm::append_range(reduceScatterAxes, axesList.getValue());
       }
-      return containsReductionAxes(reduceScatterAxes);
+      if (containsReductionAxes(reduceScatterAxes)) {
+        return reduceScatter.getReductionOp();
+      }
     }
-    return false;
-  });
+  }
+  return std::nullopt;
+}
+
+bool doesOpIntroducePartialResult(Operation* op,
+                                  ArrayRef<AxisRefAttr> reductionAxes,
+                                  StringRef opName, MeshAttr mesh,
+                                  const GlobalToLocalTypeConverter* converter) {
+  return getPartialResultReductionOp(op, reductionAxes, opName, mesh, converter)
+      .has_value();
 }
 
 ValueRange createAllReduceForUnreducedAxes(
@@ -3593,14 +3605,13 @@ class StablehloGatherOpPattern
         RankedTensorType::get(resultType.getShape(), rewriter.getI1Type()),
         mask, bcastDims);
 
-    TensorShardingAttr resSharding = getSharding(op.getResult());
-    bool introducesPartialResult = doesOpIntroducePartialResult(
+    std::optional<ReductionOp> partialReductionOp = getPartialResultReductionOp(
         op, reductionAxes, "gather", mesh, converter);
-    ReductionOp reductionOp =
-        resSharding ? resSharding.getReductionOp() : ReductionOp::SUM;
+    bool introducesPartialResult = partialReductionOp.has_value();
+    ReductionOp reductionOp = partialReductionOp.value_or(ReductionOp::SUM);
 
     RankedTensorType origType = resultType;
-    if (!introducesPartialResult && reductionOp == ReductionOp::SUM) {
+    if (!introducesPartialResult) {
       resultType = getZeroMaskedSumType(origType, rewriter);
       result = bitcastToType(loc, result, resultType, rewriter);
     }
