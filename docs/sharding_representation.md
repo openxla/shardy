@@ -16,25 +16,27 @@ Sharding representation can either be:
 ### Basic structure
 
 A logical mesh is a multi-dimensional view of devices, defined by a list of axis
-names and sizes.
+names and sizes (and optionally a custom ordering of logical device IDs).
 
-The proposed sharding representation is bound to a specific logical mesh by its
-name, and can only reference axis names from that mesh. The sharding of a tensor
-specifies along which axes (of a specific logical mesh) each dimension of the
-tensor is sharded, ordered from major to minor. The tensor is replicated along
-all other axes of the mesh.
+The sharding representation is bound to a specific logical mesh, either by
+symbol name (`@mesh_name`) or as an inlined mesh (`mesh<...>`), and can only
+reference axis names from that mesh. The sharding of a tensor specifies along
+which axes each dimension of the tensor is sharded, ordered from major to minor.
+Any axis that does not shard a dimension is replicated unless marked as
+[unreduced](#unreduced-axes).
 
 Let's explore the sharding representation with a simple rank 2 tensor and 4
 devices.
 
-We first reshape the 4 devices `[0, 1, 2, 3]` into a 2-d array `[[0, 1], [2,
+We first reshape the 4 devices `[0, 1, 2, 3]` into a 2D array `[[0, 1], [2,
 3]]` to create a mesh with 2 axes:
 
-```c++
-@mesh_dm = <["d"=2, "m"=2]>
+```mlir
+sdy.mesh @mesh_dm = <["d"=2, "m"=2]>
 ```
 
-Where `"d"` represents the rows of the 2D matrix, while `"m"` the columns.
+Where `"d"` represents the rows of the 2D matrix, while `"m"` represents the
+columns.
 
 We can then shard the following rank 2 tensor `[[a, b], [c, d]]` as follows:
 
@@ -43,24 +45,26 @@ We can then shard the following rank 2 tensor `[[a, b], [c, d]]` as follows:
 ### Other key components
 
 *   [**Open/Closed dimensions**](#openclosed-dimensions) - dimensions can either
-    be open - can be further sharded on available axes; or closed - are fixed
-    and can't be changed.
-*   [**Explicitly replicated axes**](#explicitly-replicated-axes) - all axes
-    that are not used to shard a dimension are implicitly replicated, but the
-    sharding can specify axes that are explicitly replicated and therefore
-    cannot be used to shard a dimension later on.
+    be open (available for propagation to shard further on unused axes) or
+    closed (fixed so propagation cannot add more axes).
+*   [**Explicitly replicated axes**](#explicitly-replicated-axes) - axes that
+    do not shard a dimension and are not unreduced are implicitly replicated,
+    but a sharding can mark axes as explicitly replicated so propagation cannot
+    use them to shard a dimension later.
+*   [**Unreduced axes**](#unreduced-axes) - axes along which a tensor holds
+    partial values that still need to be reduced (for example, `sum`, `max`, or
+    `min`) before reading the full tensor value.
 *   [**Axis splitting and sub-axes**](#axis-splitting-and-sub-axes) - a (full)
-    mesh axis can be split into multiple sub-axes that can be individually used
-    to shard a dimension or be explicitly replicated.
-*   [**Multiple logical meshes**](#multiple-logical-meshes) - different
-    shardings can be bound to different logical meshes, which can have different
-    axes or even a different order of logical device ids.
+    mesh axis can be split into multiple sub-axes that can individually shard a
+    dimension, be explicitly replicated, or be unreduced.
+*   [**Multiple, inlined, and single-device meshes**](#multiple-inlined-and-single-device-meshes) -
+    different shardings can bind to different logical meshes (named or inlined),
+    including empty placeholder meshes and single-device meshes.
 *   [**Priorities**](#priorities) - to partition a program incrementally,
-    priorities can be attached to dimension shardings, which determine in which
-    order per-dimension sharding constraints will be propagated throughout the
-    module.
+    priorities can be attached to dimension shardings to control the order in
+    which per-dimension sharding constraints propagate across the module.
 *   [**Dimension sharding divisibility**](#dimension-sharding-divisibility) - a
-    dimension can be sharded on axes whose product of sizes doesn't divide the
+    dimension can be sharded on axes whose product of sizes does not divide the
     dimension size.
 
 ## Detailed Design
@@ -69,31 +73,36 @@ We expand the basic structure and each key component in this section.
 
 ### Basic structure
 
-The dimension shardings tell us for each dimension of the tensor, along which
-axes (or [sub-axes](#axis-splitting-and-sub-axes)) it is sharded from major to
-minor. All other axes that don't shard a dimension are implicitly replicated (or
+The dimension shardings specify, for each dimension of the tensor, which axes
+(or [sub-axes](#axis-splitting-and-sub-axes)) shard it from major to minor. All
+other axes that neither shard a dimension nor appear in
+[unreduced axes](#unreduced-axes) are implicitly replicated (or
 [explicitly replicated](#explicitly-replicated-axes)).
 
 We will start with a simple example and extend it as we describe additional
 features.
 
-```c++
-@mesh_xyz = <["x"=2, "y"=4, "z"=2]>
+```mlir
+sdy.mesh @mesh_xyz = <["x"=2, "y"=4, "z"=2]>
 
 // The 1st tensor dimension is sharded along axis "x" and the 2nd tensor
 // dimension is sharded along axis "z" then further along axis "y".
-// The local shape of this tensor (i.e. the shape on a single device),
-// would be tensor<2x1xf32>.
-sharding<@mesh_xyz, [{"x"}, {"z", "y"}]> : tensor<4x8xf32>
+// The local shape of this tensor (the shape on a single device) is
+// tensor<2x1xf32>.
+#sdy.sharding<@mesh_xyz, [{"x"}, {"z", "y"}]> : tensor<4x8xf32>
 ```
 
 #### Invariants
 
-*   The number of dimension shardings must match the rank of the tensor.
+*   For a ranked tensor with a non-single-device mesh, the number of dimension
+    shardings must match the rank of the tensor. (Unranked tensors cannot have
+    a sharding. Non-shaped types, as well as single-device shardings, must have
+    rank 0 `[]` with no replicated or unreduced axes.)
 *   All axis names must exist in the referenced mesh.
-*   Axes or sub-axes can only appear once in the sharding representation (each
-    one either shards a dimension or is
-    [explicitly replicated](#explicitly-replicated-axes)).
+*   Each axis or sub-axis can appear at most once in the sharding
+    representation across dimension shardings,
+    [explicitly replicated axes](#explicitly-replicated-axes), and
+    [unreduced axes](#unreduced-axes).
 
 ### Open/closed dimensions
 
@@ -102,11 +111,11 @@ Each dimension of a tensor can either be open or closed.
 #### Open
 
 An open dimension is open for propagation to further shard it along additional
-axes, i.e. the specified dimension sharding doesn't have to be the final
-sharding of that dimension. This is similar (but not exactly the same as) to
-GSPMD's `unspecified_dims`.
+axes, i.e., the specified dimension sharding does not have to be the final
+sharding of that dimension. This is similar (but not identical) to GSPMD's
+`unspecified_dims`.
 
-If a dimension is open we add a `?` following the axes that the dimension is
+If a dimension is open, we add a `?` following the axes that the dimension is
 already sharded on (see example below).
 
 Note that no sharding attribute on a tensor is equivalent to a fully open tensor
@@ -114,61 +123,80 @@ sharding.
 
 #### Closed
 
-A closed dimension is one that isn't available for propagation to add further
-sharding to, i.e. the specified dimension sharding is the final sharding of that
-dimension and it can't be changed. A common use case of this is how GSPMD
-(usually) doesn't modify the input/output arguments of a module, or how with
-`jax.jit`, the user specified `in_shardings` are static - they can't change.
+A closed dimension is one that is not available for propagation to add further
+sharding to, i.e., the specified dimension sharding is the final sharding of
+that dimension and cannot be changed. A common use case is `jax.jit`, where
+user-specified `in_shardings` are fixed.
 
-We can extend the example from above to have an open dimension and a closed
+We can extend the example from above to have a closed dimension and an open
 dimension.
 
-```c++
-@mesh_xyz = <["x"=2, "y"=4, "z"=2]>
+```mlir
+sdy.mesh @mesh_xyz = <["x"=2, "y"=4, "z"=2]>
 
-// The 1st dimension is closed, therefore it can't be further sharded and {"x"}
-// will remain its sharding. The 2nd dimension is open, and can therefore be
-// further sharded during propagation, e.g. by "y".
-sharding<@mesh_xyz, [{"x"}, {"z", ?}]> : tensor<4x8xf32>
+// The 1st dimension is closed, so {"x"} remains its final sharding.
+// The 2nd dimension is open, so propagation can shard it further (e.g. by "y").
+#sdy.sharding<@mesh_xyz, [{"x"}, {"z", ?}]> : tensor<4x8xf32>
 ```
 
 ### Explicitly replicated axes
 
-An explicit set of axes that a tensor is replicated on. While it can be
-determined that a tensor not sharded on an axis is implicitly replicated on it
-(like
-[`jax.sharding.PartitionSpec`](https://jax.readthedocs.io/en/latest/jax.sharding.html#jax.sharding.PartitionSpec)
-today), having it explicit makes sure that propagation cannot use these axes to
-further shard an open dimension with those axes. With implicit replication, a
-tensor *can* be further partitioned. But with explicit replication, nothing can
+An explicit set of axes along which a tensor is replicated. While a tensor not
+sharded (or unreduced) on an axis is implicitly replicated on it (like
+[`jax.sharding.PartitionSpec`](https://docs.jax.dev/en/latest/jax.sharding.html#jax.sharding.PartitionSpec)),
+marking an axis as explicitly replicated prevents propagation from using that
+axis to further shard an open dimension. With implicit replication, a tensor
+*can* be further partitioned. With explicit replication, propagation cannot
 partition the tensor along that axis.
 
-Ordering of replicated axes has no effect on how the data of a tensor is stored.
-But, for consistency only, the axes will be stored in the order they are
-specified in the top level mesh. For example, if the mesh is:
+The order of replicated axes has no effect on how data is stored. For
+consistency, replicated axes must be sorted in the order they appear in the
+mesh. For example, if the mesh is:
 
-```c++
-@mesh_cab = <["c"=2, "a"=2, "b"=2]>
+```mlir
+sdy.mesh @mesh_cab = <["c"=2, "a"=2, "b"=2]>
 ```
 
-And we want axes `"a"` and `"c"` to be explicitly replicated, the order should
-be:
+and axes `"a"` and `"c"` are explicitly replicated, they must be ordered as:
 
-```c++
+```mlir
 replicated={"c", "a"}
 ```
 
-We can extend our example from above to have an explicitly replicated axis.
+Extending our example with an explicitly replicated axis:
 
-```c++
-@mesh_xyz = <["x"=2, "y"=4, "z"=2]>
+```mlir
+sdy.mesh @mesh_xyz = <["x"=2, "y"=4, "z"=2]>
 
-// Since "y" is explicitly replicated, it can't be used to shard the 2nd
-// dimension that is open. However, "z" is implicitly replicated so it can be
-// used to shard any dimension. "z" doesn't shard any dimension here, so the
-// local shape of this tensor (i.e. the shape on a single device), would be
-// tensor<2x8xf32>.
-sharding<@mesh_xyz, [{"x"}, {?}], replicated={"y"}> : tensor<4x8xf32>
+// Because "y" is explicitly replicated, it cannot be used to shard the open
+// 2nd dimension. However, "z" is implicitly replicated and can still be used
+// to shard open dimensions. The local shape here is tensor<2x8xf32>.
+#sdy.sharding<@mesh_xyz, [{"x"}, {?}], replicated={"y"}> : tensor<4x8xf32>
+```
+
+### Unreduced axes
+
+An explicit set of axes along which a tensor holds **partial** (unreduced)
+values, along with the reduction operation (`sum`, `max`, or `min`) needed to
+combine those partial values across devices. For example, when contracting a
+sharded dimension in a matrix multiplication, each device can compute a local
+partial sum and mark the contracted axis as unreduced instead of issuing an
+immediate all-reduce, allowing downstream operations to fuse or defer the
+reduction.
+
+Like `replicated`, `unreduced` axes must be sorted with respect to the mesh,
+cannot overlap with any axis in `dim_shardings` or `replicated`, and cannot be
+used on single-device or non-shaped shardings. The default reduction operation
+is `sum` (omitted when printing); `max` and `min` are printed after `=`:
+
+```mlir
+sdy.mesh @mesh_xyz = <["x"=2, "y"=4, "z"=2]>
+
+// Partial sum along "y" (default reduction op is sum).
+#sdy.sharding<@mesh_xyz, [{"x"}, {}], unreduced={"y"}> : tensor<4x8xf32>
+
+// Partial max along "y" and "z".
+#sdy.sharding<@mesh_xyz, [{"x"}, {}], unreduced=max{"y", "z"}> : tensor<4x8xf32>
 ```
 
 ### Axis splitting and sub-axes
@@ -177,285 +205,310 @@ A logical mesh of `n` axes is created by reshaping a 1-dimensional array of
 devices into an n-dimensional array, where each dimension forms an axis with a
 user-defined name.
 
-The same process can be done in the compiler to split an axis of size `k`
-further into `m` sub-axes, by reshaping the mesh from `[...,k,...]` into
-`[...,k1,...,km,...]`.
+The compiler can split an axis of size `k` further into `m` sub-axes by
+reshaping the mesh from `[..., k, ...]` into `[..., k1, ..., km, ...]`.
 
 #### Motivation
 
-To understand the motivation behind splitting axes, we will look at the
-following example:
+Consider the following example:
 
-```c++
-@mesh_x = <["x"=4]>
+```mlir
+sdy.mesh @mesh_x = <["x"=4]>
 
-%arg0 : tensor<8xf32> {sdy.sharding=<@mesh_x, [{"x"}]>}
-%0 = reshape %arg0 : (tensor<8xf32>) -> tensor<2x4xf32>
+func.func @main(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh_x, [{"x"}]>})
+    -> tensor<2x4xf32> {
+  %0 = stablehlo.reshape %arg0 : (tensor<8xf32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
 ```
 
-We want to shard the result of the reshape in a way that would avoid
-communication (i.e. keep the data where it is). Since the size of `"x"` is
-greater than the 1st dimension of the result, we need to split the axis into two
-sub-axes `"x.0"` and `"x.1"` of size 2 each, and shard the 1st dimension on
-`"x.0"` and the 2nd dimension on `"x.1"`.
+To shard the result of the reshape without communication (keeping data where it
+is), we cannot place the full size-4 axis `"x"` on the size-2 first dimension.
+Instead, Shardy splits `"x"` into two size-2 sub-axes (`"x":(1)2` and
+`"x":(2)2`) and shards the first dimension on `"x":(1)2` and the second
+dimension on `"x":(2)2`.
 
-**Note**: shardings that are specified by the users can't have sub-axes and must
-reference full axes, as this is currently not supported by JAX and users can
-always change their mesh to have smaller axes.
+**Note**: User-specified shardings from frontends such as JAX typically
+reference full axes; users can split an axis explicitly by defining smaller
+axes in their mesh.
 
-#### Function Input/output shardings
+#### Function input/output shardings
 
-It is possible that during propagation an input or output of the main function
-will become sharded along a sub-axis. This can be a problem for some frameworks,
-where we can't express such shardings to give back to the user (e.g. in JAX we
-can't express sub-axes with
-[`jax.sharding.NamedSharding`](https://jax.readthedocs.io/en/latest/jax.sharding.html#jax.sharding.NamedSharding)).
+During propagation, an input or output of a function may become sharded along a
+sub-axis. Some frontends cannot represent sub-axes directly in their public
+sharding types (for example,
+[`jax.sharding.NamedSharding`](https://docs.jax.dev/en/latest/jax.sharding.html#jax.sharding.NamedSharding)).
 
-We have a few options for dealing with such cases:
-
-*   Allow, and return the sharding in a different format (e.g.
-    [`jax.sharding.PositionalSharding`](https://jax.readthedocs.io/en/latest/jax.sharding.html#jax.sharding.PositionalSharding)
-    instead of `jax.sharding.NamedSharding` in JAX).
-*   Disallow, and all-gather sub-axes that shard the input/output.
-
-Currently we allow sub-axes on the inputs/outputs in the propagation pipeline.
-[Let us know](https://github.com/openxla/shardy/issues) if you want a way to
-disable this.
+By default, `sdy-export-pipeline` runs
+`-sdy-update-non-divisible-input-output-shardings` and
+`-sdy-remove-sub-axes-in-input-output-shardings`
+(`update-non-divisible-input-output-shardings=true`), which trim non-divisible
+shardings and remove sub-axes from open dimension shardings on function inputs
+and outputs (closed dimension shardings keep their sub-axes). Neither pass
+inserts reshards itself; downstream partitioning or explicit-reshard insertion
+adds reshards as needed. Callers whose runtime or frontend supports sub-axes on
+function boundaries can disable these passes by setting
+`update-non-divisible-input-output-shardings=false`.
 
 #### Representation
 
-In the same way that we can reference specific full axes from the mesh by their
-name, we can reference specific sub-axes by their size and the product of all
-sub-axis (of the same axis name) sizes to their left (that are major to them).
+Just as we reference full axes from the mesh by name, we reference a sub-axis
+by its size and the product of all sub-axis sizes (of the same full axis) to
+its left (major to it).
 
-To extract a specific sub-axis of size `k` from a full axis `"x"` of size `n`,
-we effectively reshape the size `n` (in the mesh) into `[m, k, n/(m*k)]` and use
-the 2nd dimension as the sub-axis. A sub-axis can thus be specified by two
-numbers, `m` and `k`, and we use the following concise notation to denote
-sub-axes: `"x":(m)k`.
+To extract a sub-axis of size `k` from a full axis `"x"` of size `n`, we
+effectively reshape size `n` into `[m, k, n/(m*k)]` and select the middle
+dimension. We write this sub-axis as `"x":(m)k`:
 
-*   `m>=1` is the ***pre-size*** of this sub-axis (`m` should be a divisor of
-    `n`). The pre-size is the product of all sub-axis sizes to the left of (that
-    are major to) this sub-axis (if equal to 1 it means there are none, If
-    larger than 1 it corresponds to a single or multiple sub-axes).
+*   `m >= 1` is the ***pre-size***: the product of all sub-axis sizes major to
+    this sub-axis (`1` if none).
+*   `k > 1` is the ***size*** of this sub-axis, with `k < n` (if `k == n`, use
+    the full axis `"x"` instead).
+*   `m * k` must divide `n`, so the ***post-size*** `n / (m * k)` is a positive
+    integer (`1` if there are no sub-axes minor to this one).
 
-*   `k>1` is the ***actual size*** of this sub-axis (`k` should be a divisor of
-    `n`).
+The number of other sub-axes does not affect the notation `"x":(m)k`, and
+unused sub-axes do not need to be listed.
 
-*   `n/(m*k)` is the ***post-size***. It is the product of all sub-axis sizes to
-    the right of (that are minor to) this sub-axis (if equal to 1 it means there
-    are none, If larger than 1 it corresponds to a single or multiple sub-axes).
+Returning to the [Motivation](#motivation) example, the result sharding is:
 
-However, the number of other sub-axes doesn't make a difference when using a
-specific sub-axis `"x":(m)k`, and any other sub-axis doesn't need to be
-referenced in the tensor sharding if it doesn't shard a dimension or is
-explicitly replicated.
+```mlir
+sdy.mesh @mesh_x = <["x"=4]>
 
-Going back to the example in [Motivation section](#motivation), we can shard the
-result as follows:
-
-```c++
-@mesh_x = <["x"=4]>
-
-%arg0 : tensor<8xf32> {sdy.sharding=<@mesh_x, [{"x"}]>}
-%0 = reshape %arg0 {sdy.sharding_per_value=<[<@mesh_x, [{"x":(1)2}, {"x":(2)2}]>]>}
-    : (tensor<8xf32>) -> tensor<2x4xf32>
+func.func @main(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh_x, [{"x"}]>})
+    -> tensor<2x4xf32> {
+  %0 = stablehlo.reshape %arg0
+      {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x, [{"x":(1)2}, {"x":(2)2}]>]>}
+      : (tensor<8xf32>) -> tensor<2x4xf32>
+  return %0 : tensor<2x4xf32>
+}
 ```
 
-Here is another example of a split axis where only some of its sub-axes are
-used.
+Here is another example where only one sub-axis of `"y"` is used:
 
-```c++
-@mesh_xyz = <["x"=2, "y"=8, "z"=2]>
+```mlir
+sdy.mesh @mesh_xyz = <["x"=2, "y"=8, "z"=2]>
 
-// Axis "y" is effectively split into 3 sub-axes denoted as
-//   "y":(1)2, "y":(2)2, "y":(4)2
-// in order, but only "y":(2)2 is used, to shard the 2nd dimension. The local
-// shape of this tensor (i.e. the shape on a single device), would be
-// tensor<2x4xf32>.
-sharding<@mesh_xyz, [{"x"}, {"y":(2)2}]> : tensor<4x8xf32>
+// Axis "y" is effectively split into "y":(1)2, "y":(2)2, "y":(4)2, but only
+// "y":(2)2 shards the 2nd dimension. The local shape is tensor<2x4xf32>.
+#sdy.sharding<@mesh_xyz, [{"x"}, {"y":(2)2}]> : tensor<4x8xf32>
 ```
 
-Similarly, the following two shardings are semantically equivalent. We can think
-of `mesh_xy` as a splitting of `mesh_full`.
+Similarly, the following two shardings are semantically equivalent (thinking of
+`@mesh_xy` as splitting `@mesh_full`):
 
-```c
-@mesh_full = <"devices"=8>
-@mesh_xy = <"x"=4, "y"=2>
+```mlir
+sdy.mesh @mesh_full = <["devices"=8]>
+sdy.mesh @mesh_xy = <["x"=4, "y"=2]>
 
-sharding<@mesh_xy, [{"x"},{ "y"}]> : tensor<4x4xf32>
-sharding<@mesh_full, [{"devices":(1)4}, {"devices":(4)2}]> : tensor<4x4xf32>
+#sdy.sharding<@mesh_xy, [{"x"}, {"y"}]> : tensor<4x4xf32>
+#sdy.sharding<@mesh_full, [{"devices":(1)4}, {"devices":(4)2}]> : tensor<4x4xf32>
 ```
 
-#### Explicitly replicated sub-axes
+#### Explicitly replicated and unreduced sub-axes
 
-In addition to sub-axes being used to shard dimension, they can also be marked
-as explicitly replicated. We allow this in the representation because sub-axes
-behave just like full axes, i.e. when you shard a dimension along a sub-axis of
-axis `"x"`, the other sub-axes of `"x"` are implicitly replicated, and therefore
-can be explicitly replicated to indicate that a sub-axis must stay replicated
-and can't be used to shard a dimension.
+Sub-axes can also appear in `replicated` or `unreduced`. When a dimension is
+sharded on one sub-axis of `"y"`, the remaining sub-axes of `"y"` are
+implicitly replicated and can be marked explicitly replicated (or unreduced)
+independently:
 
-For example:
-
-```c++
-@mesh_xyz = <["x"=2, "y"=8, "z"=2]>
+```mlir
+sdy.mesh @mesh_xyz = <["x"=2, "y"=8, "z"=2]>
 
 // Sub-axis "y":(1)2 is explicitly replicated and "y":(4)2 is implicitly replicated.
-sharding<@mesh_xyz, [{"x"}, {"y":(2)2}], replicated={"y":(1)2}> : tensor<4x8xf32>
+#sdy.sharding<@mesh_xyz, [{"x"}, {"y":(2)2}], replicated={"y":(1)2}> : tensor<4x8xf32>
 ```
 
-Replicated sub-axis of the same full axis should be ordered in increasing order
-by their pre-size, for example:
+Within `replicated` or `unreduced`, sub-axes of the same full axis must be
+sorted in increasing order of `pre-size`:
 
-```c++
-replicated={"y":(4)2, "x", "y":(1)2} ~> replicated={"x", "y":(1)2, "y":(4)2}
+```mlir
+// Unsorted -> canonical sorted order
+replicated={"y":(4)2, "x", "y":(1)2}  // invalid
+replicated={"x", "y":(1)2, "y":(4)2}  // valid
 ```
 
 #### Invariants
 
-*   Sub-axes referenced in a tensor sharding must not overlap, e.g. `"x":(1)4`
-    and `"x":(2)4` overlap.
+*   For any sub-axis `"x":(m)k` of an axis `"x"` of size `n`: `m >= 1`,
+    `1 < k < n`, and `m * k` must divide `n`.
+*   Sub-axes (and full axes) referenced anywhere in a tensor sharding must not
+    overlap. For example, `"x":(1)4` and `"x":(2)4` overlap, and `"x"` cannot
+    appear alongside any sub-axis of `"x"`.
+*   Consecutive mergeable sub-axes must be merged. Specifically, if two adjacent
+    entries in a dimension sharding, in `replicated`, or in `unreduced` are
+    major-to-minor consecutive sub-axes of the same axis (such as `"x":(1)2`
+    followed immediately by `"x":(2)4`), they must be combined into `"x":(1)8`
+    (or the full axis `"x"` if `m == 1` and the combined size equals `n`).
+    (Reversed order in a dimension sharding, such as `{"x":(2)4, "x":(1)2}`, is
+    valid because those sub-axes are not mergeable in that order.)
 
-*   Sub-axes referenced in a tensor sharding must be as big as possible, i.e. If
-    a dimension sharding has two adjacent sub-axes A and B in order, or sub-axes
-    A and B are explicitly replicated, they must not be consecutive, e.g.
-    `"x":(1)2` and `"x":(2)4` as they can be replaced with a single `"x":(1)8`.
+### Multiple, inlined, and single-device meshes
 
-### Multiple logical meshes
+A logical mesh is a multi-dimensional view of devices. Some programs need
+multiple views of the devices, either with different axis names and shapes or
+with a custom logical device ordering (`device_ids`).
 
-One logical mesh is a multi-dimensional view of devices. We may need multiple
-views of the devices to represent our shardings, especially for arbitrary device
-assignments.
+#### Named meshes and custom `device_ids`
 
-For example,
-[`jax.sharding.PositionalSharding` does not have one common logical mesh](https://jax.readthedocs.io/en/latest/notebooks/Distributed_arrays_and_automatic_parallelization.html#sharding-basics-and-the-positionalsharding-subclass).
-GSPMD currently supports that with HloSharding, where the representation can be
-an ordered list of devices and dimension sizes, but this can't be represented
-with the [axis splitting](#axis-splitting-and-sub-axes) above.
+A module can define multiple `sdy.mesh` symbols at the top level. By default,
+the logical device IDs are `[0, 1, ..., product(axes) - 1]` in row-major order
+and `device_ids` is omitted. When a mesh uses a non-iota permutation of those
+device IDs, specify `device_ids` explicitly:
 
-We overcome this limitation and handle existing corner cases by defining
-**multiple logical meshes** at the top level of the program. Each mesh can have
-a different number of axes with different names, as well as its own arbitrary
-assignment for the same set of devices, i.e. each mesh refers to the same set of
-devices (by their unique logical ID) but with an arbitrary order, similar to the
-GSPMD representation.
+```mlir
+// Two meshes over the same 8 devices with default iota order [0..7].
+// Here <@mesh_0, "b"> and <@mesh_1, "z"> correspond to the same device slices.
+sdy.mesh @mesh_0 = <["a"=4, "b"=2]>
+sdy.mesh @mesh_1 = <["x"=2, "y"=2, "z"=2]>
 
-Each sharding representation is linked to a specific logical mesh, therefore it
-will only reference axes from that mesh.
-
-A tensor that is assigned to one logical mesh can be used by an op that is
-assigned to a different mesh, by naively resharding the tensor to match the
-destination mesh. In GSPMD this is what is usually done to resolve conflicting
-meshes.
-
-Users can specify multiple meshes with different named axes (e.g. via
-`jax.sharding.NamedSharding`), that have the same order of devices. Consider
-this example, `<@mesh_0, "b">` is identical to `<@mesh_1, "z">`:
-
-```c++
-@mesh_0 = {<["a"=4, "b"=2]>, device_ids=[0, 1, 2, 3, 4, 5, 6, 7]}
-@mesh_1 = {<["x"=2, "y"=2, "z"=2]>, device_ids=[0, 1, 2, 3, 4, 5, 6, 7]}
+// A mesh with a custom (non-iota) logical device ordering.
+sdy.mesh @mesh_custom = <["a"=2, "b"=2], device_ids=[0, 2, 1, 3]>
 ```
 
-**Note**: we do not plan to propagate sharding across different meshes at the
-moment (different being different axis names/sizes and `device_ids`).
+When `axes` is non-empty and `device_ids` is specified, `device_ids` must be a
+non-sorted permutation of `0..product(axes) - 1` (if the order is already iota,
+`device_ids` must be omitted). See the
+[JAX sharded computation guide](https://docs.jax.dev/en/latest/sharded-computation.html)
+for how meshes map to physical devices.
+
+Each tensor sharding is bound to one mesh and only references axes from that
+mesh. When a tensor sharded on one mesh flows into an operation sharded on a
+different mesh, an explicit reshard bridges the two meshes.
+
+**Note**: Sharding propagation does not currently propagate shardings across
+distinct meshes with different axis structures or `device_ids`.
+
+#### Inlined meshes
+
+Instead of referencing a top-level `sdy.mesh` symbol, a sharding can inline the
+mesh directly with `mesh<...>`:
+
+```mlir
+#sdy.sharding<mesh<["x"=2, "y"=4]>, [{"x"}, {"y"}]> : tensor<4x8xf32>
+```
+
+By default, `sdy-import-pipeline` lifts inlined meshes into top-level
+`sdy.mesh` symbols (`-sdy-lift-inlined-meshes`), and `sdy-export-pipeline`
+inlines them back into shardings (`inline-meshes=true` via `-sdy-inline-meshes`)
+so each sharding attribute is self-contained.
+
+#### Empty and single-device meshes
+
+`MeshAttr` supports two special forms with an empty axis list `[]`:
+
+*   **Empty mesh** (`<[]>`): Represents a placeholder mesh with no axes (for
+    example, for maximally replicated shardings before a mesh is bound).
+*   **Single-device mesh** (`<[], device_ids=[id]>`): Pins a tensor or
+    operation to a single logical device `id` (non-negative integer). A
+    single-device sharding must always have rank 0 (`[]`) and no `replicated`
+    or `unreduced` axes, regardless of the tensor's rank:
+
+```mlir
+sdy.mesh @maximal_mesh = <[], device_ids=[0]>
+
+// Valid even for a rank-2 tensor because @maximal_mesh is a single-device mesh.
+#sdy.sharding<@maximal_mesh, []> : tensor<4x8xf32>
+```
 
 ### Priorities
 
-Priority is a way to prioritize certain partitioning and propagation decisions
-over others, and allows for incremental partitioning of a program.
+Priorities let users control the order in which sharding constraints propagate,
+enabling incremental partitioning of a program.
 
-Priorities are values attached to some or all dimensions of a sharding
-representation (replicated axes don't have priorities).
+Priorities are non-negative integers attached to individual dimension shardings
+(`replicated` and `unreduced` axes do not have priorities). For example:
 
-For example:
+```mlir
+sdy.mesh @mesh_wxyz = <["w"=6, "x"=2, "y"=4, "z"=2]>
 
-```c++
-@mesh_wxyz = <["w"=6, "x"=2, "y"=4, "z"=2]>
-
-//                                    |-> y is implicitly p0
-%arg4 : sharding<@mesh_wxyz, [{"x"}p1, {"y"}, {"z",?}p2], replicated={}}>
+//                                        |-> "y" has default priority p0
+#sdy.sharding<@mesh_wxyz, [{"x"}p1, {"y"}, {"z", ?}p2]> : tensor<4x8x16xf32>
 ```
 
-Priorities give users more fine grained control over propagation, e.g., batch
-parallelism first, then [megatron](https://arxiv.org/abs/1909.08053),
-and finally [ZeRO](https://arxiv.org/abs/1910.02054) sharding. This allows
-for strong guarantees about what's partitioned and allows for better
-debuggability by having more fine grained sharding strategies (can see how the
-program looks after just megatron in isolation).
+Priorities give users fine-grained control over propagation: for example,
+propagating data parallelism first, then
+[Megatron](https://arxiv.org/abs/1909.08053) tensor parallelism, and finally
+[ZeRO](https://arxiv.org/abs/1910.02054) sharding. This makes partitioning
+behavior predictable and easier to debug stage by stage.
 
-We allow attaching a priority to each dimension sharding (0 by default), which
-indicates that all shardings with priority `<i` will be propagated to the entire
-program before shardings with priority `i`.
+Each dimension sharding has priority `0` by default. All shardings with
+priority `< i` propagate across the entire module before shardings with
+priority `i`.
 
-Even if a sharding has an open dimension with lower priority, e.g., `{"z",?}p2`,
-it won't be overridden by another tensor sharding with a higher priority during
-propagation. However, such an open dimension can be further sharded after all
-higher priority shardings have been propagated.
+Even if a sharding has an open dimension with a lower priority (such as
+`{"z", ?}p2`), a higher-priority sharding will not overwrite `"z"`. That open
+dimension can still be sharded further along available axes after higher
+priorities finish propagating.
 
-In other words, priorities are **NOT** about which dimension sharding is more
-important than another - it's the order in which distinct groups of dimension
-shardings should propagate to the entire program, and how conflicts on
-intermediate, unannotated tensors should be resolved.
+In other words, priorities control **when** distinct groups of dimension
+shardings propagate and how conflicts on intermediate, unannotated tensors are
+resolved; they do not override existing explicit dimension shardings.
 
 #### Invariants
 
-*   Priorities start at 0 (highest priority) and increase (to allow users to add
-    and remove priorities easily, we allow gaps between priorities, e.g., p0 and
-    p2 are used but p1 isn't).
-
-*   An empty closed dimension sharding (i.e., `{}`), shouldn't have a priority,
-    as this won't have any effect.
+*   Priorities must be non-negative integers starting at `0` (highest priority)
+    without leading zeros (gaps are allowed, e.g., `p0` and `p2` without `p1`).
+*   An empty closed dimension sharding (`{}`) cannot have a priority, because
+    it has no axes to propagate and cannot accept new ones.
 
 ### Dimension sharding divisibility
 
-It's possible for a dimension of size `d` to be sharded along axes whose product
-of sizes is `n`, such that `d` is not divisible by `n` (which in practice would
-require the dimension to be padded).
+A dimension of size `d` can be sharded along axes whose product of sizes is
+`n`, even when `d` is not divisible by `n`:
 
-For example:
+```mlir
+sdy.mesh @mesh_xyz = <["x"=8, "y"=2, "z"=3]>
 
-```c++
-@mesh_xyz = <["x"=8, "y"=2, "z"=3]>
-
-sharding<@mesh_xyz, [{"x"}, {"y"}, {"z"}]> : tensor<7x3x8xf32>
+#sdy.sharding<@mesh_xyz, [{"x"}, {"y"}, {"z"}]> : tensor<7x3x8xf32>
 ```
+
+During export and partitioning,
+`-sdy-update-non-divisible-input-output-shardings` trims non-divisible shardings
+on function inputs and outputs by default, and `-sdy-pad-for-divisibility` pads
+and slices non-divisible intermediate tensors (see
+[SDY export passes](sdy_export_passes.md)).
 
 ## Grammar
 
-Each logical mesh is defined as follows:
+Each named logical mesh is defined as follows:
 
-```c
-@mesh_name = <mesh_axis_1,...,mesh_axis_n>
+```
+mesh_op ::= 'sdy.mesh' '@' mesh_name '=' mesh_attr
 
-mesh_axis ::= axis_name=axis_size
+mesh_attr ::=
+  '<[' (mesh_axis (',' mesh_axis)*)? ']' (',' 'device_ids' '=' '[' int (',' int)* ']')? '>'
 
-axis_name ::= str
+mesh_axis ::= axis_name '=' axis_size
+axis_name ::= string
 axis_size ::= int
 ```
 
-The sharding representation will have the following structure for a tensor of
-rank r:
+A tensor sharding attribute has the following structure:
 
-```c
-sharding<@mesh_name, dim_shardings, replicated=replicated_axes}
+```
+tensor_sharding ::=
+  '#sdy.sharding<' mesh_or_ref ',' dim_shardings
+    (',' 'replicated' '=' axis_ref_set)?
+    (',' 'unreduced' ('=' reduction_op?)? axis_ref_set)?
+  '>'
 
-mesh_name ::= str
-dim_shardings ::= [dim_sharding_1,...,dim_sharding_r]
-replicated_axes ::= {axis_1,...,axis_m}
+mesh_or_ref ::= '@' mesh_name | 'mesh' mesh_attr
+
+dim_shardings ::= '[' (dim_sharding (',' dim_sharding)*)? ']'
 
 dim_sharding ::=
-  {axis_1,...,axis_k} |  // closed dimension
-  {axis_1,...,axis_k,?}  // open dimension
+  '{' (axis_ref (',' axis_ref)*)? '}' ('p' int)? |              // closed dimension
+  '{' (axis_ref (',' axis_ref)* ',')? '?' '}' ('p' int)?        // open dimension
 
-axis ::=
-  axis_name  |   // a full axis
-  sub_axis             // a sub axis
+axis_ref_set ::= '{' (axis_ref (',' axis_ref)*)? '}'
 
-axis_name ::= str
+reduction_op ::= 'sum' | 'max' | 'min'  // 'sum' is the default and omitted when printing
 
-sub_axis ::= axis_name:(pre_size)size
+axis_ref ::=
+  axis_name |                                                   // full axis
+  axis_name ':(' pre_size ')' size                              // sub-axis
+
 pre_size ::= int
 size ::= int
 ```
