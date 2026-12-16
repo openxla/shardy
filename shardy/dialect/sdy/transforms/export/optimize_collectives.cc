@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "llvm/ADT/STLExtras.h"
@@ -26,6 +27,7 @@ limitations under the License.
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/IR/Types.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -140,14 +142,21 @@ class BinaryOpOfAllReducePattern : public OpRewritePattern<BinaryOpTy> {
 
     Value lhsTensor = lhsAllReduce.getTensor();
     Value rhsTensor = rhsAllReduce.getTensor();
+    Type elemType = getElementTypeOrSelf(lhsTensor.getType());
     if (lhsTensor.getType() != rhsTensor.getType() ||
         lhsTensor.getType() != binaryOp.getType() ||
         hasNonSdyDiscardableAttrs(binaryOp) ||
         hasNonSdyDiscardableAttrs(lhsAllReduce) ||
         hasNonSdyDiscardableAttrs(rhsAllReduce) ||
-        (kReductionOp == ReductionOp::SUM &&
-         getElementTypeOrSelf(lhsTensor.getType()).isInteger(1))) {
+        (kReductionOp == ReductionOp::SUM && elemType.isInteger(1))) {
       return failure();
+    }
+    if constexpr (std::is_same_v<BinaryOpTy, stablehlo::SubtractOp>) {
+      // Per shard differences can be negative or zero even when the global
+      // difference is positive, producing NaN on unsigned or zeroless floats.
+      if (isUnsignedFloat(elemType) || isZerolessFloat(elemType)) {
+        return failure();
+      }
     }
 
     if (getSharding(lhsTensor) != getSharding(rhsTensor)) {

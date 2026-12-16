@@ -732,6 +732,14 @@ using ProcessFuncOpFn = std::function<void(func::FuncOp)>;
 void iterateFuncs(ModuleOp moduleOp, ProcessFuncOpFn processFuncOp,
                   bool preOrder = false);
 
+// Returns true if `type` (or its element type for shaped types) is a floating
+// point type that cannot represent zero, such as `f8E8M0FNU`.
+bool isZerolessFloat(Type type);
+
+// Returns true if `type` (or its element type for shaped types) is an unsigned
+// floating point type, such as `f8E8M0FNU` or `f8E5M3FNU`.
+bool isUnsignedFloat(Type type);
+
 // Returns the reduction operation used in the scatter's update computation if
 // it is a recognized associative and commutative binary op applied to all
 // variadic inputs. Returns nullptr otherwise.
