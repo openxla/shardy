@@ -12,19 +12,26 @@ Performs a lightweight CSE on constants with identical shardings.
 
 The import pipeline splits and duplicates the constants and scalar
 expansions such that sharding is not propagated between different uses of a
-constant sub-computation. If the constants have same shardings after
+constant sub-computation. If the constants have the same sharding after
 propagation, this pass merges them to save compilation time. See
--sdy-constant-or-scalar-splitter for more info.
+`-sdy-constant-or-scalar-splitter` for more info.
 
 ### `-sdy-convert-global-to-local`
 
 _Converts an SDY program from global shapes to local shapes._
 
-Converts an SDY program from global shapes to local shapes by partitioning
-logical dimensions based on sharding attributes.
+Converts an SDY program from global logical shapes to shard-local physical
+shapes using a type converter driven by `TensorShardingAttr`s.
 
-This pass leverages a type converter to map RankedTensorType from global
-logical shapes to device-local physical shapes.
+Lowers all SDY collective and unreduced ops (`sdy.all_gather`,
+`sdy.all_slice`, `sdy.all_to_all`, `sdy.all_reduce`, `sdy.reduce_scatter`,
+`sdy.collective_permute`, `sdy.sharded_to_unreduced`,
+`sdy.replicated_to_unreduced`, and remaining `sdy.reshard`),
+`sdy.manual_computation`, and `sdy.constant` to StableHLO, dispatches
+custom-dialect ops to `PartitioningOpInterface::convertGlobalToLocal`, and
+records `@main` parameter and output shardings on `ModuleOp` as
+`sdy.parameters_shardings` and `sdy.output_shardings`. Requires that
+`replica-count > 1` and `partition-count > 1` are not both set.
 
 #### Options
 
@@ -38,7 +45,13 @@ logical shapes to device-local physical shapes.
 
 ### `-sdy-drop-sharding-and-mesh`
 
-_Removes the mesh op and sharding notation from the program._
+_Removes unused mesh ops and sharding attributes from the program._
+
+Removes `sdy.sharding` attributes from operations, function arguments, and
+function results, and erases unused `sdy.mesh` ops. Preserves single-device
+shardings on `stablehlo.send` and `stablehlo.recv`, and optionally preserves
+module-level `sdy.parameters_shardings` and `sdy.output_shardings` when
+`-keep-module-sharding-metadata=true`.
 
 #### Options
 
@@ -48,61 +61,64 @@ _Removes the mesh op and sharding notation from the program._
 
 ### `-sdy-drop-sharding-rules`
 
-_Drops `OpShardingRuleAttr` from all registered ops._
+_Drops non-custom `OpShardingRuleAttr` from ops._
+
+Removes `sdy.sharding_rule` attributes from all ops except those marked
+with `is_custom_rule = true`.
 
 ### `-sdy-insert-explicit-reshards`
 
 _Inserts explicit reshards to make all operations have compatible shardings._
 
-A compatible sharding essentially means that the operation can accept the
-sharded operands and produce a sharded result without requiring any reshard
-communications (note that the operation might still require communication
-such as all-reduce or halo-swaps).
+A compatible sharding means that the operation can accept the sharded
+operands and produce a sharded result without requiring any reshard
+communication (the operation might still require communication such as
+all-reduce or halo exchange).
 
 After propagation, some operations may still have incompatible shardings.
 
-Note that when an axis (or sub-axis) is used to shard non-corresponding
-dimensions (e.g. non-contracting dimensions in matmul) across multiple
-tensors, or when an axis shards a dimension in one tensor but not the
-corresponding dimension in the other tensor, it is said that the operation
-has a sharding conflict. Hence, after this pass, the operations become
-conflict-free.
+When an axis (or sub-axis) shards non-corresponding dimensions (e.g.,
+non-contracting dimensions in a matmul) across tensors, or shards a
+dimension in one tensor without sharding the corresponding dimension in
+another, the operation has a sharding conflict. After this pass, operations
+are conflict-free.
 
-This pass injects reshard operations explicitly so that, for each operation,
-corresponding dimensions become sharded in the same way across all operands
-and results, and every axis (or sub-axis) can only be used to shard a single
-dimension type.
+This pass inserts `sdy.reshard` ops (as well as `sdy.all_reduce`,
+`sdy.sharded_to_unreduced`, `sdy.replicated_to_unreduced`, and cross-mesh or
+single-device pivot reshards as needed) so that corresponding dimensions are
+consistently sharded across operands and results. It also verifies that
+`func.func` inputs and outputs do not have single-device shardings.
 
 Example:
 
 Input:
 ```mlir
-mesh = <"x"=4, "y"=2>
-%lhs : tensor<8x32xf32> {sdy.sharding=<@mesh, \[{"x"}, {"y"}\]>}
-%rhs : tensor<32x16xf32> {sdy.sharding=<@mesh, \[{"y"}, {"x"}\]>}
-stablehlo.dot %lhs, %rhs {sdy.sharding_per_value=<[<@mesh, \[{"x"}, {}\]>]>}
+sdy.mesh @mesh = <["x"=4, "y"=2]>
+%lhs : tensor<8x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}
+%rhs : tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>}
+%res = stablehlo.dot %lhs, %rhs {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>}
   : (tensor<8x32xf32>, tensor<32x16xf32>) -> tensor<8x16xf32>
 ```
 
 Output:
 ```mlir
-sdy.mesh = <"x"=4, "y"=2>
-%lhs : tensor<8x32xf32> {sdy.sharding=<@mesh, \[{"x"}, {"y"}\]>}
-%rhs : tensor<32x16xf32> {sdy.sharding=<@mesh, \[{"y"}, {"x"}\]>}
-%0 = sdy.reshard %rhs <@mesh, \[{"y"}, {}\]> : tensor<32x16xf32>
-stablehlo.dot %lhs, %0 {sdy.sharding_per_value=<[<@mesh, \[{"x"}, {}\]>]>}
+sdy.mesh @mesh = <["x"=4, "y"=2]>
+%lhs : tensor<8x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}
+%rhs : tensor<32x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>}
+%0 = sdy.reshard %rhs <@mesh, [{"y"}, {}]> : tensor<32x16xf32>
+%res = stablehlo.dot %lhs, %0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>}
   : (tensor<8x32xf32>, tensor<32x16xf32>) -> tensor<8x16xf32>
 ```
 
-In the example above, `lhs` and `rhs` are both sharded on axis "x" on their
-non-contracting dimensions, which is incompatible. The pass inserts an
-explicit reshard on `rhs` before the dot operation, so that the dot
-operation has compatible shardings.
+In the example above, `lhs` and `rhs` are both sharded on axis `"x"` on
+their non-contracting dimensions, which is incompatible. The pass inserts an
+explicit reshard on `rhs` before the dot operation so that the dot operation
+has compatible shardings.
 
 #### Options
 
 ```
--enable-full-version                     : Enable full version.
+-enable-full-version                     : If true, inserts explicit reshards for all ops. If false (default), only inserts them for `mhlo.ragged_dot`, `stablehlo.dot` / `stablehlo.dot_general` results, `func.call` operands, and `stablehlo.concatenate` with mismatched shardings (in addition to unreduced collectives and single-device reshards).
 -mark-partial-result-with-unreduced-axes : Whether to mark partial reduction results with unreduced axes.
 -shardy-generates-device-code            : Whether Shardy generates device code (i.e. sdy-convert-global-to-local).
 ```
@@ -129,21 +145,32 @@ Optimizes collective communication operations, including:
 
 _Pads tensors with non-divisible shardings to divisible shapes._
 
+Pads tensors whose sharded dimensions are not evenly divisible by their
+sharding factor product so that every sharded dimension becomes divisible
+before `sdy-convert-global-to-local`.
+
+Inserts `stablehlo.pad` and `stablehlo.slice` around ops as needed, handles
+reduction-identity padding values for operations such as `stablehlo.dot`
+and `stablehlo.reduce`, and dispatches custom-dialect ops to
+`PartitioningOpInterface::padForDivisibility`.
+
 ### `-sdy-per-instruction-partitioning`
 
-_Selectively extracts target instructions, runs the partitioner pipeline on them to generate device-local code, and wraps them in sdy.manual_computation._
+_Selectively partitions target ops inside `sdy.manual_computation`._
 
-For debugging and bisection purposes, selectively partitions individual instructions using
-the standalone Shardy partitioner pipeline (resolve-permutation-factors,
-reshard-to-collectives, pad-for-divisibility, convert-global-to-local), and
-wraps the resulting device-local code inside sdy.manual_computation. This
-keeps the rest of the global program intact so XLA SPMD partitions only the
-unwrapped global instructions.
+For debugging and bisection purposes, selectively partitions individual
+instructions using the standalone Shardy partitioner pipeline
+(`sdy-resolve-permutation-factors`, `sdy-reshard-to-collectives`,
+`sdy-optimize-collectives`, `sdy-pad-for-divisibility`,
+`sdy-resolve-single-device-sharding`, `sdy-convert-global-to-local`, and
+`sdy-drop-sharding-and-mesh`), and wraps the resulting device-local code
+inside `sdy.manual_computation`. This keeps the rest of the global program
+intact so XLA SPMD partitions only the unwrapped global instructions.
 
 #### Options
 
 ```
--filter                   : Filter string for selective partitioning. Can be empty (all sharded ops), comma-separated op name substrings (e.g. 'dot, pad'), or key-values like 'selectLow=0, selectHigh=10, func=subroutine'.
+-filter                   : Filter string for selective partitioning. Can be empty (all sharded ops), comma-separated op name substrings (e.g. 'dot, pad'), or key-values like 'selectLow=0, selectHigh=10, func=subroutine' (or 'function=subroutine').
 -enable-halo-exchange     : Implement halo exchange logic for windowed operations inside the sub-pipeline.
 -replica-count            : Number of replicas (data parallelism).
 -partition-count          : Number of partitions (model parallelism).
@@ -155,15 +182,17 @@ unwrapped global instructions.
 _Propagate shardings from the func terminator to func results._
 
 Copies the shardings of func terminator values to the corresponding `func.func`
-results, preserving existing shardings on the main function.
+results, preserving existing shardings on the main function. Removes
+`sdy.sharding` from non-main (or unannotated main) func results when the
+terminator operand has no sharding or a single-device sharding.
 
 ### `-sdy-remove-all-gather-reduce-scatter-for-cmv1`
 
 _Removes sdy.all_gather and sdy.reduce_scatter for CMV1._
 
-Removes all-gather in the pattern all-gather + dot. Removes reduce-scatter
-in the pattern dot + reduce-scatter. This pass is for compatibility with
-collective matmul V1 (CMV1). It is a temporary solution for b/432019089.
+Removes all-gather in the pattern all-gather + dot, and removes
+reduce-scatter in the pattern dot + reduce-scatter. This pass is for
+compatibility with collective matmul V1 (CMV1).
 
 ### `-sdy-remove-propagation-barriers`
 
@@ -179,13 +208,13 @@ _Removes ShardingGroupOps after propagation._
 
 ### `-sdy-remove-sub-axes-in-input-output-shardings`
 
-_Removes sub-axes in input/output shardings._
+_Removes sub-axes in `@main` input/output shardings._
 
-Some users of Shardy expect the function inputs/outputs to have shardings
-without sub-axes. This pass removes sub-axes and their trailing axes from
-input/output open dimension shardings. This pass is usually after
-`sdy-update-non-divisible-input-output-shardings` to ensure that the removal
-of sub-axes does not introduce any non-divisible shardings.
+Some users of Shardy expect the `@main` function inputs and outputs to have
+shardings without sub-axes. This pass removes sub-axes and their trailing
+axes from open dimension shardings on `@main` inputs and outputs. It
+typically runs after `sdy-update-non-divisible-input-output-shardings` so
+removing sub-axes does not introduce non-divisible shardings.
 
 ### `-sdy-reshard-to-collectives`
 
@@ -195,7 +224,7 @@ Matches reshard ops and rewrites them into various Shardy collective
 ops. By default, remaining `sdy.reshard` ops are limited to single-device
 shardings and cross-mesh ops (fully replicated reshards without unreduced
 axes, or sharded reshards across incompatible meshes). If
-`keepRedundantReshards` is true, intra-mesh redundant reshards are also
+`-keep-redundant-reshards` is true, intra-mesh redundant reshards are also
 kept. By default it assumes that explicit reshards have already been
 inserted (`sdy-insert-explicit-reshards`) and does not keep redundant
 reshards. It should keep redundant reshards if explicit reshards may have
@@ -205,21 +234,21 @@ Example:
 
 Input:
 ```mlir
-mesh = <"x"=2, "y"=2, "z"=2>
-%0 : tensor<16x2xf32> {sdy.sharding<@mesh, \[{"x", "y", "z"}, {}\]>
-%1 = sdy.reshard %arg0 <@mesh, \[{"x"}, {}\]> : tensor<16x2xf32>
+sdy.mesh @mesh = <["x"=2, "y"=2, "z"=2]>
+%arg0 : tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x", "y", "z"}, {}]>}
+%1 = sdy.reshard %arg0 <@mesh, [{"x"}, {}]> : tensor<16x2xf32>
 ```
 
 Output:
 ```mlir
-mesh = <"x"=2, "y"=2, "z"=2>
-%0 : tensor<16x2xf32> {sdy.sharding<@mesh, \[{"x", "y", "z"}, {}\]>
-%1 = sdy.all_gather  \[{"y", "z"}, {}\] %arg0 out_sharding=<@mesh, \[{"x"}, {}\]> : tensor<16x2xf32>
+sdy.mesh @mesh = <["x"=2, "y"=2, "z"=2]>
+%arg0 : tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x", "y", "z"}, {}]>}
+%1 = sdy.all_gather [{"y", "z"}, {}] %arg0 out_sharding=<@mesh, [{"x"}, {}]> : tensor<16x2xf32>
 ```
 
-In the example above, the tensor `%0 : tensor<16x2xf32>` is sharded as
-`\[{"x", "y", "z"}, {}\]`. Then, there's a `reshard` op resharding it as
-`\[{"x"}, {}\]`. On the first axes, since the suffix `{"y", "z"}` is removed
+In the example above, the tensor `%arg0 : tensor<16x2xf32>` is sharded as
+`[{"x", "y", "z"}, {}]`. Then, there's a `reshard` op resharding it as
+`[{"x"}, {}]`. On the first axis, since the suffix `{"y", "z"}` is removed
 after the reshard, we infer that we have all-gathered `{"y", "z"}`. The
 second dimension is not changed.
 
@@ -227,21 +256,25 @@ second dimension is not changed.
 #### Options
 
 ```
--keep-redundant-reshards : Whether it keeps redundant reshards or removes.
+-keep-redundant-reshards : Whether to keep or remove redundant reshards.
 ```
 
 ### `-sdy-resolve-permutation-factors`
 
-_Resolves sharding on dimensions mapped to kPermutation factors._
+_Resolves sharded `kPermutation` factors and windowed or reshaping ops._
 
-Sharding dimensions with `kPermutation` factors may require cross-device
-communication (e.g., halo exchange for windows or collective permutes for
-reverses).
+Resolves sharded dimensions mapped to `kPermutation` factors (such as `pad`,
+`slice`, `reduce_window`, `reverse`, `select_and_scatter`, and
+`convolution`) that may require cross-device communication (e.g., halo
+exchange for windows or collective permutes for reverses). Also handles
+`stablehlo.reshape`, `stablehlo.rng_bit_generator`, `pad` + `slice` merging,
+`stablehlo.concatenate` (`kNeedReplication` slice-concat / rotate-right
+patterns), composite grouped `stablehlo.convolution` dimensions, and
+custom-dialect ops via `PartitioningOpInterface::resolvePermutationFactors`.
 
-If `enableHaloExchange` is true, the pass would use an available optimized
-communication logic to resolve the permutation factors. Otherwise, the pass
-would simply insert `sdy.reshard` ops to replicate those dimensions. The
-default of `enableHaloExchange` is true.
+If `-enable-halo-exchange` is true (default), the pass uses optimized
+communication logic (such as halo exchange) where available. Otherwise, it
+inserts `sdy.reshard` ops to replicate those dimensions.
 
 #### Options
 
@@ -259,17 +292,19 @@ _Lowers single-device operations and promotes single-device boundary slots._
 
 Lowers single-device operations into conditional execution guarded by the
 target device ID, and promotes remaining single-device shardings on
-dataflow and call boundary operations (non-sdy ShardableDataFlowOpInterface
-ops such as stablehlo.while, stablehlo.if, stablehlo.case, and
-stablehlo.optimization_barrier, as well as func.call) to global replicated
-shardings while erasing or rewriting leftover single-device boundary
-reshards.
+dataflow and call boundary operations (non-sdy `ShardableDataFlowOpInterface`
+ops such as `stablehlo.while`, `stablehlo.if`, `stablehlo.case`, and
+`stablehlo.optimization_barrier`, as well as `func.call`) to global
+replicated shardings while erasing or rewriting leftover single-device
+boundary reshards. Top-level `stablehlo.send` and `stablehlo.recv` ops are
+handled specially via `select` and `all_reduce`, preserving their
+single-device sharding.
 
 #### Options
 
 ```
--replica-count   : Number of replicas per partition.
--partition-count : Number of partitions per replica.
+-replica-count   : Number of replicas (data parallelism).
+-partition-count : Number of partitions (model parallelism).
 ```
 
 ### `-sdy-sharding-constraint-to-reshard`
@@ -280,8 +315,8 @@ _Converts ShardingConstraintOp into ReshardOp._
 
 _Sinks all `DataFlowEdgeOp` into their input._
 
-Moves the sharding of each `DataFlowEdgeOp` to its input (the root target of
-the edge), and replaces the op with its input.
+Moves the sharding of each `DataFlowEdgeOp` to its input (the edge owner),
+and replaces the op with its input.
 
 #### Options
 
@@ -294,32 +329,36 @@ the edge), and replaces the op with its input.
 
 _Sinks all `FuncDataFlowEdgeOp` into their input._
 
-Moves the sharding of each `FuncDataFlowEdgeOp` to its input and replaces
+Moves the sharding of each `FuncDataFlowEdgeOp` to its input (or resets the
+input sharding to fully open when the edge has no sharding) and replaces
 the op with its input.
 
 ### `-sdy-unflatten-call-graph`
 
 _Unflattens the call graph._
 
-Unflattens the graph. It deduplicates functions with the same
-input/output shardings *and* the same origin as desribed by the
-'original_func_name' attribute attached to the functions.
+Unflattens the call graph by deduplicating functions that share the same
+origin (`sdy.original_func_name`), manual axes (`sdy.func_manual_axes`), and
+(by default) input/output shardings, then removes those helper attributes.
 
 #### Options
 
 ```
--dedup-functions-fully : If true, regardless of the input and output shardings of functions, it keeps one callee function for each caller function. The default is false, meaning it will deduplicate only if the input and output shardings are the same.
+-dedup-functions-fully : If true, deduplicates all clones of the same original function (with matching manual axes) into a single shared callee (choosing the sharding variant with the most call sites), regardless of input and output shardings. If false (default), deduplicates only functions with identical input and output shardings.
 ```
 
 ### `-sdy-update-non-divisible-input-output-shardings`
 
-_Makes FuncOp inputs/outputs evenly sharded, removing any need for padding due to non-divisible shardings._
+_Makes FuncOp inputs/outputs and divisible-required ops evenly sharded._
 
-Users of Shardy expect the function inputs/outputs to be evenly
-divisible/shardable to avoid requiring padding their tensors. Propagation
-may make inputs/outputs have non-divisible shardings, so this pass updates
-them to the largest dimension sharding prefix of the original sharding that
-is evenly sharded.
+Users of Shardy expect function inputs and outputs to be evenly divisible
+by their shardings to avoid requiring padding. Propagation may produce
+non-divisible shardings, so this pass truncates non-divisible dimension
+shardings to the largest evenly divisible prefix on `func.func` inputs and
+outputs, `func.call` results, `ShardableDataFlowOpInterface` edge owners
+with `shouldKeepEdgeOwnerShardingsDivisible() == true`, and
+`ShardingRuleOpInterface` results with
+`shouldKeepOutputShardingsDivisible() == true`.
 
 ### `-sdy-verify-single-mesh-consistency`
 
@@ -339,5 +378,6 @@ with matching unreduced axes.
 _Verifies the consistency of unreduced axis usage._
 
 Verifies that for every operation, if its operands have unreduced axes, the
-operation either explicitly reduces them (e.g., via `sdy.reshard`) or passes
-them through to its results (or is a bounding operation like `func.call`).
+operation either explicitly reduces them (e.g., via `sdy.reshard` or
+`sdy.all_reduce`) or passes them through to its results with compatible
+`reduction_op` (or is a boundary operation like `func.call`).

@@ -32,9 +32,11 @@ def BasicPropagationPass : PassBase<"sdy-basic-propagate", "BasicPropagationPass
        sharding on the MLIR module. These would be the shardings on the function
        inputs, outputs, sharding constraints and manual computations before
        propagation.
-    - `-debug-edge-source-sharding`: whether to save information about the edge source
-       of a sharding on the MLIR module. These are what operand/result introduced a
-       sharding on some op result.
+    - `-debug-propagation-edge-sharding`: whether to save information about the
+       edge source of a sharding on the MLIR module. These are what
+       operand/result introduced a sharding on some op result.
+    - `-shardy-generates-device-code`: whether Shardy generates device code
+       (i.e. `sdy-convert-global-to-local`; default: `false`).
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
@@ -57,10 +59,13 @@ def AggressivePropagationPass : PassBase<"sdy-aggressive-propagate", "Aggressive
        sharding on the MLIR module. These would be the shardings on the function
        inputs, outputs, sharding constraints and manual computations before
        propagation.
-    - `-debug-edge-source-sharding`: whether to save information about the edge source
-       of a sharding on the MLIR module. These are what operand/result introduced a
-       sharding on some op result.
-    - `-propagation-strategy`: which factor propagation strategy to use.
+    - `-debug-propagation-edge-sharding`: whether to save information about the
+       edge source of a sharding on the MLIR module. These are what
+       operand/result introduced a sharding on some op result.
+    - `-shardy-generates-device-code`: whether Shardy generates device code
+       (i.e. `sdy-convert-global-to-local`; default: `false`).
+    - `-propagation-strategy`: which factor propagation strategy to use
+       (`basic`, `aggressive` [default], or `basic-then-aggressive`).
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
@@ -75,8 +80,8 @@ def OpPriorityPropagationPass : PassBase<"sdy-op-priority-propagate", "OpPriorit
     This starts at op-priority 0 and increases until all op heuristics have been
     exhausted and the program has reached a fixed-point.
 
-    For a priority p, all op heuristics are considered from 0 <= i < p. The most
-    expressive direction is chosen for each op, with
+    For a priority p, all op heuristics are considered from `0 <= i <= p`. The
+    most expressive direction is chosen for each op, with
     `BOTH > BACKWARD == FORWARD > NONE`. If during this iteration,
     `FORWARD`/`BACKWARD` is seen first then `BACKWARD`/`FORWARD` is seen, the
      direction is `BOTH`.
@@ -95,10 +100,13 @@ def OpPriorityPropagationPass : PassBase<"sdy-op-priority-propagate", "OpPriorit
        sharding on the MLIR module. These would be the shardings on the function
        inputs, outputs, sharding constraints and manual computations before
        propagation.
-    - `-debug-edge-source-sharding`: whether to save information about the edge source
-       of a sharding on the MLIR module. These are what operand/result introduced a
-       sharding on some op result.
-    - `-propagation-strategy`: which factor propagation strategy to use.
+    - `-debug-propagation-edge-sharding`: whether to save information about the
+       edge source of a sharding on the MLIR module. These are what
+       operand/result introduced a sharding on some op result.
+    - `-shardy-generates-device-code`: whether Shardy generates device code
+       (i.e. `sdy-convert-global-to-local`; default: `false`).
+    - `-propagation-strategy`: which factor propagation strategy to use
+       (`basic`, `aggressive` [default], or `basic-then-aggressive`).
     - `-run-op-priority-propagation`: whether to run (or skip) op-priority
        propagation.
   }];
@@ -127,10 +135,13 @@ def UserPriorityPropagationPass : PassBase<"sdy-user-priority-propagate", "UserP
        sharding on the MLIR module. These would be the shardings on the function
        inputs, outputs, sharding constraints and manual computations before
        propagation.
-    - `-debug-edge-source-sharding`: whether to save information about the edge source
-       of a sharding on the MLIR module. These are what operand/result introduced a
-       sharding on some op result.
-    - `-propagation-strategy`: which factor propagation strategy to use.
+    - `-debug-propagation-edge-sharding`: whether to save information about the
+       edge source of a sharding on the MLIR module. These are what
+       operand/result introduced a sharding on some op result.
+    - `-shardy-generates-device-code`: whether Shardy generates device code
+       (i.e. `sdy-convert-global-to-local`; default: `false`).
+    - `-propagation-strategy`: which factor propagation strategy to use
+       (`basic`, `aggressive` [default], or `basic-then-aggressive`).
     - `-run-op-priority-propagation`: whether to run (or skip) op-priority
        propagation.
   }];
@@ -151,7 +162,7 @@ def PopulateOpShardingRulesPass : Pass<"sdy-populate-op-sharding-rules", "func::
     // supports split axes and padding.
     Option<"conservativePropagation", "conservative-propagation", "bool",
            /*default=*/"false",
-           "whether to disllow rules that can propagate non-divisible sharding "
+           "whether to disallow rules that can propagate non-divisible sharding "
            "axes">,
     Option<"shardyGeneratesDeviceCode", "shardy-generates-device-code",
            "bool", /*default=*/"false",

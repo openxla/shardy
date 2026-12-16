@@ -19,13 +19,14 @@ limitations under the License.
 include "mlir/Pass/PassBase.td"
 
 def InlineMeshesPass : Pass<"sdy-inline-meshes", "ModuleOp"> {
-  let summary = "Inlines the mesh definition into sharding attributes.";
+  let summary = "Inlines mesh definitions into attributes and erases `sdy.mesh` ops.";
   let description = [{
-    Inlines the mesh definition into sharding attributes.
+    Inlines `sdy.mesh` symbol definitions into `TensorShardingAttr` attributes
+    and `stablehlo::ReplicaGroupMeshAxesAttr` (`replica_groups`) attributes,
+    then erases all `sdy.mesh` operations from the module.
 
-    This pass is used to make sharding attributes self-contained, so that
-    we can safely erase `sdy.mesh` operations during export without leaving
-    dangling symbol references.
+    This makes sharding and replica-group attributes self-contained without
+    leaving dangling symbol references.
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect", "mlir::stablehlo::StablehloDialect"];
 }

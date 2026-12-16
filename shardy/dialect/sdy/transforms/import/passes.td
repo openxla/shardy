@@ -16,34 +16,41 @@ limitations under the License.
 include "mlir/Pass/PassBase.td"
 
 def FlattenCallGraphPass : Pass<"sdy-flatten-call-graph", "ModuleOp"> {
-  let summary = "Flattens the call graph.";
+  let summary = "Flattens the call graph so each callee has at most one caller.";
   let description = [{
-     Flattens the call graph.
+    Flattens the call graph by recursively cloning functions that have multiple
+    call sites so that each callee function has at most one caller, enabling
+    context-sensitive sharding propagation per call site. Records the original
+    symbol name in `sdy.original_func_name` for later deduplication by
+    `sdy-unflatten-call-graph`.
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
 
 def PropagateShardingFromFuncToCallPass : Pass<"sdy-propagate-sharding-from-func-to-call", "ModuleOp"> {
-  let summary = "Set call result shardings as the func result shardings, if empty.";
+  let summary = "Sets call result shardings from callee func result shardings when empty.";
   let description = [{
-     Creates a pass to propagate func result sharding to call result sharding if
-     call does not have them and func does. Notably, it keeps call result
-     sharding if the call already has result shardings, even if all individual
+     Propagates `func.func` result shardings to `func.call` result shardings if
+     the call does not have result shardings and the callee function does.
+     Notably, it keeps existing call result shardings even if all individual
      result shardings are empty.
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
 
 def LiftInlinedMeshesPass : Pass<"sdy-lift-inlined-meshes", "ModuleOp"> {
-  let summary = "Lifts inlined `MeshAttr`s in shardings as symbol `MeshOp`s.";
+  let summary = "Lifts inlined `MeshAttr`s into symbol `MeshOp`s.";
   let description = [{
-    Replaces any inlined `MeshAttr` in a `TensorShardingAttr` with a mesh symbol
+    Replaces any inlined `MeshAttr` in a `TensorShardingAttr` or
+    `stablehlo::ReplicaGroupMeshAxesAttr` (`replica_groups`) with a mesh symbol
     name, referencing either an existing or new `MeshOp` in the module, such
     that no two `MeshOp`s have an identical `MeshAttr` (existing `MeshOp`s are
-    deduped as well).
+    deduped as well). Also attaches discardable `stablehlo.mesh` attributes on
+    `MeshOp`s for StableHLO collective interop.
 
-    The name of each new `MeshOp` will either be:
+    The name of each new `MeshOp` will be one of:
 
+    * `empty_mesh`, for an empty placeholder mesh (`<[]>`),
     * `single_device_{device-id}` (or `maximal_mesh_{device-id}` if
       `use-single-device-mesh-names=false`), for a single-device mesh (i.e.,
       empty axis list and a single device ID), or
@@ -75,7 +82,9 @@ def AddDataFlowEdgesPass : Pass<"sdy-add-data-flow-edges", "ModuleOp"> {
 def AddFuncDataFlowEdgesPass : Pass<"sdy-add-func-data-flow-edges", "ModuleOp"> {
   let summary = "Inserts `FuncDataFlowEdgeOp` for every func/call data-flow edge.";
   let description = [{
-    Inserts `FuncDataFlowEdgeOp` for every func argument and call result.
+    Inserts `FuncDataFlowEdgeOp` for every static-shaped non-main `func.func`
+    argument and `func.call` result (skipping `@main` arguments and non-static
+    shaped types).
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
@@ -117,12 +126,14 @@ def ApplyShardingConstraintsPass : Pass<"sdy-apply-sharding-constraints", "Modul
 
     then this pass replaces all other uses of the input of the chain, that:
 
-    * Aren't a `func.return` op;
+    * Aren't a `func.return` op of the main function;
     * Are defined after the last `ShardingConstraintOp` in the chain (and
-       within the same block)
+      within the same block)
 
     with the result of the chain, as it should dictate the sharding of those
-    uses.
+    uses. This pass also handles `FuncDataFlowEdgeOp` inputs and propagates
+    unreduced axes backward across `stablehlo.transpose`, `stablehlo.reshape`,
+    and `mhlo.copy`.
 
     NOTE: The `in_shardings` of a `ManualComputationOp` are in essence sharding
     constraints on the corresponding operands, so this pass will also apply
@@ -139,9 +150,9 @@ def ApplyShardingConstraintsPass : Pass<"sdy-apply-sharding-constraints", "Modul
     Option<"debugPropagationEdges",
            "debug-propagation-edge-sharding", "bool",
            /*default=*/"false",
-           "Whether to sink the debug propagation edge sharding info. See "
-           "`debug-propagation-edge-sharding` option in propagation for more "
-           "info.">
+           "Whether to record debug propagation edge sharding info for "
+           "constraints. See `debug-propagation-edge-sharding` option in "
+           "propagation for more info.">
   ];
 }
 
@@ -149,7 +160,7 @@ def ConstantOrScalarSplitterPass : Pass<"sdy-constant-or-scalar-splitter", "Modu
   let summary = "Splits constant and scalar expansions so each has a single use.";
   let description = [{
     Splits constant sub-computations and scalar expansions such that they have a
-    single user.
+    single user, converting `stablehlo.constant` ops into `sdy.constant` ops.
 
     This ensures that a sharding isn't propagated between different uses of a
     constant sub-computation, as this is considered a false dependency (the uses
@@ -159,9 +170,11 @@ def ConstantOrScalarSplitterPass : Pass<"sdy-constant-or-scalar-splitter", "Modu
 
     A constant sub-computation is either:
     * a constant or iota op (no operands)
-    * a broadcast, reshape, slice, or pure element-wise op, whose operands are
-      all defined by constant sub-computations (recursively), along with the
-      entire sub-computations that define its operands.
+    * a broadcast, reshape, slice, pure element-wise op, `stablehlo.map` (with
+      a constant-preserving body), or `func.call` (to a constant-preserving
+      function) whose operands are all defined by constant sub-computations
+      (recursively), along with the entire sub-computations that define its
+      operands.
 
     A scalar expansion is a broadcast of a scalar.
 
@@ -180,9 +193,9 @@ def ConstantOrScalarSplitterPass : Pass<"sdy-constant-or-scalar-splitter", "Modu
 def PreOrderFuncsPass : Pass<"sdy-pre-order-funcs", "ModuleOp"> {
   let summary = "Reorders functions in the module in pre-order of the call graph.";
   let description = [{
-    Reorders functions in the module in pre-order of the call graph.
-    This is useful when we inline func/calls, as propagation is top-down on blocks,
-    and a pre-order iteration on funcs will emulate it.
+    Reorders functions in the module in pre-order of the call graph. This is
+    useful when `func.call` ops are not inlined, because propagation traverses
+    blocks top-down and pre-order function ordering emulates inlined traversal.
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
@@ -199,16 +212,17 @@ def ShardingGroupImportPass : Pass<"sdy-sharding-group-import", "ModuleOp"> {
        membership. Any time that a tensor T is in a sharding group G1 *and*
        sharding group G2, then we can infer that all members in G1 and G2 should
        be sharded in the same way. Thus we can combine G1 and G2 into a single
-       group. The set of canonical group ids after merging will be 0,1,...N-1
-       for the minimum set of groups.
+       group and erase duplicate `ShardingGroupOp`s on the same value. The set
+       of canonical group IDs after merging will be `0, 1, ..., N-1` for the
+       minimum set of groups.
 
     2. Sharding Group Validation
 
        Validates that sharding groups are well formed and conform to assumptions
-       within the implementation. This currently asserts that if a sharding
-       group contains a `Value` defined inside the block of a
-       `ManualComputationOp`, then all other values in that group must reside in
-       the same block.
+       within the implementation: all values in a group must have the same
+       tensor shape, and if a group contains a value inside a
+       `ManualComputationOp`, all values in that group must belong to the same
+       enclosing `ManualComputationOp` (including across flattened calls).
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
@@ -216,13 +230,15 @@ def ShardingGroupImportPass : Pass<"sdy-sharding-group-import", "ModuleOp"> {
 def ManualAxesCleanupPass : Pass<"sdy-manual-axes-cleanup", "ModuleOp"> {
   let summary = "Cleans up the use of manual axes in `ManualComputationOp`s";
   let description = [{
-    1. For any in/out sharding that hasn't specified a manual axis, add that
-       manual axis to its replicated_axes. This is to ensure manual axes are
-       always fully specified.
-    2. Sorts the manual axes in mesh axis declaration order.
+    1. Replaces empty meshes in `in_shardings` and `out_shardings` with the
+       common mesh of the `ManualComputationOp`.
+    2. For any in/out sharding that hasn't specified a manual axis, adds that
+       manual axis to its `replicated_axes` so manual axes are always fully
+       specified.
+    3. Sorts the manual axes in mesh axis declaration order.
 
-    In addition, if a manual computation has no inputs or outputs and a
-    non-empty body, this pass will fail.
+    In addition, if a manual computation has no inputs or outputs, non-empty
+    `manual_axes`, and a non-empty body, this pass will fail.
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
@@ -230,9 +246,10 @@ def ManualAxesCleanupPass : Pass<"sdy-manual-axes-cleanup", "ModuleOp"> {
 def RemoveSizeOneAxesPass : Pass<"sdy-remove-size-one-axes", "ModuleOp"> {
   let summary = "Removes size one axes from shardings.";
   let description = [{
-    removes axes of size one from all shardings and manual computation ops, to
-    avoid conflict during propagation that are due to such axes. Note that the
-    axes in the meshes are not removed.
+    Removes axes of size one from all shardings (including `in_shardings` and
+    `out_shardings` of `ManualComputationOp`s) to avoid conflicts during
+    propagation caused by size-one axes. Note that size-one axes in `sdy.mesh`
+    ops and `manual_axes` of `ManualComputationOp`s are not removed.
   }];
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
@@ -242,9 +259,12 @@ def ExplicitGatherScatterBatchingPass
   let summary = "Converts implicit batch dims in gather/scatter to "
                 "explicit batching dims.";
   let description = [{
-    Identifies implicit batch dimensions in stablehlo.gather and
-    stablehlo.scatter operations and converts them to explicit
-    operand/start_indices batching dimensions.
+    Identifies implicit batch dimensions in `stablehlo.gather` and
+    `stablehlo.scatter` operations and converts them to explicit batching
+    dimensions (`operand`/`start_indices` for gather; `input`/`scatter_indices`
+    for scatter). Also rewrites degenerate identity-iota gathers to
+    `stablehlo.broadcast_in_dim` and degenerate identity-iota scatters to
+    `stablehlo.reduce` with the combiner op.
   }];
   let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
 }

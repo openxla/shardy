@@ -180,8 +180,8 @@ struct SourceShardingHandler {
 // the debugging dictionaries from the `DataFlowEdgeOp`s on the owning op so
 // that they are preserved after the propagation pipeline.
 //
-// See the `debug-sharding-origins` and `debug-edge-source-sharding` config on
-// propagation for more details.
+// See the `debug-sharding-origins` and `debug-propagation-edge-sharding` config
+// on propagation for more details.
 void saveDebugInfoDictsFromDataFlowEdges(ValueRange edgeOwners, Operation* op,
                                          bool sinkDebugShardingOrigins,
                                          bool sinkDebugPropagationEdgeSharding,
