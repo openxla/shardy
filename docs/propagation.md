@@ -2,174 +2,199 @@
 
 ## Overview
 
-Sharding propagation uses the user-specified shardings to infer the unspecified
-shardings of tensors (or specific dimension of tensors). It traverses the data
+Sharding propagation uses user-specified shardings to infer the unspecified
+shardings of tensors (or specific dimensions of tensors). It traverses the data
 flow (use-def chains) of the computation graph in both directions until a fixed
-point is reached, i.e., the sharding can no longer change without undoing
+point is reached, meaning no sharding can change further without undoing
 previous sharding decisions.
 
-Propagation can be decomposed into steps. Each step involves looking at a
-specific operation and propagating between tensors (operands and results), based
-on the characteristics of that operation. Taking a matmul as an example, we
-would propagate between the non-contracting dimension of either lhs or rhs to
-the corresponding dimension of the result, or between the contracting dimension
-of the lhs and rhs.
+Propagation can be decomposed into steps. Each step inspects a specific
+operation and propagates shardings between its tensors (operands and results)
+based on the characteristics of that operation. For example, on a matrix
+multiplication, propagation aligns the non-contracting dimensions of the left-
+or right-hand side with the corresponding result dimension, and aligns the
+contracting dimensions of both operands.
 
-The characteristics of an operation determine the connection between
-corresponding dimensions in its inputs and outputs, and can be abstracted as a
-per op [sharding rule](#operation-sharding-rule).
+The relationship between dimensions across an operation's inputs and outputs is
+abstracted as a per-op [sharding rule](#operation-sharding-rule).
 
-Without conflict resolution, a propagation step would simply propagate as much
-as it can while ignoring the conflicting axes; we refer to this as the (longest)
-compatible major sharding axes.
+Without conflict resolution, a propagation step propagates only the longest
+compatible major sharding axes shared across tensors, stopping at conflicts.
 
 ## Detailed Design
 
 ### Conflict resolution hierarchy
 
-We compose multiple conflict resolution strategies in a hierarchy:
+Shardy composes multiple conflict resolution strategies in a hierarchy:
 
-1.  **User defined priorities**. In
-    [Sharding Representation](sharding_representation.md), we described how
-    priorities can be attached to dimension shardings to allow for incremental
-    partitioning of the program, e.g., doing batch parallelism -> megatron ->
-    ZeRO sharding. This is achieved by applying propagation in iterations - at
-    iteration `i` we propagate all dimension shardings that have priority `<=i`
-    and ignore all others. We also make sure that propagation won't override
-    user defined shardings with lower priority (`>i`), even if they are ignored
-    during previous iterations.
-2.  **Operation based priorities**. We propagate shardings based on the
-    operation type. The "pass-through" operations (e.g., element-wise operations
-    and reshape) have the highest priority, while operations with shape
-    transformation (e.g., dot and reduce) have lower priority.
-3.  **Aggressive propagation.** Propagate shardings with an aggressive strategy.
-    The basic strategy only propagates shardings without conflicts, while the
-    aggressive strategy resolves conflicts. Higher aggressiveness can reduce the
-    memory footprint at the cost of potential communication.
-4.  **Basic Propagation.** It is the lowest strategy of propagation in the
-    hierarchy, that doesn't do any conflict resolution, and instead propagates
-    axes that are compatible between all operands and results.
+1.  **User-defined priorities**. As described in
+    [Sharding Representation](sharding_representation.md), priorities can be
+    attached to dimension shardings for incremental partitioning (for example,
+    data parallelism, then Megatron tensor parallelism, then ZeRO sharding).
+    Propagation runs in iterations: at iteration `i`, it propagates all
+    dimension shardings with priority `<= i` while ignoring lower-priority
+    (`> i`) shardings. Lower-priority explicit shardings are preserved and
+    cannot be overwritten during earlier iterations.
+2.  **Operation-based priorities**. Within each user priority, Shardy runs
+    propagation across a 5-stage operation schedule (`opPropagationSchedule`):
+    1.  Pass-through operations (elementwise ops, `reshape`, `transpose`,
+        memory-annotation custom calls, data-flow edges, and forward
+        `dynamic_slice`/`dynamic_update_slice`) whose non-scalar operands each
+        have a single use.
+    2.  The same pass-through operations when operands have multiple uses.
+    3.  Pass-through factors of all operations (such as batch and
+        non-contracting dimensions of `dot` and `reduce`) and backward
+        `broadcast_in_dim`, excluding non-pass-through factors and forward
+        `broadcast_in_dim`.
+    4.  All operations and factors except forward `broadcast_in_dim`.
+    5.  All operations and factors, including forward `broadcast_in_dim`.
+3.  **Aggressive propagation**. Resolves conflicts between competing operand or
+    result shardings on a factor using configurable strategies
+    (`-propagation-strategy`: `basic`, `aggressive`, or
+    `basic-then-aggressive`). Aggressive conflict resolution can shard more
+    tensors (reducing memory footprint) at the cost of potential communication.
+4.  **Basic propagation**. The lowest layer in the hierarchy, which performs no
+    conflict resolution and only propagates axes that are compatible across all
+    operands and results.
 
 ![Propagation hierarchy, showing 4 stacks, from bottom to top, with the
 following labels: Basic Propagation, Aggressive Propagation, Operation Priority
 Propagation, User Priority Propagation.](images/propagation.png)
 
-This hierarchy can be interpreted as nested for loops. For example, for each
-user priority, a full op-priority propagation is applied.
+This hierarchy acts like nested loops: for each user priority, Shardy runs a
+full op-priority schedule, and each stage runs the configured factor propagation
+strategy (`aggressive` by default, or `basic` / `basic-then-aggressive` via
+`-propagation-strategy`) to a fixed point.
 
 ### Operation sharding rule
 
-The sharding rule introduces an abstraction of every operation that provides the
-actual propagation algorithm with the information it needs to propagate
-shardings from operands to results or across operands without having to reason
-about specific operation types and their attributes. This is essentially
-factoring out the op-specific logic and providing a shared representation (data
-structure) for all ops for the purpose of propagation only. In its simplest
-form, it just provides this function:
+The sharding rule abstracts an operation's dimension relationships so that the
+propagation algorithm can operate uniformly without inspecting op-specific
+attributes. During propagation, Shardy obtains an
+[`OpShardingRuleAttr`](sdy_dialect.md#opshardingruleattr) for each operation via
+`createOpShardingRule(Operation*)` / `getOrCreateShardingRule(Operation*)` (or
+from [`ShardingRuleOpInterface`](sdy_op_interfaces.md#shardingruleopinterface-sdy_shardingruleopinterface)
+and custom `sdy.sharding_rule` attributes):
 
 ```c++
-GetOpShardingRule(Operation *) -> OpShardingRuleAttr
+OpShardingRuleAttr createOpShardingRule(Operation* op, ...);
+OpShardingRuleAttr getOrCreateShardingRule(Operation* op, ...);
 ```
 
-The rule allows us to write the propagation algorithm only once in a generic way
-that is based on this data structure (`OpShardingRule`), instead of replicating
-similar pieces of code across many ops, vastly reducing the possibility for bugs
-or inconsistent behavior across ops.
+This lets Shardy implement propagation once against `OpShardingRuleAttr` instead
+of duplicating logic across every operation.
 
-Let's go back to the matmul example.
+Returning to matrix multiplication, the relationship between dimensions looks
+like einsum notation:
 
-An encoding that encapsulates the information needed during propagation, i.e.,
-the relations between dimensions, can be written in the form of einsum notation:
-
-```
+```text
 (i, k), (k, j) -> (i, j)
 ```
 
-In this encoding, every dimension is mapped to a single factor.
+In MLIR, this rule is represented as an `#sdy.op_sharding_rule` attribute
+(attached to the op as `sdy.sharding_rule`), including factor sizes and factor
+types:
 
-**How propagation uses this mapping:** If a dimension of an operand/result is
-sharded along an axis, propagation will lookup the factor of that dimension in
-this mapping, and shard other operands/results along their respective dimension
-with the same factor – and (subject to the earlier discussion about replication)
-potentially also replicate other operands/results that don't have that factor
-along that axis.
+```mlir
+#sdy.op_sharding_rule<([i, k], [k, j])->([i, j]) {i=8, j=16, k=32} reduction={k}>
+```
+
+#### Factor types
+
+Each factor in an `OpShardingRuleAttr` belongs to one of four mutually
+exclusive categories, plus an optional propagation block flag:
+
+*   **Pass-through** (default): sharding the factor along an axis partitions
+    the operation cleanly without cross-device communication (for example,
+    elementwise dimensions or batch and non-contracting dimensions of `dot`).
+*   **Reduction** (`reduction={...}`): contracted or reduced input-only factors
+    (cannot appear in result mappings), such as `k` in `dot` or reduced axes of
+    `reduce`.
+*   **Need replication** (`need_replication={...}`): factors that must be
+    replicated to avoid communication or because the operation requires full
+    data along that factor.
+*   **Permutation** (`permutation={...}`): factors whose elements are reordered,
+    shifted, or windowed across devices (such as `pad`, `slice`, `reverse`,
+    `concatenate`, `convolution` spatial windows, `reduce_window`, and
+    `select_and_scatter`), resolved via halo exchanges or collective permutes
+    during partitioning.
+*   **Blocked propagation** (`blocked_propagation={...}`): orthogonal flag
+    preventing propagation along the listed factors regardless of category.
+
+Rules supplied explicitly by users or frontends (for example on
+`stablehlo.custom_call`) also carry `, custom` (`is_custom_rule = true`).
+
+**How propagation uses this mapping:** If a dimension of an operand or result
+is sharded along an axis, propagation projects that sharding onto the
+dimension's factors and propagates compatible axes to all other operands and
+results that contain those same factors. Tensors that do not contain a given
+factor are not forced to add that axis to `replicated`; axes unused by a
+tensor's dimension shardings remain implicitly replicated unless explicitly
+constrained.
 
 ### Compound factors: extending the rule for reshapes
 
-In many ops, e.g., matmul, we only need to map each dimension to a single
-factor. However, it is not enough for reshapes.
+In many ops (such as `dot`), each dimension maps to a single factor. Reshapes
+require mapping a single dimension to multiple factors.
 
-The following reshape merges two dimensions into one:
-
-```mlir
-%out = stablehlo.reshape(%in) : (tensor<2x4x32xf32>) -> tensor<8x32xf32>
-```
-
-Here, both dimensions 0 and 1 of the input correspond to dimension 0 of the
-output. Say we start by giving factors to the input:
-
-```
-(i,j,k) : i=2, j=4, k=32
-```
-
-You can see that if we want to use the same factors for the output, we would
-need a single dimension to reference multiple factors:
-
-```
-(i,j,k) -> ((ij), k) : i=2, j=4, k=32
-```
-
-The same can be done if the reshape were to split a dimension:
+Consider a reshape that merges two dimensions into one:
 
 ```mlir
-%out = stablehlo.reshape(%in) : (tensor<8x32xf32>) -> tensor<2x4x32xf32>
+%out = stablehlo.reshape %in : (tensor<2x4x32xf32>) -> tensor<8x32xf32>
 ```
 
-Here,
+Starting with factors for the input:
 
+```text
+(i, j, k) : i=2, j=4, k=32
 ```
-((ij), k) -> (i,j,k) : i=2, j=4, k=32
+
+Dimension 0 of the output maps to the compound factor `ij`:
+
+```text
+([i, j, k])->([ij, k]) {i=2, j=4, k=32}
 ```
 
-The dimension of size 8 here is essentially composed of the factors 2 and 4,
-which is why we are calling the factors `(i,j,k)` factors.
-
-These factors can also work with cases where there is no full dimension that
-corresponds to one of the factors:
+Similarly, a reshape that splits a dimension uses the reverse mapping:
 
 ```mlir
-%out = stablehlo.reshape(%in) : (tensor<8x4xf32>) -> tensor<2x16xf32>
-// ((ij), k) -> (i,(jk)) : i=2, j=4, k=4
+%out = stablehlo.reshape %in : (tensor<8x32xf32>) -> tensor<2x4x32xf32>
+// #sdy.op_sharding_rule<([ij, k])->([i, j, k]) {i=2, j=4, k=32}>
 ```
 
-This example also emphasizes why we need to store the factor sizes - since we
-can't easily deduce them from the corresponding dimensions.
+Compound factors also handle reshapes where no single dimension equals one of
+the factors:
+
+```mlir
+%out = stablehlo.reshape %in : (tensor<8x4xf32>) -> tensor<2x16xf32>
+// #sdy.op_sharding_rule<([ij, k])->([i, jk]) {i=2, j=4, k=4}>
+```
+
+This is why `OpShardingRuleAttr` stores explicit factor sizes: they cannot
+always be deduced from tensor dimensions alone.
 
 ### Core Propagation Algorithm
 
 #### Propagate shardings along factors
 
-In Shardy, we have the hierarchy of tensors, dimensions, and factors. They
-represent data at different levels. A factor is a sub-dimension. It is an
-internal hierarchy used in sharding propagation. Each dimension may correspond
-to one or more factors. The mapping between dimension and factor is defined by
-`OpShardingRule`.
+Shardy uses a three-level hierarchy of tensors, dimensions, and factors. A
+factor is a sub-dimension used internally during propagation; each dimension
+maps to one or more factors via `OpShardingRuleAttr`.
 
 ![Schema showing the Shardy propagation algorithm.](images/propagation_algorithm.png)
 
-**Shardy propagates sharding axes along factors instead of dimensions**. To do
-that, we have three steps as shown in the figure below:
+**Shardy propagates sharding axes along factors instead of dimensions** in three
+steps:
 
-1.  Project `DimSharding` to `FactorSharding`
-2.  Propagate sharding axes in the space of `FactorSharding`
-3.  Project the updated `FactorSharding` to get the updated `DimSharding`
+1.  Project `DimensionShardingAttr` to `FactorSharding`.
+2.  Propagate sharding axes in the space of `FactorSharding`.
+3.  Project the updated `FactorSharding` back to `DimensionShardingAttr`.
 
 ![Schema showing sharding propagation across FactorSharding and DimSharding.](images/projected_sharding.png)
 
 #### Visualization of Sharding Propagation Along Factors
 
-We will use the following table to visualize the sharding propagation problem
-and algorithm.
+We can visualize a propagation step for an operation as a table:
 
 |     | F0  | F1  | F2  | Explicitly replicated axes |
 | :-- | :-- | :-- | :-- | :------------------------- |
@@ -177,18 +202,16 @@ and algorithm.
 | T1  |     |     |     |                            |
 | T2  |     |     |     |                            |
 
-*   Each column represents a factor. F0 means the factor with index 0. We
-    propagate shardings along factors (columns).
-*   Each row represents a tensor. T0 refers to the tensor with index 0. Tensors
-    are all operands and results involved for a specific operation. The axes in
-    a row cannot overlap. An axis (or sub-axis) cannot be used to partition one
-    tensor many times. If an axis is explicitly replicated, we cannot use it to
-    partition the tensor.
+*   Each column represents a factor (`F0` is factor 0). Sharding axes propagate
+    along columns.
+*   Each row represents a tensor (`T0` is tensor 0) among the op's operands and
+    results. Axes within a row cannot overlap: an axis (or sub-axis) cannot
+    shard a tensor more than once, and an explicitly replicated axis cannot be
+    used to shard any factor in that row.
 
-Thus, each cell represents a factor sharding. A factor can be missing in partial
-tensors. The table for `C = dot(A, B)` is below. The cells containing an `N`
-imply that the factor is not in the tensor. For example, F2 is in T1 and T2, but
-not in T0.
+A factor may be absent from some tensors. For `C = dot(A, B)`, cells marked `N`
+indicate that the factor does not appear in that tensor (for example, `F2`
+appears in `T1` and `T2`, not in `T0`):
 
 | `C = dot(A, B)` | F0 Batching dim | F1 Non-contracting dim | F2 Non-contracting dim | F3 Contracting dim | Explicitly replicated axes |
 | :-------------- | :-------------- | :--------------------- | :--------------------- | :----------------- | :------------------------- |
@@ -198,7 +221,7 @@ not in T0.
 
 #### Collect and propagate sharding axes
 
-We use a simple example shown below to visualize the propagation.
+Consider the following factor table:
 
 |     | F0       | F1       | F2  | Explicitly replicated axes |
 | :-- | :------- | :------- | :-- | :------------------------- |
@@ -206,11 +229,11 @@ We use a simple example shown below to visualize the propagation.
 | T1  | "a", "b" | "c", "d" | "g" |                            |
 | T2  |          | "c", "e" |     |                            |
 
-**Step 1.** Find axes to propagate along each factor (a.k.a. the (longest)
-compatible major sharding axes). For this example, we propagate `["a", "b"]`
-along F0, propagate `["c"]` along F1, and propagate nothing along F2.
+**Step 1.** Find the longest compatible major sharding axes along each factor:
+`["a", "b"]` along `F0`, `["c"]` along `F1`, and nothing along `F2` (conflict
+between `"f"` and `"g"`).
 
-**Step 2.** Expand the factor shardings to obtain the following result.
+**Step 2.** Expand each tensor's factor shardings:
 
 |     | F0           | F1       | F2  | Explicitly replicated axes |
 | :-- | :----------- | :------- | :-- | :------------------------- |
@@ -218,59 +241,78 @@ along F0, propagate `["c"]` along F1, and propagate nothing along F2.
 | T1  | "a", "b"     | "c", "d" | "g" |                            |
 | T2  | **"a", "b"** | "c", "e" |     |                            |
 
+### Additional propagation features
+
+*   **Conservative propagation** (`-conservative-propagation` /
+    `PropagationOptions::conservativePropagation`): restricts propagation to
+    avoid splitting axes into sub-axes or creating non-divisible (padded)
+    dimension shardings.
+*   **Sharding groups** (`sdy.sharding_group`): enforces that all tensors
+    sharing a `group_id` receive the same sharding throughout propagation.
+*   **Propagation barriers** (`sdy.propagation_barrier`): restricts sharding
+    flow to `FORWARD`, `BACKWARD`, or `NONE` across a value.
+*   **Unreduced axes**: tensors with `unreduced` axes preserve their partial
+    reduction state during propagation without conflicting axes being assigned
+    to their dimensions.
+*   **Debugging propagation**: `-debug-sharding-origins` attaches
+    `sdy.sharding_origins` attributes recording which user constraint originated
+    each axis, `-debug-propagation-edge-sharding` attaches
+    `sdy.propagation_edges` recording the step-by-step propagation graph, and
+    `PropagationOptions::dumpDirectory` dumps intermediate MLIR modules at key
+    pipeline boundaries. See [SDY propagation passes](sdy_propagation_passes.md).
+
 ### Data flow ops
 
-The above propagation step description applies to most ops. However, there are
-cases where a sharding rule is not appropriate. For those cases, Shardy defines
+Some operations (especially control-flow and region-based ops) cannot be
+expressed cleanly with an `OpShardingRuleAttr`. Shardy handles these as
 *data flow* ops.
 
-A data flow edge of some op X defines a bridge between a set of *sources* and a
-set of *targets*, such that all sources and targets should be sharded in the
-same way. Examples of such ops are `stablehlo::OptimizationBarrierOp`,
-`stablehlo::WhileOp`, `stablehlo::CaseOp` and also
-[`sdy::ManualComputationOp`](./sdy_dialect#sdymanual_computation_sdymanualcomputationop).
-Ultimately, any op that implements
-[ShardableDataFlowOpInterface](sdy_op_interfaces#shardabledataflowopinterface_shardabledataflowopinterface)
-is considered a data flow op.
+A data flow edge of an op `X` bridges a set of *sources* (operands of `X` or
+operands of a region terminator) and a set of *targets* (results of `X` or
+region block arguments) so that all sources and targets share a sharding.
+Examples include `stablehlo::OptimizationBarrierOp`, `stablehlo::WhileOp`,
+`stablehlo::CaseOp`, `stablehlo::IfOp`,
+[`sdy::NamedComputationOp`](sdy_dialect.md#sdynamed_computation-sdynamedcomputationop),
+and
+[`sdy::ManualComputationOp`](sdy_dialect.md#sdymanual_computation-sdymanualcomputationop).
+Any op implementing
+[`ShardableDataFlowOpInterface`](sdy_op_interfaces.md#shardabledataflowopinterface-sdy_shardabledataflowopinterface)
+is treated as a data flow op.
 
-An op can have multiple data flow edges that are orthogonal to one another. For
-example:
+An op can have multiple orthogonal data flow edges. For example:
 
 ```mlir
-    y_0, ..., y_n = while (x_0, ..., x_n)
-                    ((pred_arg_0,... , pred_arg_n) { ... })
-                    ((body_arg_0,..., body_arg_n) {
-                    ...
-                    return return_value_0, ..., return_value_n
-                    })
+y_0, ..., y_n = while (x_0, ..., x_n)
+                ((pred_arg_0, ..., pred_arg_n) { ... })
+                ((body_arg_0, ..., body_arg_n) {
+                  ...
+                  return return_value_0, ..., return_value_n
+                })
 ```
 
-This while op has `n` data flow edges: the i-th data flow edges is between
-sources `x_i`, `return_value_i` and targets `y_i`, `pred_arg_i`, `body_arg_i`.
+This `while` op has `n + 1` data flow edges: the `i`-th edge connects sources
+`x_i`, `return_value_i` to targets `y_i`, `pred_arg_i`, `body_arg_i`.
 
-Shardy will propagate shardings between all sources and targets of a data flow
-edge as if it was a regular op with the sources as operands and targets as
-results, and an identity `sdy.op_sharding_rule`. That means that forward
-propagation is from sources to targets and backwards propagation is from targets
-to sources.
+Shardy propagates shardings across each data flow edge as if it were a regular
+op with sources as operands, targets as results, and an identity
+`#sdy.op_sharding_rule` (forward from sources to targets, backward from targets
+to sources).
 
-Several methods must be implemented by the user describing how to get the
-sources and targets of each data flow edge through their *owner*, and also how
-to get and set the shardings of edge *owners*. An owner is a user-specified
-target of the data flow edge used by Shardy's propagation. The user can choose
-it arbitrarily but it needs to be static.
+Ops implementing `ShardableDataFlowOpInterface` define how to retrieve the
+sources and targets of each edge via its *owner* (a fixed, user-chosen target
+value representing the edge) and how to get and set the owner's sharding.
 
-For example, given the `custom_op` defined below:
+For example, given the `custom_op` below:
 
-```c
-  y_1, ..., y_n = custom_op (x_1, ..., x_n)
-                  ((body_arg_1,..., body_arg_n) {
-                    ...
-                    return return_value_1, ..., return_value_n
-                  })
+```mlir
+y_1, ..., y_n = custom_op (x_1, ..., x_n)
+                ((body_arg_1, ..., body_arg_n) {
+                  ...
+                  return return_value_1, ..., return_value_n
+                })
 ```
 
-This custom_op has two types for data flow edges: `n` edges each between
-`return_value_i` (sources) and `y_i` (targets) and `n` edges between `x_i`
-(sources) and `body_arg_i` (targets). In this case, the edge owners are the same
-as the targets.
+This `custom_op` has two sets of data flow edges: `n` edges between
+`return_value_i` (sources) and `y_i` (targets), and `n` edges between `x_i`
+(sources) and `body_arg_i` (targets), with the targets serving as the edge
+owners.
