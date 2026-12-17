@@ -207,52 +207,6 @@ func.func @dot_different_axes_different_device_orders_lhs_and_rhs_majority(
   return %0 : tensor<6x12xf32>
 }
 
-// CHECK-LABEL: func @dot_unreduced_result_different_device_orders_lhs_and_rhs_majority
-func.func @dot_unreduced_result_different_device_orders_lhs_and_rhs_majority(
-    %arg0: tensor<6x24xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {"x"}]>},
-    %arg1: tensor<24x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}]>})
-    -> (tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{}, {}], unreduced={"x"}>}) {
-  // CHECK: %[[DOT:.*]] = stablehlo.dot %arg0, %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_iota, [{}, {}], unreduced={"x"}>]>} : (tensor<6x24xf32>, tensor<24x12xf32>) -> tensor<6x12xf32>
-  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[DOT]] <@mesh_non_iota, [{}, {}], unreduced={"x"}> : tensor<6x12xf32>
-  // CHECK-NEXT: return %[[RESHARD]] : tensor<6x12xf32>
-  %0 = stablehlo.dot %arg0, %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{}, {}], unreduced={"x"}>]>} : (tensor<6x24xf32>, tensor<24x12xf32>) -> tensor<6x12xf32>
-  return %0 : tensor<6x12xf32>
-}
-
-// CHECK-LABEL: func @dot_unreduced_result_different_device_orders_rhs_and_result_majority
-func.func @dot_unreduced_result_different_device_orders_rhs_and_result_majority(
-    %arg0: tensor<6x24xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {"x"}]>},
-    %arg1: tensor<24x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"x"}, {}]>})
-    -> (tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{}, {}], unreduced={"x"}>}) {
-  // CHECK: %[[RESHARD:.*]] = sdy.reshard %arg0 <@mesh_non_iota, [{}, {"x"}]> : tensor<6x24xf32>
-  // CHECK-NEXT: %[[DOT:.*]] = stablehlo.dot %[[RESHARD]], %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{}, {}], unreduced={"x"}>]>} : (tensor<6x24xf32>, tensor<24x12xf32>) -> tensor<6x12xf32>
-  // CHECK-NEXT: return %[[DOT]] : tensor<6x12xf32>
-  %0 = stablehlo.dot %arg0, %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{}, {}], unreduced={"x"}>]>} : (tensor<6x24xf32>, tensor<24x12xf32>) -> tensor<6x12xf32>
-  return %0 : tensor<6x12xf32>
-}
-
-// CHECK-LABEL: func @reshard_different_meshes_in_unreduced_axes
-func.func @reshard_different_meshes_in_unreduced_axes(%arg0: tensor<210xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}], unreduced={"y"}>}) -> (tensor<210xf32> {sdy.sharding = #sdy.sharding<@mesh_xt, [{"x"}]>}) {
-  // CHECK:      %[[ALL_REDUCE:.*]] = sdy.all_reduce {"y"} %arg0 out_sharding=<@mesh, [{"x"}]> : tensor<210xf32>
-  // CHECK-NEXT: %[[RESHARD_1:.*]] = sdy.reshard %[[ALL_REDUCE]] <@mesh, [{}]> : tensor<210xf32>
-  // CHECK-NEXT: %[[RESHARD_2:.*]] = sdy.reshard %[[RESHARD_1]] <@mesh_xt, [{}]> : tensor<210xf32>
-  // CHECK-NEXT: %[[RESHARD_3:.*]] = sdy.reshard %[[RESHARD_2]] <@mesh_xt, [{"x"}]> : tensor<210xf32>
-  // CHECK-NEXT: return %[[RESHARD_3]] : tensor<210xf32>
-  %0 = sdy.reshard %arg0 <@mesh_xt, [{"x"}]> : tensor<210xf32>
-  return %0 : tensor<210xf32>
-}
-
-// CHECK-LABEL: func @reshard_different_meshes_out_unreduced_axes
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<210xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
-func.func @reshard_different_meshes_out_unreduced_axes(%arg0: tensor<210xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<210xf32> {sdy.sharding = #sdy.sharding<@mesh_xt, [{}], unreduced={"t"}>}) {
-  // CHECK-NEXT: %[[RESHARD_1:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}]> : tensor<210xf32>
-  // CHECK-NEXT: %[[RESHARD_2:.*]] = sdy.reshard %[[RESHARD_1]] <@mesh_xt, [{}]> : tensor<210xf32>
-  // CHECK-NEXT: %[[R2U:.*]] = sdy.replicated_to_unreduced {"t"} %[[RESHARD_2]] out_sharding=<@mesh_xt, [{}], unreduced={"t"}> : tensor<210xf32>
-  // CHECK-NEXT: return %[[R2U]] : tensor<210xf32>
-  %0 = sdy.reshard %arg0 <@mesh_xt, [{}], unreduced={"t"}> : tensor<210xf32>
-  return %0 : tensor<210xf32>
-}
-
 // CHECK-LABEL: func @add_all_replicated_different_meshes
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>},
 // CHECK-SAME:  %[[ARG1:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_xt, [{}]>})
@@ -315,27 +269,6 @@ func.func @reshape_cross_mesh(%arg0: tensor<8x2xf32> {sdy.sharding = #sdy.shardi
   // CHECK-NEXT: return %[[R2]] : tensor<2x8xf32>
   %0 = stablehlo.reshape %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xt, [{"t"}, {}]>]>} : (tensor<8x2xf32>) -> tensor<2x8xf32>
   return %0 : tensor<2x8xf32>
-}
-
-// CHECK-LABEL: func @reshard_same_axes_diff_device_ids_out_unreduced
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}]>})
-func.func @reshard_same_axes_diff_device_ids_out_unreduced(%arg0: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}]>}) -> (tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{}], unreduced={"x"}>}) {
-  // CHECK-NEXT: %[[MOVED:.*]] = sdy.reshard %[[ARG0]] <@mesh_non_iota, [{"x"}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[S2U:.*]] = sdy.sharded_to_unreduced [{"x"}] %[[MOVED]] out_sharding=<@mesh_non_iota, [{}], unreduced={"x"}> : tensor<24xf32>
-  // CHECK-NEXT: return %[[S2U]] : tensor<24xf32>
-  %0 = sdy.reshard %arg0 <@mesh_non_iota, [{}], unreduced={"x"}> : tensor<24xf32>
-  return %0 : tensor<24xf32>
-}
-
-// CHECK-LABEL: func @reshard_cross_mesh_unreduced_to_unreduced
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}], unreduced={"x"}>})
-func.func @reshard_cross_mesh_unreduced_to_unreduced(%arg0: tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}], unreduced={"x"}>}) -> (tensor<24xf32> {sdy.sharding = #sdy.sharding<@mesh_xy, [{}], unreduced={"x"}>}) {
-  // CHECK-NEXT: %[[AR:.*]] = sdy.all_reduce {"x"} %[[ARG0]] out_sharding=<@mesh_iota, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R:.*]] = sdy.reshard %[[AR]] <@mesh_xy, [{}]> : tensor<24xf32>
-  // CHECK-NEXT: %[[R2U:.*]] = sdy.replicated_to_unreduced {"x"} %[[R]] out_sharding=<@mesh_xy, [{}], unreduced={"x"}> : tensor<24xf32>
-  // CHECK-NEXT: return %[[R2U]] : tensor<24xf32>
-  %0 = sdy.reshard %arg0 <@mesh_xy, [{}], unreduced={"x"}> : tensor<24xf32>
-  return %0 : tensor<24xf32>
 }
 
 // CHECK-LABEL: func @reshard_cross_mesh_replicated_preserved
@@ -526,69 +459,6 @@ func.func @dot_general_different_axes_pre_pivot(
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_xy, [{"x"}, {}, {}]>]>} :
     (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
   return %0 : tensor<6x12x12xf32>
-}
-
-// --- stablehlo.dot_general: Group 3 (unreduced axes across device_ids) ---
-
-// Group 3a: dot_general runs on @mesh_iota producing dim-replicated unreduced
-// output, then reshards across device_ids to @mesh_non_iota with unreduced.
-// CHECK-LABEL: func @dot_general_unreduced_cross_device_ids_replicated_dims
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<6x12x18xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {}, {"x"}]>},
-// CHECK-SAME:  %[[ARG1:.*]]: tensor<6x18x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {"x"}, {}]>})
-func.func @dot_general_unreduced_cross_device_ids_replicated_dims(
-    %arg0: tensor<6x12x18xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {}, {"x"}]>},
-    %arg1: tensor<6x18x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {"x"}, {}]>})
-    -> (tensor<6x12x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{}, {}, {}], unreduced={"x"}>}) {
-  // CHECK-NEXT: %[[DOT:.*]] = stablehlo.dot_general %[[ARG0]], %[[ARG1]], batching_dims = [0] x [0], contracting_dims = [2] x [1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_iota, [{}, {}, {}], unreduced={"x"}>]>} : (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
-  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[DOT]] <@mesh_non_iota, [{}, {}, {}], unreduced={"x"}> : tensor<6x12x12xf32>
-  // CHECK-NEXT: return %[[RESHARD]] : tensor<6x12x12xf32>
-  %0 = stablehlo.dot_general %arg0, %arg1, batching_dims = [0] x [0], contracting_dims = [2] x [1]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{}, {}, {}], unreduced={"x"}>]>} :
-    (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
-  return %0 : tensor<6x12x12xf32>
-}
-
-// Group 3b: dot_general with sharded batch and unreduced contracting axes
-// across @mesh_iota -> @mesh_non_iota.
-// CHECK-LABEL: func @dot_general_unreduced_cross_device_ids_sharded_batch
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<6x12x18xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {}, {"x"}]>},
-// CHECK-SAME:  %[[ARG1:.*]]: tensor<6x18x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {"x"}, {}]>})
-func.func @dot_general_unreduced_cross_device_ids_sharded_batch(
-    %arg0: tensor<6x12x18xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {}, {"x"}]>},
-    %arg1: tensor<6x18x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {"x"}, {}]>})
-    -> (tensor<6x12x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"y"}, {}, {}], unreduced={"x"}>}) {
-  // CHECK-NEXT: %[[DOT:.*]] = stablehlo.dot_general %[[ARG0]], %[[ARG1]], batching_dims = [0] x [0], contracting_dims = [2] x [1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_iota, [{"y"}, {}, {}], unreduced={"x"}>]>} : (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
-  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[DOT]] <@mesh_non_iota, [{"y"}, {}, {}], unreduced={"x"}> : tensor<6x12x12xf32>
-  // CHECK-NEXT: return %[[RESHARD]] : tensor<6x12x12xf32>
-  %0 = stablehlo.dot_general %arg0, %arg1, batching_dims = [0] x [0], contracting_dims = [2] x [1]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{"y"}, {}, {}], unreduced={"x"}>]>} :
-    (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
-  return %0 : tensor<6x12x12xf32>
-}
-
-// Group 3c: same-axes different-device-ids reshard and return boundary with
-// matching unreduced=max axes preserve 1-step permute without all_reduce + r2u.
-// CHECK-LABEL: func @reshard_same_axes_diff_device_ids_matching_unreduced_max
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {}], unreduced=max{"x"}>})
-func.func @reshard_same_axes_diff_device_ids_matching_unreduced_max(
-    %arg0: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {}], unreduced=max{"x"}>})
-    -> (tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"y"}, {}], unreduced=max{"x"}>}) {
-  // CHECK-NOT: sdy.all_reduce
-  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[ARG0]] <@mesh_non_iota, [{"y"}, {}], unreduced=max{"x"}> : tensor<6x12xf32>
-  // CHECK-NEXT: return %[[RESHARD]] : tensor<6x12xf32>
-  %0 = sdy.reshard %arg0 <@mesh_non_iota, [{"y"}, {}], unreduced=max{"x"}> : tensor<6x12xf32>
-  return %0 : tensor<6x12xf32>
-}
-
-// CHECK-LABEL: func @func_return_same_axes_diff_device_ids_matching_unreduced_max
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {}], unreduced=max{"x"}>})
-func.func @func_return_same_axes_diff_device_ids_matching_unreduced_max(
-    %arg0: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {}], unreduced=max{"x"}>})
-    -> (tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"y"}, {}], unreduced=max{"x"}>}) {
-  // CHECK-NOT: sdy.all_reduce
-  // CHECK-NEXT: %[[RESHARD:.*]] = sdy.reshard %[[ARG0]] <@mesh_non_iota, [{"y"}, {}], unreduced=max{"x"}> : tensor<6x12xf32>
-  // CHECK-NEXT: return %[[RESHARD]] : tensor<6x12xf32>
-  return %arg0 : tensor<6x12xf32>
 }
 
 // Mixing a non-iota symbol mesh majority and an iota symbol mesh with the same

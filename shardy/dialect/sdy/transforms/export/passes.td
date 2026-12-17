@@ -111,11 +111,11 @@ def InsertExplicitReshardsPass : Pass<"sdy-insert-explicit-reshards", "func::Fun
     another, the operation has a sharding conflict. After this pass, operations
     are conflict-free.
 
-    This pass inserts `sdy.reshard` ops (as well as `sdy.all_reduce`,
-    `sdy.sharded_to_unreduced`, `sdy.replicated_to_unreduced`, and cross-mesh or
-    single-device pivot reshards as needed) so that corresponding dimensions are
-    consistently sharded across operands and results. It also verifies that
-    `func.func` inputs and outputs do not have single-device shardings.
+    This pass inserts `sdy.reshard` ops (as well as `sdy.all_reduce` and
+    cross-mesh or single-device pivot reshards as needed) so that corresponding
+    dimensions are consistently sharded across operands and results. It also
+    verifies that `func.func` inputs and outputs do not have single-device
+    shardings, and rejects any input shardings that contain unreduced axes.
 
     Example:
 
@@ -154,7 +154,7 @@ def InsertExplicitReshardsPass : Pass<"sdy-insert-explicit-reshards", "func::Fun
             "(default), only inserts them for `mhlo.ragged_dot`, "
             "`stablehlo.dot` / `stablehlo.dot_general` results, `func.call` "
             "operands, and `stablehlo.concatenate` with mismatched shardings "
-            "(in addition to unreduced collectives and single-device reshards).">,
+            "(in addition to single-device reshards).">,
       Option<"markPartialResultWithUnreducedAxes",
              "mark-partial-result-with-unreduced-axes",
              "bool", /*default=*/"false",
@@ -190,6 +190,8 @@ def ResolveSingleDeviceShardingPass
   ];
 }
 
+// Deprecated: InsertExplicitReshardsPass now rejects input unreduced_axes
+// directly. Kept temporarily until remaining downstream callers are removed.
 def VerifyUnreducedAxesPass : Pass<"sdy-verify-unreduced-axes", "func::FuncOp"> {
   let summary = "Verifies the consistency of unreduced axis usage.";
   let description = [{

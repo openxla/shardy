@@ -9,7 +9,7 @@ func.func private @callee(
     %a: tensor<2x7xf32> {sdy.sharding = #sdy.sharding<@mesh_y2, [{}, {"y"}]>})
     -> (tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh_y2, [{}]>}) {
   %init = stablehlo.constant dense<0.0> : tensor<f32>
-  %0 = stablehlo.reduce(%a init: %init) applies stablehlo.add across dimensions = [1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2, [{}], unreduced={"y"}>]>} : (tensor<2x7xf32>, tensor<f32>) -> tensor<2xf32>
+  %0 = stablehlo.reduce(%a init: %init) applies stablehlo.add across dimensions = [1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_y2, [{}]>]>} : (tensor<2x7xf32>, tensor<f32>) -> tensor<2xf32>
   return %0 : tensor<2xf32>
 }
 

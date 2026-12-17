@@ -36,20 +36,6 @@ func.func @main(
 
 // -----
 sdy.mesh @mesh3d = <["a"=4, "b"=4, "c"=4]>
-// Test: all_reduce_of_replicated_to_unreduced
-
-// CHECK-LABEL: func @main
-func.func @main(
-      %arg0 : tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh3d, [{"c"}, {}], unreduced={"b"}>})
-      -> (tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh3d, [{"c"}, {}], unreduced={"b"}>}) {
-  // CHECK-NEXT: %0 = sdy.replicated_to_unreduced
-  // CHECK-NEXT: return %arg0 : tensor<16x8xf32>
-  %0 = sdy.sharding_constraint %arg0 <@mesh3d, [{"c"}, {}], unreduced={"a", "b"}> : tensor<16x8xf32>
-  return %0 : tensor<16x8xf32>
-}
-
-// -----
-sdy.mesh @mesh3d = <["a"=4, "b"=4, "c"=4]>
 // Test: update_input_output_shardings
 
 // CHECK-LABEL: func @main

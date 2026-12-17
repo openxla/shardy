@@ -497,22 +497,3 @@ func.func @custom_call_distinct_factors_custom_rule_untouched(
   } : (tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<8x8xf32>
   return %0 : tensor<8x8xf32>
 }
-
-// CHECK-LABEL: func @custom_call_multi_result_mismatched_unreduced
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}], unreduced={"z"}>},
-// CHECK-SAME:  %[[ARG1:.*]]: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}]>})
-func.func @custom_call_multi_result_mismatched_unreduced(
-    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}], unreduced={"z"}>},
-    %arg1: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}]>})
-    -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}], unreduced={"z"}>},
-        tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"x"}, {}]>}) {
-  // CHECK-NEXT: %[[IN_AR:.*]] = sdy.all_reduce {"z"} %[[ARG0]] out_sharding=<@mesh_iota, [{"x"}, {}]> : tensor<8x8xf32>
-  // CHECK-NEXT: %[[CC:.*]]:2 = stablehlo.custom_call @foo(%[[IN_AR]], %[[ARG1]]) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_iota, [{"x"}, {}]>, <@mesh_iota, [{"x"}, {}]>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [k, l])->([i, j], [k, l]) {i=8, j=8, k=8, l=8}, custom>} : (tensor<8x8xf32>, tensor<8x8xf32>) -> (tensor<8x8xf32>, tensor<8x8xf32>)
-  // CHECK-NEXT: %[[R2U:.*]] = sdy.replicated_to_unreduced {"z"} %[[CC]]#0 out_sharding=<@mesh_iota, [{"x"}, {}], unreduced={"z"}> : tensor<8x8xf32>
-  // CHECK-NEXT: return %[[R2U]], %[[CC]]#1 : tensor<8x8xf32>, tensor<8x8xf32>
-  %0:2 = stablehlo.custom_call @foo(%arg0, %arg1) {
-    sdy.sharding = #sdy.sharding_per_value<[<@mesh_iota, [{"x"}, {}], unreduced={"z"}>, <@mesh_iota, [{"x"}, {}]>]>,
-    sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [k, l])->([i, j], [k, l]) {i=8, j=8, k=8, l=8}, custom>
-  } : (tensor<8x8xf32>, tensor<8x8xf32>) -> (tensor<8x8xf32>, tensor<8x8xf32>)
-  return %0#0, %0#1 : tensor<8x8xf32>, tensor<8x8xf32>
-}

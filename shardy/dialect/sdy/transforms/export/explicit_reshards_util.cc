@@ -854,47 +854,6 @@ SmallVector<int64_t> getTensorSizes(Operation* op) {
 
 namespace {
 
-// Returns reduction axes that are the union of all axes on reduction factors.
-// The result axes are not necessarily canonicalized.
-//
-// If `onFullVersion` is true, assumes `commonAxesPerFactor` is not empty.
-//
-// If `onFullVersion` is false and op results do not have unreduced axes,
-// returns empty axes.
-//
-// Hard fails if some reduction factors do not have compatible shardings.
-SmallVector<AxisRefAttr> getReductionAxes(
-    Operation* op, const ShardingProjection& shardingProjection,
-    const AxesPerFactor& commonAxesPerFactor, OpShardingRuleAttr shardingRule,
-    const bool onFullVersion) {
-  if (onFullVersion) {
-    SmallVector<AxisRefAttr> reductionAxes;
-    for (int64_t reductionFactor : shardingRule.getReductionFactors()) {
-      reductionAxes.append(commonAxesPerFactor[reductionFactor]);
-    }
-    return reductionAxes;
-  }
-
-  if (llvm::all_of(op->getResults(), [](Value result) {
-        return getUnreducedAxes(result).empty();
-      })) {
-    return {};
-  }
-
-  SmallVector<AxisRefAttr> axesAlongAllReductionFactors;
-  for (int64_t reductionFactor : shardingRule.getReductionFactors()) {
-    std::optional<ArrayRef<AxisRefAttr>> factorSharding =
-        getCompatibleFactorSharding(shardingProjection, reductionFactor);
-    SDY_CHECK(factorSharding)
-        << "For the operation " << op
-        << ", the result has unreduced axes while the operand has "
-           "incompatible sharding along reduction factors.";
-    axesAlongAllReductionFactors.append(factorSharding->begin(),
-                                        factorSharding->end());
-  }
-  return axesAlongAllReductionFactors;
-}
-
 bool isLocalEffectiveScalar(Value value, TensorShardingAttr sharding,
                             MeshAttr mesh) {
   ShapedType localType = dynCastStaticShapedType(
@@ -970,35 +929,6 @@ Value insertCrossMeshReshardPivot(Value input, TensorShardingAttr inSharding,
   return val;
 }
 
-TensorShardingAttr insertAllReduceIfUnreducedToReplicated(
-    OpOperand& use, TensorShardingAttr sourceSharding,
-    TensorShardingAttr userSharding, const SymbolTable& symbolTable,
-    IRRewriter& rewriter) {
-  if (!sourceSharding || sourceSharding.getUnreducedAxes().empty()) {
-    return sourceSharding;
-  }
-  MeshAttr mesh = sourceSharding.getMesh(symbolTable);
-  ArrayRef<AxisRefAttr> sourceUnreducedAxes = sourceSharding.getUnreducedAxes();
-  ArrayRef<AxisRefAttr> targetUnreducedAxes;
-  if (userSharding && mesh.equals(userSharding.getMesh(symbolTable))) {
-    targetUnreducedAxes = userSharding.getUnreducedAxes();
-  }
-  SmallVector<AxisRefAttr> allReduceAxes =
-      getAxisSetDiff(sourceUnreducedAxes, targetUnreducedAxes, mesh);
-  if (allReduceAxes.empty()) {
-    return sourceSharding;
-  }
-  SDY_CHECK(
-      llvm::is_sorted(allReduceAxes, AxisRefAttr::getMeshComparator(mesh)));
-  TensorShardingAttr allReduceSharding = sourceSharding.replaceUnreducedAxes(
-      getAxisSetDiff(sourceUnreducedAxes, allReduceAxes, mesh));
-  auto allReduceOp = AllReduceOp::create(
-      rewriter, use.get().getLoc(), use.get(), allReduceAxes,
-      sourceSharding.getReductionOp(), allReduceSharding);
-  use.set(allReduceOp);
-  return allReduceSharding;
-}
-
 std::optional<ArrayRef<AxisRefAttr>> getFactorSharding(
     const TensorFactorShardings& factorShardings, int64_t factorIndex) {
   if (auto it = factorShardings.factorIndexToSharding.find(factorIndex);
@@ -1017,17 +947,18 @@ ArrayRef<AxisRefAttr> getUnreducedAxes(Value value) {
 }
 
 void insertAllReducesForReductionFactors(
-    Operation* op, const ShardingProjection& shardingProjection,
-    const AxesPerFactor& commonAxesPerFactor, OpShardingRuleAttr shardingRule,
-    MeshOp meshOp, IRRewriter& rewriter, const bool onFullVersion,
+    Operation* op, const AxesPerFactor& commonAxesPerFactor,
+    OpShardingRuleAttr shardingRule, MeshOp meshOp, IRRewriter& rewriter,
     const bool markPartialResultWithUnreducedAxes,
     const bool shardyGeneratesDeviceCode) {
   if (op->getResults().empty()) {
     return;
   }
-  SmallVector<AxisRefAttr> reductionAxes = getReductionAxes(
-      op, shardingProjection, commonAxesPerFactor, shardingRule, onFullVersion);
-  if (reductionAxes.empty()) {
+  SmallVector<AxisRefAttr> allReduceAxes;
+  for (int64_t reductionFactor : shardingRule.getReductionFactors()) {
+    allReduceAxes.append(commonAxesPerFactor[reductionFactor]);
+  }
+  if (allReduceAxes.empty()) {
     return;
   }
 
@@ -1037,6 +968,22 @@ void insertAllReducesForReductionFactors(
     return;
   }
   ReductionOp redOp = *reductionOp;
+  sortAndMergeAxes(allReduceAxes, mesh);
+
+  // When Shardy generates device code, split sub-mesh local-scalar reductions
+  // per factor (minor-to-major) to run over smaller orthogonal subgroups.
+  AxesPerFactor allReduceAxesPerFactor;
+  if (markPartialResultWithUnreducedAxes && shardyGeneratesDeviceCode &&
+      AxisListRef(allReduceAxes).getShardingSize(mesh) < mesh.getTotalSize()) {
+    for (int64_t reductionFactor :
+         llvm::reverse(shardingRule.getReductionFactors())) {
+      SmallVector<AxisRefAttr> stepAxes = commonAxesPerFactor[reductionFactor];
+      if (!stepAxes.empty()) {
+        sortAndMergeAxes(stepAxes, mesh);
+        allReduceAxesPerFactor.push_back(std::move(stepAxes));
+      }
+    }
+  }
 
   // TODO(tomnatan): consider supporting multi-input all-reduce op.
   rewriter.setInsertionPointAfter(op);
@@ -1044,40 +991,11 @@ void insertAllReducesForReductionFactors(
     TensorShardingAttr resultSharding =
         getOrCreateSharding(result, meshOp.getName(),
                             /*closedIfMissing=*/true);
-    SmallVector<AxisRefAttr> resultUnreducedAxes =
-        llvm::to_vector(getUnreducedAxes(resultSharding));
-    SmallVector<AxisRefAttr> allReduceAxes =
-        getAxisSetDiff(reductionAxes, resultUnreducedAxes, mesh);
-    if (allReduceAxes.empty()) {
-      continue;
-    }
-
-    SmallVector<AxisRefAttr> unreducedAxes = allReduceAxes;
-    llvm::append_range(unreducedAxes, resultUnreducedAxes);
-    sortAndMergeAxes(unreducedAxes, mesh);
-    sortAndMergeAxes(allReduceAxes, mesh);
-
-    // When Shardy generates device code, split sub-mesh local-scalar reductions
-    // per factor (minor-to-major) to run over smaller orthogonal subgroups.
-    AxesPerFactor allReduceAxesPerFactor;
-    if (onFullVersion && markPartialResultWithUnreducedAxes &&
-        shardyGeneratesDeviceCode &&
-        AxisListRef(allReduceAxes).getShardingSize(mesh) <
-            mesh.getTotalSize()) {
-      for (int64_t reductionFactor :
-           llvm::reverse(shardingRule.getReductionFactors())) {
-        SmallVector<AxisRefAttr> stepAxes = getAxisSetDiff(
-            commonAxesPerFactor[reductionFactor], resultUnreducedAxes, mesh);
-        if (!stepAxes.empty()) {
-          sortAndMergeAxes(stepAxes, mesh);
-          allReduceAxesPerFactor.push_back(std::move(stepAxes));
-        }
-      }
-    }
+    SDY_CHECK(resultSharding.getUnreducedAxes().empty());
 
     if (markPartialResultWithUnreducedAxes) {
       setSharding(result,
-                  resultSharding.replaceUnreducedAxes(unreducedAxes, redOp));
+                  resultSharding.replaceUnreducedAxes(allReduceAxes, redOp));
     }
     ArrayRef<SmallVector<AxisRefAttr>> reductionSteps =
         allReduceAxesPerFactor.size() > 1 &&
@@ -1086,16 +1004,12 @@ void insertAllReducesForReductionFactors(
             : ArrayRef<SmallVector<AxisRefAttr>>(allReduceAxes);
     Value curValue = result;
     Operation* firstAllReduceOp = nullptr;
-    SmallVector<AxisRefAttr> curUnreducedAxes = unreducedAxes;
+    SmallVector<AxisRefAttr> curUnreducedAxes = allReduceAxes;
     for (const auto& stepAxes : reductionSteps) {
       curUnreducedAxes = getAxisSetDiff(curUnreducedAxes, stepAxes, mesh);
       TensorShardingAttr stepOutSharding =
           curUnreducedAxes.empty()
-              ? TensorShardingAttr::get(rewriter.getContext(),
-                                        resultSharding.getMeshOrRef(),
-                                        resultSharding.getDimShardings(),
-                                        resultSharding.getReplicatedAxes(),
-                                        /*unreducedAxes=*/{})
+              ? resultSharding
               : resultSharding.replaceUnreducedAxes(curUnreducedAxes, redOp);
       auto allReduceOp =
           AllReduceOp::create(rewriter, result.getLoc(), curValue, stepAxes,
@@ -1107,126 +1021,6 @@ void insertAllReducesForReductionFactors(
     }
     rewriter.replaceAllUsesExcept(result, curValue, firstAllReduceOp);
   }
-}
-
-TensorShardingAttr insertUnreducedCollectives(OpOperand& use,
-                                              TensorShardingAttr outSharding,
-                                              const SymbolTable& symbolTable,
-                                              IRRewriter& rewriter) {
-  Value input = use.get();
-  TensorShardingAttr inSharding = getSharding(input);
-  if (!inSharding || !outSharding) {
-    return nullptr;
-  }
-
-  ArrayRef<AxisRefAttr> inUnreducedAxes = inSharding.getUnreducedAxes();
-  ArrayRef<AxisRefAttr> outUnreducedAxes = outSharding.getUnreducedAxes();
-  if (outUnreducedAxes.empty()) {
-    return nullptr;
-  }
-
-  MeshAttr inMesh = inSharding.getMesh(symbolTable);
-  MeshAttr outMesh = outSharding.getMesh(symbolTable);
-  SDY_CHECK(inMesh.equals(outMesh))
-      << "Input and output shardings have different meshes. The result has "
-         "non-empty unreduced axes.";
-
-  // The relationship of the unreduced axes is "out = in + r2u + s2u", where
-  // "r2u" is the replicated-to-unreduced axes and "s2u" is the
-  // sharded-to-unreduced axes.
-  SmallVector<AxisRefAttr> r2uAnds2uAxes =
-      getAxisSetDiff(outUnreducedAxes, inUnreducedAxes, inMesh);
-  if (r2uAnds2uAxes.empty()) {
-    return nullptr;
-  }
-
-  SDY_CHECK(getAxisSetDiff(inUnreducedAxes, outUnreducedAxes, inMesh).empty())
-      << "Both input and output have unreduced axes that does not appear in "
-         "the other.";
-
-  SmallVector<AxisRefAttr> s2uAxes;
-  SmallVector<AxisRefListAttr> axesPerDim(
-      inSharding.getRank(), AxisRefListAttr::get(rewriter.getContext(), {}));
-  bool needReshard = false;
-  SmallVector<DimensionShardingAttr> tmpDimShardings =
-      llvm::to_vector(outSharding.getDimShardings());
-  for (auto [inDimSharding, tmpDimSharding, outDimSharding, axes] :
-       llvm::zip_equal(inSharding.getDimShardings(), tmpDimShardings,
-                       outSharding.getDimShardings(), axesPerDim)) {
-    ArrayRef<AxisRefAttr> inAxes = inDimSharding.getAxes();
-    ArrayRef<AxisRefAttr> outAxes = outDimSharding.getAxes();
-    PrefixStatus prefixStatus = isAxisListPrefixOf(outAxes, inAxes);
-    if (prefixStatus == PrefixStatus::STRICT_PREFIX) {
-      SmallVector<AxisRefAttr> diff;
-      if (!outAxes.empty() && outAxes.back() != inAxes[outAxes.size() - 1]) {
-        std::optional<AxisRefAttr> suffix =
-            inAxes[outAxes.size() - 1].getSuffixWithoutOverlap(outAxes.back(),
-                                                               inMesh);
-        SDY_CHECK(suffix);
-        diff.push_back(*suffix);
-      }
-      diff.append(inAxes.begin() + outAxes.size(), inAxes.end());
-      if (getAxisSetDiff(diff, r2uAnds2uAxes, inMesh).empty()) {
-        axes = AxisRefListAttr::get(rewriter.getContext(), diff);
-        s2uAxes.append(diff);
-        tmpDimSharding = inDimSharding;
-      } else {
-        needReshard = true;
-      }
-    } else if (prefixStatus == PrefixStatus::NOT_A_PREFIX) {
-      needReshard = true;
-    }
-  }
-
-  Value result = input;
-  if (needReshard) {
-    result = ReshardOp::create(rewriter, input.getLoc(), result,
-                               inSharding.replaceDimShardings(tmpDimShardings));
-  }
-
-  TensorShardingAttr lastSharding = getSharding(result);
-  SmallVector<AxisRefAttr> r2uAxes =
-      getAxisSetDiff(r2uAnds2uAxes, s2uAxes, inMesh);
-  if (!r2uAxes.empty()) {
-    SmallVector<AxisRefAttr> inPlusR2uAxes = llvm::to_vector(inUnreducedAxes);
-    inPlusR2uAxes.append(r2uAxes.begin(), r2uAxes.end());
-    sortAndMergeAxes(inPlusR2uAxes, inMesh);
-    lastSharding = TensorShardingAttr::get(
-        rewriter.getContext(), inSharding.getMeshOrRef(), tmpDimShardings,
-        outSharding.getReplicatedAxes(), inPlusR2uAxes,
-        outSharding.getReductionOp());
-    result = ReplicatedToUnreducedOp::create(rewriter, input.getLoc(), result,
-                                             r2uAxes, lastSharding);
-  }
-  if (!s2uAxes.empty()) {
-    result = ShardedToUnreducedOp::create(rewriter, input.getLoc(), result,
-                                          axesPerDim, outSharding);
-    lastSharding = outSharding;
-  }
-
-  if (result != input) {
-    use.set(result);
-    return lastSharding;
-  }
-  return nullptr;
-}
-
-bool convertReshardToUnreducedCollectives(Operation* op, IRRewriter& rewriter,
-                                          const SymbolTable& symbolTable) {
-  ReshardOp reshardOp = dyn_cast<ReshardOp>(op);
-  if (!reshardOp) {
-    return false;
-  }
-
-  OpOperand& input = reshardOp->getOpOperand(0);
-  rewriter.setInsertionPoint(reshardOp);
-  if (insertUnreducedCollectives(input, reshardOp.getSharding(), symbolTable,
-                                 rewriter)) {
-    rewriter.replaceOp(reshardOp, input.get());
-    return true;
-  }
-
-  return false;
 }
 
 }  // namespace sdy

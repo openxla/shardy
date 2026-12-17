@@ -17,7 +17,6 @@ limitations under the License.
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <memory>  // IWYU pragma: keep
 #include <optional>
 #include <string_view>
@@ -39,9 +38,11 @@ limitations under the License.
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Value.h"
+#include "mlir/IR/Visitors.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
+#include "mlir/Support/WalkResult.h"
 #include "shardy/common/logging.h"
 #include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
@@ -79,25 +80,6 @@ bool hasDifferentMesh(TensorShardingAttr sharding, MeshOp meshOp) {
 bool hasSameMeshAndEquivalentSharding(TensorShardingAttr lhs,
                                       TensorShardingAttr rhs) {
   return !hasDifferentMesh(lhs, rhs) && isEquivalent(lhs, rhs);
-}
-
-bool isAllDeviceMesh(TensorShardingAttr sharding,
-                     const SymbolTable& symbolTable) {
-  return sharding && isAllDeviceMesh(sharding.getMesh(symbolTable));
-}
-
-bool isSameAxesDifferentDeviceIdsMatchingUnreduced(
-    TensorShardingAttr lhs, TensorShardingAttr rhs,
-    const SymbolTable& symbolTable) {
-  return hasDifferentMesh(lhs, rhs) &&
-         !isCrossMeshTransition(lhs, rhs, symbolTable) &&
-         isAllDeviceMesh(lhs, symbolTable) &&
-         isAllDeviceMesh(rhs, symbolTable) &&
-         lhs.getMesh(symbolTable).getDeviceIds() !=
-             rhs.getMesh(symbolTable).getDeviceIds() &&
-         !lhs.getUnreducedAxes().empty() &&
-         lhs.getUnreducedAxes() == rhs.getUnreducedAxes() &&
-         lhs.getReductionOp() == rhs.getReductionOp();
 }
 
 std::optional<MeshOp> lookupAllDeviceMeshOp(TensorShardingAttr sharding,
@@ -181,114 +163,46 @@ void insertExplicitReshardsToTargetSharding(OpOperand& opOperand,
                                             IRRewriter& rewriter,
                                             const SymbolTable& symbolTable,
                                             const bool insertAfterOperand,
-                                            const bool onFullVersion,
                                             const bool enableFullVersion) {
   Value operand = opOperand.get();
   TensorShardingAttr operandSharding = getSharding(operand);
-
-  if (insertAfterOperand) {
-    rewriter.setInsertionPointAfterValue(operand);
-  }
-
   const bool enforceCrossMesh =
       enableFullVersion && isa<RankedTensorType>(operand.getType());
-  const bool crossMesh =
-      enforceCrossMesh && hasDifferentMesh(operandSharding, targetSharding);
-  const bool sameAxesMatchingUnreduced =
-      enforceCrossMesh && isSameAxesDifferentDeviceIdsMatchingUnreduced(
-                              operandSharding, targetSharding, symbolTable);
-
-  if (operandSharding && !sameAxesMatchingUnreduced) {
-    // If 'operandSharding' has unreduced axes, insert an all-reduce if any of
-    // the axes isn't unreduced in the target sharding. On cross-mesh boundaries
-    // under 'enableFullVersion', always all-reduce all unreduced axes on the
-    // source mesh first (except same-axes device-order permutes with matching
-    // unreduced axes and reduction ops).
-    operandSharding = insertAllReduceIfUnreducedToReplicated(
-        opOperand, operandSharding,
-        crossMesh ? TensorShardingAttr() : targetSharding, symbolTable,
-        rewriter);
-    if (insertAfterOperand) {
-      rewriter.setInsertionPointAfterValue(opOperand.get());
-    }
-  }
-
-  if (enforceCrossMesh && !sameAxesMatchingUnreduced &&
-      (crossMesh || !operandSharding) &&
-      !getUnreducedAxes(targetSharding).empty()) {
-    // Move operand (or materialize an explicit replicated sharding when
-    // unannotated) onto 'targetSharding''s mesh before calling
-    // 'insertUnreducedCollectives' so 'inSharding' is present and
-    // 'inMesh.equals(outMesh)' holds.
-    Value current = opOperand.get();
-    if (!isCrossMeshTransition(operandSharding, targetSharding, symbolTable) &&
-        isAllDeviceMesh(operandSharding, symbolTable) &&
-        isAllDeviceMesh(targetSharding, symbolTable)) {
-      TensorShardingAttr movedSharding = TensorShardingAttr::get(
-          rewriter.getContext(), targetSharding.getMeshOrRef(),
-          operandSharding.getDimShardings(), /*replicated_axes=*/{},
-          /*unreduced_axes=*/{});
-      auto movedReshard =
-          ReshardOp::create(rewriter, current.getLoc(), current, movedSharding);
-      opOperand.set(movedReshard);
-    } else if (auto rankedType =
-                   dyn_cast<RankedTensorType>(current.getType())) {
-      TensorShardingAttr replTarget = TensorShardingAttr::getFullyClosed(
-          rewriter.getContext(), rankedType.getRank(),
-          targetSharding.getMeshOrRef());
-      Value pivoted = insertReshardWithSingleDevicePivot(
-          current, operandSharding, replTarget,
-          opOperand.getOwner()->getParentOfType<ModuleOp>(), symbolTable,
-          rewriter, enableFullVersion);
-      opOperand.set(pivoted);
-    }
-    operandSharding = getSharding(opOperand.get());
-    if (insertAfterOperand) {
-      rewriter.setInsertionPointAfterValue(opOperand.get());
-    }
-  }
-
-  if (!sameAxesMatchingUnreduced) {
-    if (TensorShardingAttr newSharding = insertUnreducedCollectives(
-            opOperand, targetSharding, symbolTable, rewriter)) {
-      operandSharding = newSharding;
-      if (insertAfterOperand) {
-        rewriter.setInsertionPointAfterValue(opOperand.get());
-      }
-    }
-  }
-
   const bool matchesTarget =
       enforceCrossMesh
           ? hasSameMeshAndEquivalentSharding(operandSharding, targetSharding)
           : isEquivalent(operandSharding, targetSharding);
-  if (onFullVersion && !matchesTarget) {
-    operand = opOperand.get();
-    TensorShardingAttr target =
-        targetSharding
-            ? targetSharding
-            // Since operand and target shardings are not equivalent and
-            // `targetSharding` is empty, `operandSharding` is guaranteed to be
-            // nonempty.
-            : TensorShardingAttr::getFullyClosedLike(operandSharding);
-    opOperand.set(insertReshardWithSingleDevicePivot(
-        operand, operandSharding, target,
-        opOperand.getOwner()->getParentOfType<ModuleOp>(), symbolTable,
-        rewriter, enableFullVersion));
+  if (matchesTarget) {
+    return;
   }
+  if (insertAfterOperand) {
+    rewriter.setInsertionPointAfterValue(operand);
+  }
+  TensorShardingAttr target =
+      targetSharding ? targetSharding
+                     // Since operand and target shardings are not equivalent
+                     // and `targetSharding` is empty, `operandSharding` is
+                     // guaranteed to be nonempty.
+                     : TensorShardingAttr::getFullyClosedLike(operandSharding);
+  opOperand.set(insertReshardWithSingleDevicePivot(
+      operand, operandSharding, target,
+      opOperand.getOwner()->getParentOfType<ModuleOp>(), symbolTable, rewriter,
+      enableFullVersion));
 }
 
 void insertExplicitReshardsOnFuncReturn(FuncOp funcOp, IRRewriter& rewriter,
                                         const SymbolTable& symbolTable,
                                         const bool enableFullVersion) {
+  if (!enableFullVersion) {
+    return;
+  }
   Operation* returnOp = getBodyTerminator(funcOp);
   rewriter.setInsertionPoint(returnOp);
   for (const auto& [index, opOperand] :
        llvm::enumerate(returnOp->getOpOperands())) {
     insertExplicitReshardsToTargetSharding(
         opOperand, /*targetSharding=*/getFuncResultSharding(funcOp, index),
-        rewriter, symbolTable, /*insertAfterOperand=*/false, enableFullVersion,
-        enableFullVersion);
+        rewriter, symbolTable, /*insertAfterOperand=*/false, enableFullVersion);
   }
 }
 
@@ -297,6 +211,9 @@ void insertExplicitReshardsOnDataFlowOp(ShardableDataFlowOpInterface op,
                                         const SymbolTable& symbolTable,
                                         const bool onFullVersion,
                                         const bool enableFullVersion) {
+  if (!onFullVersion) {
+    return;
+  }
   for (Value owner : llvm::concat<Value>(op.getOpResultEdgeOwners(),
                                          op.getBlockArgumentEdgeOwners())) {
     TensorShardingAttr ownerSharding = op.transformTargetSharding(
@@ -306,7 +223,7 @@ void insertExplicitReshardsOnDataFlowOp(ShardableDataFlowOpInterface op,
       insertExplicitReshardsToTargetSharding(
           *sourceOpOperand,
           /*targetSharding=*/ownerSharding, rewriter, symbolTable,
-          /*insertAfterOperand=*/true, onFullVersion, enableFullVersion);
+          /*insertAfterOperand=*/true, enableFullVersion);
     }
   }
 }
@@ -418,8 +335,7 @@ void insertExplicitReshardsOnCallResults(CallOp callOp, FuncOp funcOp,
     rewriter.setInsertionPoint(tmpReshard);
     insertExplicitReshardsToTargetSharding(
         tmpReshard.getOperation()->getOpOperand(0), postCallTarget, rewriter,
-        symbolTable, /*insertAfterOperand=*/false, /*onFullVersion=*/true,
-        /*enableFullVersion=*/true);
+        symbolTable, /*insertAfterOperand=*/false, /*enableFullVersion=*/true);
     Value newInput = tmpReshard.getInput();
     TensorShardingAttr newInputSharding = getSharding(newInput);
     if (newInput != callResult && newInputSharding &&
@@ -432,7 +348,6 @@ void insertExplicitReshardsOnCallResults(CallOp callOp, FuncOp funcOp,
 
 void insertExplicitReshardsOnCallOp(CallOp callOp, IRRewriter& rewriter,
                                     const SymbolTable& symbolTable,
-                                    const bool onFullVersion,
                                     const bool enableFullVersion) {
   FuncOp funcOp = symbolTable.lookup<FuncOp>(callOp.getCallee());
   SmallVector<TensorShardingAttr> calleeArgShardings =
@@ -460,7 +375,7 @@ void insertExplicitReshardsOnCallOp(CallOp callOp, IRRewriter& rewriter,
       insertExplicitReshardsToTargetSharding(
           sourceOpOperand,
           /*targetSharding=*/calleeArgSharding, rewriter, symbolTable,
-          /*insertAfterOperand=*/true, onFullVersion, enableFullVersion);
+          /*insertAfterOperand=*/true, enableFullVersion);
     }
   }
 
@@ -750,10 +665,8 @@ void prePivotForeignMeshes(Operation* op, MeshOp targetMeshOp,
         TensorShardingAttr::getFullyReplicated(
             rewriter.getContext(), rankedType.getRank(), targetMeshOp.getName(),
             /*isClosed=*/true);
-    TensorShardingAttr updatedSharding = insertAllReduceIfUnreducedToReplicated(
-        opOperand, inSharding, replTargetSharding, symbolTable, rewriter);
     Value pivoted = insertReshardWithSingleDevicePivot(
-        opOperand.get(), updatedSharding, replTargetSharding,
+        operand, inSharding, replTargetSharding,
         op->getParentOfType<ModuleOp>(), symbolTable, rewriter,
         /*enableFullVersion=*/true);
     opOperand.set(pivoted);
@@ -784,121 +697,15 @@ void prePivotForeignMeshes(Operation* op, MeshOp targetMeshOp,
     rewriter.replaceAllUsesExcept(res, replOutReshard.getResult(),
                                   replOutReshard);
 
-    if (!isEquivalent(replOrigOutSharding, origOutSharding) ||
-        !origOutSharding.getUnreducedAxes().empty()) {
+    if (!isEquivalent(replOrigOutSharding, origOutSharding)) {
       rewriter.setInsertionPointAfter(replOutReshard);
       auto finalReshard = ReshardOp::create(
           rewriter, res.getLoc(), replOutReshard.getResult(), origOutSharding);
       rewriter.replaceAllUsesExcept(replOutReshard.getResult(),
                                     finalReshard.getResult(), finalReshard);
-      if (!origOutSharding.getUnreducedAxes().empty()) {
-        convertReshardToUnreducedCollectives(finalReshard, rewriter,
-                                             symbolTable);
-      }
     }
     setSharding(res, replTargetSharding);
     outShardings[i] = replTargetSharding;
-  }
-}
-
-// All-reduces operand unreduced axes before 'op' when they are not preserved
-// by a compatible result sharding, updating 'inShardings' in place. Returns
-// true if operands were force-reduced (due to mismatched result meshes or
-// unreduced axes, or foreign-mesh unreduced operands) and at least one operand
-// actually had an all-reduce inserted.
-bool insertAllReduceOnOpIfUnreducedToReplicated(
-    Operation* op, MutableArrayRef<TensorShardingAttr> inShardings,
-    ArrayRef<TensorShardingAttr> outShardings, IRRewriter& rewriter,
-    const SymbolTable& symbolTable, const bool enableFullVersion = false) {
-  if (outShardings.empty()) {
-    auto operandHasUnreducedAxes = [&](TensorShardingAttr sharding) {
-      return sharding && !sharding.getUnreducedAxes().empty();
-    };
-    SDY_CHECK(!llvm::any_of(inShardings, operandHasUnreducedAxes))
-        << "Some operands have unreduced axes but the operation has no "
-           "results. ";
-    return false;
-  }
-
-  TensorShardingAttr firstResultSharding = outShardings[0];
-  ArrayRef<AxisRefAttr> firstResultUnreducedAxes =
-      getUnreducedAxes(firstResultSharding);
-  bool allResultsMatchFirst =
-      llvm::all_of(outShardings, [&](TensorShardingAttr resSharding) {
-        return !hasDifferentMesh(firstResultSharding, resSharding) &&
-               firstResultUnreducedAxes == getUnreducedAxes(resSharding);
-      });
-  bool forceReduceAllOperands = false;
-  if (enableFullVersion) {
-    auto isForeignUnreducedOperand = [&](TensorShardingAttr inSharding) {
-      return inSharding && !inSharding.getUnreducedAxes().empty() &&
-             hasDifferentMesh(inSharding, firstResultSharding);
-    };
-    forceReduceAllOperands =
-        !allResultsMatchFirst ||
-        llvm::any_of(inShardings, isForeignUnreducedOperand);
-  } else {
-    for (TensorShardingAttr resSharding : outShardings.drop_front()) {
-      SDY_CHECK(firstResultUnreducedAxes == getUnreducedAxes(resSharding))
-          << "Unreduced axes mismatch between results for multi-result op.";
-    }
-  }
-
-  // For each operand that has unreduced axes, insert an all-reduce if
-  // any of the unreduced axes isn't unreduced in the target sharding.
-  //
-  // When 'forceReduceAllOperands' is true under 'enableFullVersion', all
-  // operands must be reduced before the op rather than leaving a subset
-  // partial while another operand or result was already reduced.
-  bool anyOperandForceReduced = false;
-  rewriter.setInsertionPoint(op);
-  for (auto [operand, inSharding] :
-       llvm::zip_equal(op->getOpOperands(), inShardings)) {
-    if (inSharding) {
-      TensorShardingAttr targetSharding =
-          forceReduceAllOperands ? TensorShardingAttr() : firstResultSharding;
-      TensorShardingAttr newSharding = insertAllReduceIfUnreducedToReplicated(
-          operand, inSharding, targetSharding, symbolTable, rewriter);
-      if (newSharding != inSharding) {
-        if (forceReduceAllOperands) {
-          anyOperandForceReduced = true;
-        }
-        inSharding = newSharding;
-      }
-    }
-  }
-  return anyOperandForceReduced;
-}
-
-// Clears non-reduction-factor unreduced axes from 'op''s results and restores
-// them right after 'op' via sdy.replicated_to_unreduced when operand unreduced
-// axes were force-reduced before 'op', preventing downstream double-counting.
-void restoreResultUnreducedAxesAfterForceReduce(
-    Operation* op, ArrayRef<AxisRefAttr> reductionAxes,
-    const SymbolTable& symbolTable, IRRewriter& rewriter) {
-  for (OpResult res : llvm::reverse(op->getResults())) {
-    TensorShardingAttr curSharding = getSharding(res);
-    if (!curSharding || curSharding.getUnreducedAxes().empty()) {
-      continue;
-    }
-    MeshAttr mesh = curSharding.getMesh(symbolTable);
-    if (!mesh) {
-      continue;
-    }
-    ArrayRef<AxisRefAttr> curUnreducedAxes = curSharding.getUnreducedAxes();
-    SmallVector<AxisRefAttr> restoreAxes =
-        getAxisSetDiff(curUnreducedAxes, reductionAxes, mesh);
-    if (restoreAxes.empty()) {
-      continue;
-    }
-    SmallVector<AxisRefAttr> keptAxes =
-        getAxisSetDiff(curUnreducedAxes, restoreAxes, mesh);
-    setSharding(res, curSharding.replaceUnreducedAxes(keptAxes));
-    rewriter.setInsertionPointAfter(op);
-    auto restoreReshard =
-        ReshardOp::create(rewriter, res.getLoc(), res, curSharding);
-    rewriter.replaceAllUsesExcept(res, restoreReshard, restoreReshard);
-    convertReshardToUnreducedCollectives(restoreReshard, rewriter, symbolTable);
   }
 }
 
@@ -1083,10 +890,7 @@ AxesPerFactor processReshapeWithOverflowAxes(
 // Refer to the documentation of `InsertExplicitReshardsPass` for more
 // details.
 //
-// Assume the followings:
-// - All op results have the same unreduced axes when enableFullVersion is
-//   false.
-// - If the op has no results, none of the operands has unreduced axes.
+// Assume the following:
 // - Operand and result meshes are the same ignoring device id order.
 // - There are no overflow axes.
 //
@@ -1384,26 +1188,6 @@ void insertSingleDeviceResultReshards(Operation* op,
       continue;
     }
 
-    if (!targetSharding.getUnreducedAxes().empty()) {
-      TensorShardingAttr replTargetMesh =
-          TensorShardingAttr::getFullyReplicated(
-              rewriter.getContext(), rankedType.getRank(),
-              targetSharding.getMeshOrRef(), /*isClosed=*/true);
-      Value pivoted = reshardRepl;
-      if (hasDifferentMesh(replicatedSharding, replTargetMesh)) {
-        pivoted =
-            insertCrossMeshReshardPivot(reshardRepl, replicatedSharding,
-                                        replTargetMesh, symbolTable, rewriter);
-      }
-      auto finalReshard =
-          ReshardOp::create(rewriter, op->getLoc(), pivoted, targetSharding);
-      rewriter.replaceAllUsesExcept(res, finalReshard, reshardRepl);
-      Block::iterator nextIt = std::next(finalReshard->getIterator());
-      convertReshardToUnreducedCollectives(finalReshard, rewriter, symbolTable);
-      lastInsertedOp = &*std::prev(nextIt);
-      continue;
-    }
-
     Value finalVal = insertCrossMeshReshardPivot(
         reshardRepl, replicatedSharding, targetSharding, symbolTable, rewriter);
     rewriter.replaceAllUsesExcept(res, finalVal, reshardRepl);
@@ -1441,7 +1225,7 @@ void updateSingleDeviceOpResultShardings(Operation* op,
 //   single-device results must agree on device ID, and the entire op executes
 //   on that single device. All RankedTensorType operands and results directly
 //   on op are normalized to that single-device sharding, while any pre-op or
-//   post-op tiled/foreign-mesh/unreduced transitions are moved to explicit
+//   post-op tiled or foreign-mesh transitions are moved to explicit
 //   sdy.reshard chains via replicated globalMeshOp. Non-tensor operands (such
 //   as !stablehlo.token) remain untouched, and token results are set to
 //   replicated globalMeshOp (except stablehlo.send/recv, which keep
@@ -1460,7 +1244,7 @@ void updateSingleDeviceOpResultShardings(Operation* op,
 //     result shardings to non-single-device callee signatures and inserts
 //     post-call reshards back to single-device targets).
 //   * func.func: signatures disallow single-device shardings directly via
-//     verifyNoSingleDeviceSharding, and return edges are handled per-slot by
+//     verifyFuncBoundarySharding, and return edges are handled per-slot by
 //     insertExplicitReshardsOnFuncReturn.
 //
 // Design choice on Category 2 single-device slots (Option A vs Option B):
@@ -1549,33 +1333,81 @@ struct InsertExplicitReshardsPass
     IRRewriter rewriter(funcOp);
     SymbolTable symbolTable(funcOp->getParentOfType<ModuleOp>());
 
-    // Disallow single-device sharding on function inputs and outputs.
-    auto verifyNoSingleDeviceSharding = [&](TensorShardingAttr sharding,
-                                            StringRef type,
-                                            int index) -> LogicalResult {
+    // Disallow single-device sharding and unreduced axes on function inputs and
+    // outputs.
+    auto verifyFuncBoundarySharding = [&](TensorShardingAttr sharding,
+                                          StringRef type,
+                                          int index) -> LogicalResult {
       if (isSingleDeviceSharding(sharding, symbolTable)) {
         return funcOp.emitOpError("function ")
                << type << " " << index
                << " cannot have a single-device sharding attribute";
       }
+      if (sharding && !sharding.getUnreducedAxes().empty()) {
+        return funcOp.emitOpError("function ")
+               << type << " " << index << " cannot have unreduced axes";
+      }
       return success();
     };
 
     for (int i = 0; i < funcOp.getNumArguments(); ++i) {
-      if (failed(verifyNoSingleDeviceSharding(
+      if (failed(verifyFuncBoundarySharding(
               funcOp.getArgAttrOfType<TensorShardingAttr>(i, kShardingAttr),
               "argument", i))) {
         return signalPassFailure();
       }
     }
     for (int i = 0; i < funcOp.getNumResults(); ++i) {
-      if (failed(verifyNoSingleDeviceSharding(getFuncResultSharding(funcOp, i),
-                                              "result", i))) {
+      if (failed(verifyFuncBoundarySharding(getFuncResultSharding(funcOp, i),
+                                            "result", i))) {
         return signalPassFailure();
       }
     }
     if (funcOp.isDeclaration()) {
       return;
+    }
+
+    // Reject unreduced axes entering the partitioner; unreduced axes are
+    // created internally only for partial results of reductions.
+    auto hasUnreduced = [](ArrayRef<TensorShardingAttr> shardings) {
+      return llvm::any_of(shardings, [](TensorShardingAttr sharding) {
+        return sharding && !sharding.getUnreducedAxes().empty();
+      });
+    };
+    WalkResult checkResult =
+        funcOp.walk<WalkOrder::PreOrder>([&](Operation* op) -> WalkResult {
+          if (op == funcOp) {
+            return WalkResult::advance();
+          }
+          bool hasInputUnreduced = false;
+          if (auto manualCompOp = dyn_cast<ManualComputationOp>(op)) {
+            hasInputUnreduced =
+                hasUnreduced(manualCompOp.getInShardings().getShardings()) ||
+                hasUnreduced(manualCompOp.getOutShardings().getShardings());
+          } else if (auto dataFlowOp =
+                         dyn_cast<ShardableDataFlowOpInterface>(op)) {
+            hasInputUnreduced =
+                hasUnreduced(dataFlowOp.getBlockArgumentEdgeOwnerShardings()) ||
+                hasUnreduced(dataFlowOp.getOpResultEdgeOwnerShardings());
+          } else if (op->getNumResults() == 1) {
+            TensorShardingAttr sharding = getSharding(op->getResult(0));
+            hasInputUnreduced =
+                sharding && !sharding.getUnreducedAxes().empty();
+          } else if (auto shardingPerValue =
+                         op->getAttrOfType<TensorShardingPerValueAttr>(
+                             kShardingAttr)) {
+            hasInputUnreduced = hasUnreduced(shardingPerValue.getShardings());
+          }
+          if (hasInputUnreduced) {
+            op->emitOpError(
+                "cannot have unreduced axes on input to "
+                "sdy-insert-explicit-reshards");
+            return WalkResult::interrupt();
+          }
+          return WalkResult::advance();
+        });
+    if (checkResult.wasInterrupted()) {
+      return signalPassFailure();
     }
 
     funcOp->walk([&](Operation* op) {
@@ -1604,7 +1436,7 @@ struct InsertExplicitReshardsPass
 
       if (CallOp callOp = dyn_cast<CallOp>(op)) {
         insertExplicitReshardsOnCallOp(callOp, rewriter, symbolTable,
-                                       onFullVersion, enableFullVersion);
+                                       enableFullVersion);
         return;
       }
 
@@ -1617,11 +1449,6 @@ struct InsertExplicitReshardsPass
           if (enableFullVersion && isa<RankedTensorType>(reshardOp.getType()) &&
               !hasSameMeshAndEquivalentSharding(inSharding, outSharding)) {
             rewriter.setInsertionPoint(reshardOp);
-            if (inSharding && !inSharding.getUnreducedAxes().empty()) {
-              inSharding = insertAllReduceIfUnreducedToReplicated(
-                  reshardOp->getOpOperand(0), inSharding, TensorShardingAttr(),
-                  symbolTable, rewriter);
-            }
             ModuleOp moduleOp = reshardOp->getParentOfType<ModuleOp>();
             MeshOp globalMeshOp =
                 moduleOp ? getGlobalMeshOp(moduleOp) : nullptr;
@@ -1629,30 +1456,17 @@ struct InsertExplicitReshardsPass
             bool outSingleDev =
                 isSingleDeviceSharding(outSharding, symbolTable);
             bool alreadyMinimalSingleDevBridge =
-                globalMeshOp && outSharding.getUnreducedAxes().empty() &&
+                globalMeshOp &&
                 ((!inSingleDev && outSingleDev &&
                   (!inSharding ||
                    isReplicatedOnGlobalMesh(inSharding, globalMeshOp))) ||
                  (inSingleDev && !outSingleDev &&
                   isReplicatedOnGlobalMesh(outSharding, globalMeshOp)));
             if (globalMeshOp && !alreadyMinimalSingleDevBridge) {
-              if (!outSharding.getUnreducedAxes().empty()) {
-                auto rankedType = cast<RankedTensorType>(reshardOp.getType());
-                TensorShardingAttr replTarget =
-                    TensorShardingAttr::getFullyClosed(
-                        rewriter.getContext(), rankedType.getRank(),
-                        outSharding.getMeshOrRef());
-                Value pivoted = insertReshardWithSingleDevicePivot(
-                    reshardOp.getInput(), inSharding, replTarget, moduleOp,
-                    symbolTable, rewriter, enableFullVersion);
-                reshardOp->setOperand(0, pivoted);
-                convertReshardToUnreducedCollectives(op, rewriter, symbolTable);
-              } else {
-                Value pivot = insertReshardWithSingleDevicePivot(
-                    reshardOp.getInput(), inSharding, outSharding, moduleOp,
-                    symbolTable, rewriter, enableFullVersion);
-                rewriter.replaceOp(reshardOp, pivot);
-              }
+              Value pivot = insertReshardWithSingleDevicePivot(
+                  reshardOp.getInput(), inSharding, outSharding, moduleOp,
+                  symbolTable, rewriter, enableFullVersion);
+              rewriter.replaceOp(reshardOp, pivot);
             }
           }
           // Standalone sdy.reshard is not an executable single-device op.
@@ -1662,76 +1476,20 @@ struct InsertExplicitReshardsPass
             isCrossMeshTransition(inSharding, outSharding, symbolTable)) {
           if (!isFullyReplicatedWithoutUnreducedAxes(inSharding) ||
               !isFullyReplicatedWithoutUnreducedAxes(outSharding)) {
-            if (inSharding && !inSharding.getUnreducedAxes().empty()) {
-              rewriter.setInsertionPoint(reshardOp);
-              inSharding = insertAllReduceIfUnreducedToReplicated(
-                  reshardOp->getOpOperand(0), inSharding, TensorShardingAttr(),
-                  symbolTable, rewriter);
-            }
             rewriter.setInsertionPoint(reshardOp);
             Value pivot =
                 insertCrossMeshReshardPivot(reshardOp.getInput(), inSharding,
                                             outSharding, symbolTable, rewriter);
-            rewriter.replaceAllUsesWith(reshardOp.getResult(), pivot);
-            rewriter.eraseOp(reshardOp);
-            if (Operation* pivotOp = pivot.getDefiningOp()) {
-              convertReshardToUnreducedCollectives(pivotOp, rewriter,
-                                                   symbolTable);
-            }
+            rewriter.replaceOp(reshardOp, pivot);
             return;
           }
-        } else if (enableFullVersion &&
-                   isSameAxesDifferentDeviceIdsMatchingUnreduced(
-                       inSharding, outSharding, symbolTable)) {
-          // Keep 1-step same-axes different-device-ids permutes with matching
-          // unreduced axes and reduction ops for ReshardToCollectivesPass.
-          return;
-        } else if (enableFullVersion &&
-                   (hasDifferentMesh(inSharding, outSharding) || !inSharding) &&
-                   (!getUnreducedAxes(inSharding).empty() ||
-                    !getUnreducedAxes(outSharding).empty())) {
-          rewriter.setInsertionPoint(reshardOp);
-          if (inSharding && !inSharding.getUnreducedAxes().empty()) {
-            inSharding = insertAllReduceIfUnreducedToReplicated(
-                reshardOp->getOpOperand(0), inSharding, TensorShardingAttr(),
-                symbolTable, rewriter);
-          }
-          if (!outSharding.getUnreducedAxes().empty()) {
-            if (auto rankedType =
-                    dyn_cast<RankedTensorType>(reshardOp.getType())) {
-              TensorShardingAttr movedSharding =
-                  isAllDeviceMesh(inSharding, symbolTable) &&
-                          isAllDeviceMesh(outSharding, symbolTable)
-                      ? TensorShardingAttr::get(rewriter.getContext(),
-                                                outSharding.getMeshOrRef(),
-                                                inSharding.getDimShardings(),
-                                                /*replicated_axes=*/{},
-                                                /*unreduced_axes=*/{})
-                      : TensorShardingAttr::getFullyClosed(
-                            rewriter.getContext(), rankedType.getRank(),
-                            outSharding.getMeshOrRef());
-              auto movedReshard =
-                  ReshardOp::create(rewriter, reshardOp.getLoc(),
-                                    reshardOp.getInput(), movedSharding);
-              reshardOp->setOperand(0, movedReshard);
-            }
-          }
         }
-      }
-
-      if (convertReshardToUnreducedCollectives(op, rewriter, symbolTable)) {
-        return;
       }
 
       SmallVector<TensorShardingAttr> inShardings =
           getShardings(op->getOperands());
       SmallVector<TensorShardingAttr> outShardings =
           getShardings(op->getResults());
-
-      const bool operandsForceReduced =
-          insertAllReduceOnOpIfUnreducedToReplicated(
-              op, inShardings, outShardings, rewriter, symbolTable,
-              enableFullVersion);
 
       if (isSingleDeviceOperation(outShardings, symbolTable)) {
         if (failed(processSingleDeviceOperation(op, inShardings, outShardings,
@@ -1753,10 +1511,6 @@ struct InsertExplicitReshardsPass
           broadcastSingleDeviceOperands(op, inShardings, symbolTable, rewriter);
           normalizeCustomOpReplicatedMeshes(op, inShardings, outShardings,
                                             symbolTable, rewriter);
-          if (operandsForceReduced) {
-            restoreResultUnreducedAxesAfterForceReduce(op, /*reductionAxes=*/{},
-                                                       symbolTable, rewriter);
-          }
         }
         // Insert explicit reshards only on operations with sharding rules,
         // since all the operations of interest got their sharding rules.
@@ -1768,10 +1522,6 @@ struct InsertExplicitReshardsPass
       if (!meshOp.has_value()) {
         if (enableFullVersion) {
           broadcastSingleDeviceOperands(op, inShardings, symbolTable, rewriter);
-        }
-        if (operandsForceReduced) {
-          restoreResultUnreducedAxesAfterForceReduce(op, /*reductionAxes=*/{},
-                                                     symbolTable, rewriter);
         }
         return;
       }
@@ -1787,23 +1537,13 @@ struct InsertExplicitReshardsPass
       AxesPerFactor commonAxesPerFactor = processOp(
           op, shardingProjection, inShardings, outShardings, rewriter,
           symbolTable, shardingRule, *meshOp, onFullVersion, enableFullVersion);
-      if (operandsForceReduced) {
-        SmallVector<AxisRefAttr> reductionAxes;
-        for (int64_t reductionFactor : shardingRule.getReductionFactors()) {
-          if (static_cast<size_t>(reductionFactor) <
-              commonAxesPerFactor.size()) {
-            llvm::append_range(reductionAxes,
-                               commonAxesPerFactor[reductionFactor]);
-          }
-        }
-        restoreResultUnreducedAxesAfterForceReduce(op, reductionAxes,
-                                                   symbolTable, rewriter);
+      if (onFullVersion) {
+        // TODO(b/440055868): Insert a reshard from unreduced to replicated
+        // axes.
+        insertAllReducesForReductionFactors(
+            op, commonAxesPerFactor, shardingRule, *meshOp, rewriter,
+            markPartialResultWithUnreducedAxes, shardyGeneratesDeviceCode);
       }
-      // TODO(b/440055868): Insert a reshard from unreduced to replicated axes.
-      insertAllReducesForReductionFactors(
-          op, shardingProjection, commonAxesPerFactor, shardingRule, *meshOp,
-          rewriter, onFullVersion, markPartialResultWithUnreducedAxes,
-          shardyGeneratesDeviceCode);
 
       // TODO(enver): Remove sharding rules from ops.
     });

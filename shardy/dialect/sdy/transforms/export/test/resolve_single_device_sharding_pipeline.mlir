@@ -177,21 +177,6 @@ func.func @e2e_unannotated_arg_to_single_device_op(%arg0: tensor<8x16xf32>) -> t
   return %0 : tensor<8x16xf32>
 }
 
-// CHECK-LABEL: func @e2e_unannotated_arg_to_single_device_to_unreduced
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<8x16xf32>)
-// CHECK-SAME: -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced={"x"}>}) {
-func.func @e2e_unannotated_arg_to_single_device_to_unreduced(
-    %arg0: tensor<8x16xf32>)
-    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}], unreduced={"x"}>}) {
-  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
-  // CHECK-NEXT: %[[MASK:.*]] = stablehlo.convert %[[PID]] : (tensor<ui32>) -> tensor<i1>
-  // CHECK-NEXT: %[[Z:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<8x16xf32>
-  // CHECK-NEXT: %[[SEL:.*]] = stablehlo.select %[[MASK]], %[[Z]], %[[ARG0]] : tensor<i1>, tensor<8x16xf32>
-  // CHECK-NEXT: return %[[SEL]] : tensor<8x16xf32>
-  %0 = sdy.sharding_constraint %arg0 <@single_dev_0, []> : tensor<8x16xf32>
-  return %0 : tensor<8x16xf32>
-}
-
 // CHECK-LABEL: func @e2e_unannotated_arg_to_single_device_barrier
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<8x16xf32>)
 // CHECK-SAME: -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {

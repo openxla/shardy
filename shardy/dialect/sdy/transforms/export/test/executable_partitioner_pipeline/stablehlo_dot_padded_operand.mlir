@@ -18,7 +18,7 @@ func.func @parallel_dot_general_nonzero_pad(
     : (tensor<2x2xi32>, tensor<i32>) -> tensor<4x4xi32>
   %1 = sdy.reshard %arg1 <@mesh_x2_y2, [{"y"}, {}]> : tensor<4x5xi32>
   %2 = stablehlo.dot_general %pad, %1, contracting_dims = [1] x [0]
-    {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_x2_y2, [{"x"}, {}], unreduced={"y"}>]>}
+    {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_x2_y2, [{"x"}, {}]>]>}
     : (tensor<4x4xi32>, tensor<4x5xi32>) -> tensor<4x5xi32>
   %3 = sdy.reshard %2 <@mesh_x2_y2, [{}, {}]> : tensor<4x5xi32>
   return %3 : tensor<4x5xi32>
@@ -45,10 +45,9 @@ func.func @parallel_dot_general_noncontracting_nonzero_pad(
     : (tensor<3x4xi32>, tensor<i32>) -> tensor<5x4xi32>
   %1 = sdy.reshard %arg1 <@mesh_x2_y2, [{"y"}, {}]> : tensor<4x5xi32>
   %2 = stablehlo.dot_general %pad, %1, contracting_dims = [1] x [0]
-    {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_x2_y2, [{}, {}], unreduced={"y"}>]>}
+    {sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_x2_y2, [{}, {}]>]>}
     : (tensor<5x4xi32>, tensor<4x5xi32>) -> tensor<5x5xi32>
-  %3 = sdy.reshard %2 <@mesh_x2_y2, [{}, {}]> : tensor<5x5xi32>
-  return %3 : tensor<5x5xi32>
+  return %2 : tensor<5x5xi32>
 }
 
 func.func @sequential_dot_general_noncontracting_nonzero_pad(

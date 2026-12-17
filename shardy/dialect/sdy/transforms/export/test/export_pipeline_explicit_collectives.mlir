@@ -64,55 +64,10 @@ func.func @dot_general_with_unreduced_result(
   // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[ALL_REDUCE]], %[[ALL_REDUCE]] {sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}]>]>}
   // CHECK-NEXT: return %[[ADD]]
   %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}], unreduced={"y"}>]>} :
+    {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} :
     (tensor<8x8xf32>, tensor<8x16xf32>) -> tensor<8x16xf32>
-  %reshard = sdy.reshard %0 <@mesh, [{"x"}, {}]> : tensor<8x16xf32>
-  %1 = stablehlo.add %reshard, %reshard {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : tensor<8x16xf32>
+  %1 = stablehlo.add %0, %0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : tensor<8x16xf32>
   return %1 : tensor<8x16xf32>
-}
-
-// -----
-sdy.mesh @mesh = <["x"=2, "y"=2, "z"=2]>
-
-// CHECK-LABEL: func @dot_general_with_unreduced_result_fully_delayed
-func.func @dot_general_with_unreduced_result_fully_delayed(
-    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y", "z"}]>},
-    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y", "z"}, {}]>})
-    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
-  // CHECK-NEXT: %[[DOT_GENERAL:.*]] = stablehlo.dot_general %arg0, %arg1
-  // CHECK-SAME:   {sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}], unreduced={"y", "z"}>]>}
-  // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[DOT_GENERAL]], %[[DOT_GENERAL]] {sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}], unreduced={"y", "z"}>]>}
-  // CHECK-NEXT: %[[ALL_REDUCE:.*]] = sdy.all_reduce {"y", "z"} %1 out_sharding=<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}]>
-  // CHECK-NEXT: return %[[ALL_REDUCE]]
-  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}], unreduced={"y", "z"}>]>} :
-    (tensor<8x8xf32>, tensor<8x16xf32>) -> tensor<8x16xf32>
-  %1 = stablehlo.add %0, %0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}], unreduced={"y", "z"}>]>} : tensor<8x16xf32>
-  %reshard = sdy.reshard %1 <@mesh, [{"x"}, {}]> : tensor<8x16xf32>
-  return %reshard : tensor<8x16xf32>
-}
-
-// -----
-sdy.mesh @mesh = <["x"=2, "y"=2, "z"=2]>
-
-// CHECK-LABEL: func @dot_general_with_unreduced_result_partially_delayed
-func.func @dot_general_with_unreduced_result_partially_delayed(
-    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y", "z"}]>},
-    %arg1: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y", "z"}, {}]>})
-    -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
-  // CHECK-NEXT: %[[DOT_GENERAL:.*]] = stablehlo.dot_general %arg0, %arg1
-  // CHECK-SAME:   {sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}], unreduced={"y", "z"}>]>}
-  // CHECK-NEXT: %[[ALL_REDUCE_Y:.*]] = sdy.all_reduce {"y"} %0 out_sharding=<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}], unreduced={"z"}>
-  // CHECK-NEXT: %[[ADD:.*]] = stablehlo.add %[[ALL_REDUCE_Y]], %[[ALL_REDUCE_Y]] {sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}], unreduced={"z"}>]>}
-  // CHECK-NEXT: %[[ALL_REDUCE_Z:.*]] = sdy.all_reduce {"z"} %[[ADD]] out_sharding=<mesh<["x"=2, "y"=2, "z"=2]>, [{"x"}, {}]>
-  // CHECK-NEXT: return %[[ALL_REDUCE_Z]]
-  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}], unreduced={"y", "z"}>]>} :
-    (tensor<8x8xf32>, tensor<8x16xf32>) -> tensor<8x16xf32>
-  %reshard = sdy.reshard %0 <@mesh, [{"x"}, {}], unreduced={"z"}> : tensor<8x16xf32>
-  %1 = stablehlo.add %reshard, %reshard {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}], unreduced={"z"}>]>} : tensor<8x16xf32>
-  %reshard_ret = sdy.reshard %1 <@mesh, [{"x"}, {}]> : tensor<8x16xf32>
-  return %reshard_ret : tensor<8x16xf32>
 }
 
 // -----
@@ -155,7 +110,7 @@ func.func @reduce_unreduced_to_sharded_max(
   // CHECK-NEXT: return %[[REDUCE_SCATTER]]
   %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
   %0 = stablehlo.reduce(%arg0 init: %cst) applies stablehlo.maximum across dimensions = [2]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_rs, [{"x"}, {}], unreduced=max{"y"}>]>} :
+    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_rs, [{"x"}, {}]>]>} :
     (tensor<8x8x8xf32>, tensor<f32>) -> tensor<8x8xf32>
   %reshard = sdy.reshard %0 <@mesh_rs, [{"x"}, {"y"}]> : tensor<8x8xf32>
   return %reshard : tensor<8x8xf32>
@@ -175,7 +130,7 @@ func.func @reduce_unreduced_to_sharded_min(
   // CHECK-NEXT: return %[[REDUCE_SCATTER]]
   %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
   %0 = stablehlo.reduce(%arg0 init: %cst) applies stablehlo.minimum across dimensions = [2]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_rs, [{"x"}, {}], unreduced=min{"y"}>]>} :
+    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_rs, [{"x"}, {}]>]>} :
     (tensor<8x8x8xf32>, tensor<f32>) -> tensor<8x8xf32>
   %reshard = sdy.reshard %0 <@mesh_rs, [{"x"}, {"y"}]> : tensor<8x8xf32>
   return %reshard : tensor<8x8xf32>
@@ -240,42 +195,4 @@ func.func @dot_general_cross_device_ids_conflict_to_replicated(
     {sdy.sharding = #sdy.sharding_per_value<[<@mesh_iota, [{}, {"x"}, {}]>]>} :
     (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
   return %0 : tensor<6x12x12xf32>
-}
-
-// -----
-sdy.mesh @mesh_iota = <["x"=3, "y"=2]>
-sdy.mesh @mesh_non_iota = <["x"=3, "y"=2], device_ids=[5, 4, 3, 2, 1, 0]>
-
-// End-to-end Group 3a: dim-replicated unreduced output transitioning from
-// @mesh_iota to @mesh_non_iota lowers to sdy.collective_permute instead of
-// being deleted.
-// CHECK-LABEL: func @dot_general_unreduced_cross_device_ids_replicated_dims
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<6x12x18xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=3, "y"=2]>, [{}, {}, {"x"}]>},
-// CHECK-SAME:  %[[ARG1:.*]]: tensor<6x18x12xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=3, "y"=2]>, [{}, {"x"}, {}]>})
-func.func @dot_general_unreduced_cross_device_ids_replicated_dims(
-    %arg0: tensor<6x12x18xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {}, {"x"}]>},
-    %arg1: tensor<6x18x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{}, {"x"}, {}]>})
-    -> (tensor<6x12x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{}, {}, {}], unreduced={"x"}>}) {
-  // CHECK-NEXT: %[[DOT:.*]] = stablehlo.dot_general %[[ARG0]], %[[ARG1]], batching_dims = [0] x [0], contracting_dims = [2] x [1] {sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=3, "y"=2]>, [{}, {}, {}], unreduced={"x"}>]>} : (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
-  // CHECK-NEXT: %[[CP:.*]] = sdy.collective_permute %[[DOT]] out_sharding=<mesh<["x"=3, "y"=2], device_ids=[5, 4, 3, 2, 1, 0]>, [{}, {}, {}], unreduced={"x"}> : tensor<6x12x12xf32>
-  // CHECK-NEXT: return %[[CP]] : tensor<6x12x12xf32>
-  %0 = stablehlo.dot_general %arg0, %arg1, batching_dims = [0] x [0], contracting_dims = [2] x [1]
-    {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{}, {}, {}], unreduced={"x"}>]>} :
-    (tensor<6x12x18xf32>, tensor<6x18x12xf32>) -> tensor<6x12x12xf32>
-  return %0 : tensor<6x12x12xf32>
-}
-
-// -----
-sdy.mesh @mesh_iota = <["x"=3, "y"=2]>
-sdy.mesh @mesh_non_iota = <["x"=3, "y"=2], device_ids=[5, 4, 3, 2, 1, 0]>
-
-// CHECK-LABEL: func @func_return_same_axes_diff_device_ids_unreduced_max
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=3, "y"=2]>, [{"y"}, {}], unreduced=max{"x"}>})
-func.func @func_return_same_axes_diff_device_ids_unreduced_max(
-    %arg0: tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_iota, [{"y"}, {}], unreduced=max{"x"}>})
-    -> (tensor<6x12xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"y"}, {}], unreduced=max{"x"}>}) {
-  // CHECK-NOT: sdy.all_reduce
-  // CHECK-NEXT: %[[CP:.*]] = sdy.collective_permute %[[ARG0]] out_sharding=<mesh<["x"=3, "y"=2], device_ids=[5, 4, 3, 2, 1, 0]>, [{"y"}, {}], unreduced=max{"x"}> : tensor<6x12xf32>
-  // CHECK-NEXT: return %[[CP]] : tensor<6x12xf32>
-  return %arg0 : tensor<6x12xf32>
 }

@@ -265,25 +265,6 @@ func.func private @callee_first_unannotated_second_b(
   return %arg0, %arg1 : tensor<8xf32>, tensor<8xf32>
 }
 
-// CHECK-LABEL: func @call_unreduced_result_cross_mesh
-// CHECK-SAME: (%[[ARG0:.*]]: tensor<8xf32> {sdy.sharding = #sdy.sharding<@meshA, [{}], unreduced={"x"}>})
-func.func @call_unreduced_result_cross_mesh(
-    %arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@meshA, [{}], unreduced={"x"}>})
-    -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@meshB, [{}], unreduced={"a"}>}) {
-  // CHECK-NEXT: %[[CALL:.*]] = call @callee_unreduced_a(%[[ARG0]]) {sdy.sharding = #sdy.sharding_per_value<[<@meshA, [{}], unreduced={"x"}>]>} : (tensor<8xf32>) -> tensor<8xf32>
-  // CHECK-NEXT: %[[AR:.*]] = sdy.all_reduce {"x"} %[[CALL]] out_sharding=<@meshA, [{}]> : tensor<8xf32>
-  // CHECK-NEXT: %[[R:.*]] = sdy.reshard %[[AR]] <@meshB, [{}]> : tensor<8xf32>
-  // CHECK-NEXT: %[[R2U:.*]] = sdy.replicated_to_unreduced {"a"} %[[R]] out_sharding=<@meshB, [{}], unreduced={"a"}> : tensor<8xf32>
-  // CHECK-NEXT: return %[[R2U]] : tensor<8xf32>
-  %0 = call @callee_unreduced_a(%arg0) {sdy.sharding = #sdy.sharding_per_value<[<@meshB, [{}], unreduced={"a"}>]>} : (tensor<8xf32>) -> tensor<8xf32>
-  return %0 : tensor<8xf32>
-}
-
-// CHECK-LABEL: func private @callee_unreduced_a
-func.func private @callee_unreduced_a(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@meshA, [{}], unreduced={"x"}>}) -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@meshA, [{}], unreduced={"x"}>}) {
-  return %arg0 : tensor<8xf32>
-}
-
 // CHECK-LABEL: func @call_cross_mesh_arg_to_unannotated_callee_slot
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<8xf32> {sdy.sharding = #sdy.sharding<@meshA, [{}]>},
 // CHECK-SAME:  %[[ARG1:.*]]: tensor<8xf32> {sdy.sharding = #sdy.sharding<@meshB, [{"a"}]>})

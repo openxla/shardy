@@ -148,7 +148,7 @@ func.func @parallel_bf16_dot_indivisible(
   %0 = sdy.reshard %arg0 <@mesh_2_2, [{"x"}, {"y"}]> : tensor<3x5xbf16>
   %1 = sdy.reshard %arg1 <@mesh_2_2, [{"y"}, {}]> : tensor<5x7xbf16>
   %2 = stablehlo.dot_general %0, %1, contracting_dims = [1] x [0] {
-    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_2, [{"x"}, {}], unreduced={"y"}>]>
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_2, [{"x"}, {}]>]>
   } : (tensor<3x5xbf16>, tensor<5x7xbf16>) -> tensor<3x7xbf16>
   %3 = sdy.reshard %2 <@mesh_2_2, [{}, {}]> : tensor<3x7xbf16>
   return %3 : tensor<3x7xbf16>
@@ -169,7 +169,7 @@ func.func @parallel_f64_dot_indivisible(
   %0 = sdy.reshard %arg0 <@mesh_2_2, [{"x"}, {"y"}]> : tensor<3x5xf64>
   %1 = sdy.reshard %arg1 <@mesh_2_2, [{"y"}, {}]> : tensor<5x7xf64>
   %2 = stablehlo.dot_general %0, %1, contracting_dims = [1] x [0] {
-    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_2, [{"x"}, {}], unreduced={"y"}>]>
+    sdy.sharding = #sdy.sharding_per_value<[#sdy.sharding<@mesh_2_2, [{"x"}, {}]>]>
   } : (tensor<3x5xf64>, tensor<5x7xf64>) -> tensor<3x7xf64>
   %3 = sdy.reshard %2 <@mesh_2_2, [{}, {}]> : tensor<3x7xf64>
   return %3 : tensor<3x7xf64>

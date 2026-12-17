@@ -12,12 +12,11 @@ func.func @parallel_reduce_scatter_fusion_different_mesh(
     %arg0: tensor<4x4xi32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x", "y"}]>},
     %arg1: tensor<4x2xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x", "y"}, {}]>})
     -> (tensor<4x2xi32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
-  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}], unreduced={"x", "y"}>]>} : (tensor<4x4xi32>, tensor<4x2xi32>) -> tensor<4x2xi32>
-  %1 = sdy.reshard %0 <@mesh, [{}, {}]> : tensor<4x2xi32>
-  %2 = sdy.reshard %1 <@mesh_non_iota, [{"x", "y"}, {}]> : tensor<4x2xi32>
-  %3 = stablehlo.negate %2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{"x", "y"}, {}]>]>} : tensor<4x2xi32>
-  %4 = sdy.reshard %3 <@mesh, [{}, {}]> : tensor<4x2xi32>
-  return %4 : tensor<4x2xi32>
+  %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} : (tensor<4x4xi32>, tensor<4x2xi32>) -> tensor<4x2xi32>
+  %1 = sdy.reshard %0 <@mesh_non_iota, [{"x", "y"}, {}]> : tensor<4x2xi32>
+  %2 = stablehlo.negate %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{"x", "y"}, {}]>]>} : tensor<4x2xi32>
+  %3 = sdy.reshard %2 <@mesh, [{}, {}]> : tensor<4x2xi32>
+  return %3 : tensor<4x2xi32>
 }
 
 //--- part2.mlir

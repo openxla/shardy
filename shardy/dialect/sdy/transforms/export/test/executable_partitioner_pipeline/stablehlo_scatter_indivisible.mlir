@@ -69,10 +69,9 @@ func.func @parallel_scatter_add_nonzero_padded_updates(
       inserted_window_dims = [0],
       scatter_dims_to_operand_dims = [0],
       index_vector_dim = 1>,
-    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2_y2, [{}, {}], unreduced={"x", "y"}>]>
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2_y2, [{}, {}]>]>
   } : (tensor<6x2xf32>, tensor<5x1xi32>, tensor<5x2xf32>) -> tensor<6x2xf32>
-  %1 = sdy.reshard %0 <@mesh_x2_y2, [{}, {}]> : tensor<6x2xf32>
-  return %1 : tensor<6x2xf32>
+  return %0 : tensor<6x2xf32>
 }
 
 func.func @sequential_scatter_add_nonzero_padded_updates(

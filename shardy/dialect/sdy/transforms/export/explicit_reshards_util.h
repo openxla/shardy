@@ -50,27 +50,6 @@ Value insertCrossMeshReshardPivot(Value input, TensorShardingAttr inSharding,
                                   const SymbolTable& symbolTable,
                                   IRRewriter& rewriter);
 
-// Inserts an `sdy.all-reduce` on `use` if `sourceSharding` has unreduced axes
-// or sub-axes that aren't in the user's unreduced axes
-// (`userSharding.getUnreducedAxes()` if present , or an empty array otherwise.)
-//
-// The inserted all-reduce will have `sourceSharding.getUnreducedAxes() -
-// targetUnreducedAxes` as the reduction axes.
-//
-// NOTE: we don't verify correctness of an operation that takes an unreduced
-// input and produces an unreduced output, we simply respect the existing
-// shardings and match cases where an unreduced axis becomes sharded/replicated.
-//
-// Hard fails if sourceSharding and userSharding have different meshes.
-// TODO(b/442783457): Support when the meshes differ only on device order.
-//
-// Returns the sharding of the inserted all-reduce, or `sourceSharding` if none
-// was inserted.
-TensorShardingAttr insertAllReduceIfUnreducedToReplicated(
-    OpOperand& use, TensorShardingAttr sourceSharding,
-    TensorShardingAttr userSharding, const SymbolTable& symbolTable,
-    IRRewriter& rewriter);
-
 // Returns the factor sharding of `factorIndex` if present, or std::nullopt
 // otherwise.
 std::optional<ArrayRef<AxisRefAttr>> getFactorSharding(
@@ -140,21 +119,16 @@ void insertExplicitReshards(Operation* op,
                             const SymbolTable& symbolTable, MeshOp meshOp,
                             bool enableFullVersion = false);
 
-// Inserts an `sdy.all-reduce` for each result of `op`.
+// Inserts an sdy.all_reduce for each result of op along the axes that shard
+// its reduction factors.
 //
-// Assumes the followings:
-// - All op results have the same mesh as `mesh` ignoring device id orders.
-// - `commonAxesPerFactor` is non-empty if `onFullVersion` is true.
-//
-// In case `onFullVersion` is false, it inserts all reduces only if op results
-// have some unreduced axes.
-//
-// Hard fails if the reduction factors do not have compatible shardings, and op
-// results have unreduced axes.
+// Assumes the following:
+// - All op results have the same mesh as meshOp ignoring device id orders, and
+//   have empty unreduced axes on entry.
+// - commonAxesPerFactor has size equal to shardingRule.getNumFactors().
 void insertAllReducesForReductionFactors(
-    Operation* op, const ShardingProjection& shardingProjection,
-    const AxesPerFactor& commonAxesPerFactor, OpShardingRuleAttr shardingRule,
-    MeshOp meshOp, IRRewriter& rewriter, bool onFullVersion,
+    Operation* op, const AxesPerFactor& commonAxesPerFactor,
+    OpShardingRuleAttr shardingRule, MeshOp meshOp, IRRewriter& rewriter,
     bool markPartialResultWithUnreducedAxes = false,
     bool shardyGeneratesDeviceCode = false);
 
@@ -163,9 +137,7 @@ void insertAllReducesForReductionFactors(
 //
 // Refer to the documentation of `InsertExplicitReshardsPass` for more details.
 //
-// Assume the followings:
-// - All op results have the same unreduced axes.
-// - If the op has no results, none of the operands has unreduced axes.
+// Assume the following:
 // - Operand and result meshes are the same ignoring device id order.
 // - There are no overflow axes.
 // - Some shardings are not compatible.
@@ -174,34 +146,6 @@ void insertAllReducesForReductionFactors(
 AxesPerFactor findCommonAxes(const ShardingProjection& shardingProjection,
                              OpShardingRuleAttr shardingRule,
                              ArrayRef<int64_t> tensorSizes, MeshOp meshOp);
-
-// Converts `input` with `inSharding` to `outSharding` by inserting
-// `sdy.replicated-to-unreduced` and/or `sdy.sharded-to-unreduced` ops, if
-// `outSharding` contains unreduced axes that are replicated or sharded in
-// `inSharding`.
-//
-// May also insert an `sdy.reshard` op to align dimension shardings before
-// inserting `sdy.sharded-to-unreduced`.
-// Returns the sharding of the last inserted collective, or a null
-// `TensorShardingAttr` if none was inserted.
-TensorShardingAttr insertUnreducedCollectives(OpOperand& use,
-                                              TensorShardingAttr outSharding,
-                                              const SymbolTable& symbolTable,
-                                              IRRewriter& rewriter);
-
-// Converts a `sdy.reshard` op to an `sdy.replicated-to-unreduced` op and/or an
-// `sdy.sharded-to-unreduced` op. Returns true if the conversion is successful.
-//
-// `r2u` keeps the sharded size, while `s2u` increases the sharded size. Hence,
-// we do `r2u` first and then `s2u`.
-//
-// The requirements are:
-// 1. `op` is a `sdy.reshard` op.
-// 2. The input and output shardings have the same mesh.
-// 3. The input of `op` is another `sdy.reshard` op or a block argument.
-// 4. The input unreduced axes is a strict subset of the output unreduced axes.
-bool convertReshardToUnreducedCollectives(Operation* op, IRRewriter& rewriter,
-                                          const SymbolTable& symbolTable);
 
 }  // namespace sdy
 }  // namespace mlir
