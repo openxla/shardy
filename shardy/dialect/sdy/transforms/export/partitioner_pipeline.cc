@@ -68,11 +68,12 @@ void addPartitionerPipeline(OpPassManager& pm,
     // all-reduces into reduce-scatters, fold back-to-back all-to-alls, and
     // remove no-op collectives, which ConvertGlobalToLocal requires.
     SmallVector<std::string> collectiveLabels = {kCollectiveLabel};
-    // Only fold collectives on iota when Shardy generates device-local code,
-    // as GSPMD requires the explicit collective for scatter/gather
-    // partitioning.
+    // Only fold collectives on iota and constant when Shardy generates
+    // device-local code, so GSPMD still sees explicit collectives (e.g., for
+    // scatter/gather partitioning).
     if (options.shardyGeneratesDeviceCode) {
       collectiveLabels.push_back(kIotaCollectiveLabel);
+      collectiveLabels.push_back(kConstantCollectiveLabel);
     }
     addCanonicalizerPass(pm, collectiveLabels);
   }
