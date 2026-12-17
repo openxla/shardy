@@ -532,7 +532,8 @@ func.func @padded_conv_comm_free_indivisible_spatial_output(
 }
 
 // Communication-free unit spatial output (origOut == 1) padded to 2 shards
-// normalizes large stride to 1 to avoid unbounded high padding.
+// normalizes large stride to sIn * baseDil (3) to avoid unbounded high padding
+// and keep the local offset shift zero.
 // CHECK-LABEL: func @padded_conv_comm_free_unit_output_large_stride
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<1x6x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_2, [{}, {"x"}, {}]>},
 // CHECK-SAME:  %[[ARG1:.*]]: tensor<1x1x1xf32>) -> tensor<1x1x1xf32>
@@ -541,7 +542,7 @@ func.func @padded_conv_comm_free_unit_output_large_stride(
     %arg1: tensor<1x1x1xf32>)
     -> tensor<1x1x1xf32> {
   // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[ARG0]], %[[ARG1]])
-  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [1], pad = [[0, -4]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x6x1xf32>, tensor<1x1x1xf32>) -> tensor<1x2x1xf32>
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [3], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {"x"}, {}]>]>} : (tensor<1x6x1xf32>, tensor<1x1x1xf32>) -> tensor<1x2x1xf32>
   // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{}, {"x"}, {}] %[[CONV]] out_sharding=<@mesh_2_2, [{}, {}, {}]> : tensor<1x2x1xf32>
   // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:1, 0:1, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_2, [{}, {}, {}]>]>} : (tensor<1x2x1xf32>) -> tensor<1x1x1xf32>
   // CHECK-NEXT: return %[[TRIM]] : tensor<1x1x1xf32>
