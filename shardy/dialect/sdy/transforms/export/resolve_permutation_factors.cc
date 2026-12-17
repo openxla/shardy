@@ -5510,6 +5510,27 @@ void mergePadAndSliceOps(ModuleOp moduleOp, IRRewriter& rewriter,
   }
 }
 
+// For a slice contained in one input shard, avoid multi-hop exchanges. For
+// one hop, slice on the source shard only if it sends fewer elements.
+bool shouldSliceOnSourceShard(const DimExchangeInfo& dimInfo, int64_t sIn,
+                              int64_t sourceShard, int64_t sliceSize) {
+  int64_t maxHops = std::max(dimInfo.leftHops, dimInfo.rightHops);
+  if (maxHops > 1) {
+    return true;
+  }
+  if (maxHops == 0) {
+    return false;
+  }
+
+  int64_t numTargets = llvm::divideCeil(sliceSize, dimInfo.sOut);
+  bool sourceIsTarget = sourceShard < numTargets;
+  int64_t remoteTargets = sourceIsTarget ? numTargets - 1 : numTargets;
+  int64_t sliceElements = remoteTargets * dimInfo.sOut;
+  int64_t haloElements =
+      dimInfo.getLeftHaloOrHopsSize(sIn) + dimInfo.getRightHaloOrHopsSize(sIn);
+  return sliceElements < haloElements;
+}
+
 DataExchangeInfo getSliceDataExchangeInfo(stablehlo::SliceOp sliceOp,
                                           TensorShardingAttr sharding,
                                           MeshAttr mesh,
@@ -5533,23 +5554,26 @@ DataExchangeInfo getSliceDataExchangeInfo(stablehlo::SliceOp sliceOp,
         DimExchangeInfo dimInfo = getDimExchangeInfo(
             shardCount, sIn, sOut, sFootprint, /*padLow=*/-start, stride,
             /*baseDilation=*/1, inputType.getDimSize(dim));
-        int64_t limit = sliceOp.getLimitIndices()[dim];
+        // Even a zero-hop slice may still need a dynamic-slice.
+        dimInfo.needsComm = true;
+
         // Keep replicating an operand that is itself a reshard: the
         // replication can fold with that reshard.
         bool keepReplication = !dimInfo.canUseHalo &&
                                sliceOp.getOperand().getDefiningOp<ReshardOp>();
-        // Any other multi-hop slice that reads a single input shard is sliced
-        // on that shard first, so only the sliced data is sent.
-        if (stride == 1 && !keepReplication &&
-            start / sIn == (limit - 1) / sIn &&
-            (dimInfo.leftHops > 1 || dimInfo.rightHops > 1)) {
+        int64_t limit = sliceOp.getLimitIndices()[dim];
+        if (keepReplication || stride != 1 || start >= limit) {
+          return dimInfo;
+        }
+
+        int64_t sourceShard = start / sIn;
+        bool readsSingleShard = sourceShard == (limit - 1) / sIn;
+        if (readsSingleShard &&
+            shouldSliceOnSourceShard(dimInfo, sIn, sourceShard, sliceSize)) {
           dimInfo.singleSourceSlice = DimExchangeInfo::SingleSourceSlice{
-              start / sIn, start % sIn, limit - start};
+              sourceShard, start % sIn, limit - start};
           dimInfo.canUseHalo = true;
         }
-        // This is a zero-hop-non-communication-free case, which doesn't
-        // require collective-permute but dynamic-slice.
-        dimInfo.needsComm = true;
         return dimInfo;
       });
   if (info.needsComm()) {
