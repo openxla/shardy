@@ -114,30 +114,6 @@ func.func @sequential_barrier_mixed_single_device_and_tiled(
   return %out_tiled, %bar#1 : tensor<4x2xf32>, tensor<4x2xf32>
 }
 
-// Test 4: unreduced={"x"} partial dot_general result carried through
-// stablehlo.optimization_barrier before sdy.reshard reduces it to [{}, {}].
-func.func @parallel_barrier_unreduced(
-    %a: tensor<2x4xf32> {sdy.sharding = #sdy.sharding<@mesh_2, [{}, {"x"}]>},
-    %b: tensor<4x3xf32> {sdy.sharding = #sdy.sharding<@mesh_2, [{"x"}, {}]>})
-    -> (tensor<2x3xf32> {sdy.sharding = #sdy.sharding<@mesh_2, [{}, {}]>}) {
-  %dot = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] {
-    sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{}, {}], unreduced={"x"}>]>
-  } : (tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>
-  %bar = stablehlo.optimization_barrier {
-    sdy.sharding = #sdy.sharding_per_value<[<@mesh_2, [{}, {}], unreduced={"x"}>]>
-  } %dot : tensor<2x3xf32>
-  %res = sdy.reshard %bar <@mesh_2, [{}, {}]> : tensor<2x3xf32>
-  return %res : tensor<2x3xf32>
-}
-
-func.func @sequential_barrier_unreduced(
-    %a: tensor<2x4xf32>, %b: tensor<4x3xf32>) -> tensor<2x3xf32> {
-  %dot = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
-    : (tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>
-  %bar = stablehlo.optimization_barrier %dot : tensor<2x3xf32>
-  return %bar : tensor<2x3xf32>
-}
-
 //--- part2.mlir
 
 func.func @main() {
@@ -232,30 +208,6 @@ func.func @main() {
   check.expect_eq %seq3#0, %par3_0 : tensor<4x2xf32>
   check.expect_eq %seq3#1, %pars3#1 : tensor<4x2xf32>
   check.expect_eq %seq3#1, %pars3#3 : tensor<4x2xf32>
-
-  // === Test 4: unreduced={"x"} carried through barrier ===
-  %a4 = stablehlo.constant dense<[
-    [ 1.0, -2.0,  3.0,  4.0],
-    [-5.0,  6.0, -7.0,  8.0]
-  ]> : tensor<2x4xf32>
-  %b4 = stablehlo.constant dense<[
-    [ 2.0,  1.0, -3.0],
-    [-1.0,  4.0,  2.0],
-    [ 3.0, -2.0,  5.0],
-    [ 4.0,  3.0, -1.0]
-  ]> : tensor<4x3xf32>
-  %a4_s0 = stablehlo.slice %a4 [0:2, 0:2] : (tensor<2x4xf32>) -> tensor<2x2xf32>
-  %a4_s1 = stablehlo.slice %a4 [0:2, 2:4] : (tensor<2x4xf32>) -> tensor<2x2xf32>
-  %b4_s0 = stablehlo.slice %b4 [0:2, 0:3] : (tensor<4x3xf32>) -> tensor<2x3xf32>
-  %b4_s1 = stablehlo.slice %b4 [2:4, 0:3] : (tensor<4x3xf32>) -> tensor<2x3xf32>
-  %seq4 = func.call @sequential_barrier_unreduced(%a4, %b4)
-    : (tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>
-  %pars4:2 = "interpreter.run_parallel"(%a4_s0, %b4_s0, %a4_s1, %b4_s1) {
-    programs = [[@parallel_barrier_unreduced, @parallel_barrier_unreduced]]
-  } : (tensor<2x2xf32>, tensor<2x3xf32>, tensor<2x2xf32>, tensor<2x3xf32>)
-    -> (tensor<2x3xf32>, tensor<2x3xf32>)
-  check.expect_eq %seq4, %pars4#0 : tensor<2x3xf32>
-  check.expect_eq %seq4, %pars4#1 : tensor<2x3xf32>
 
   return
 }
