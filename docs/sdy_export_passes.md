@@ -83,11 +83,11 @@ dimension in one tensor without sharding the corresponding dimension in
 another, the operation has a sharding conflict. After this pass, operations
 are conflict-free.
 
-This pass inserts `sdy.reshard` ops (as well as `sdy.all_reduce`,
-`sdy.sharded_to_unreduced`, `sdy.replicated_to_unreduced`, and cross-mesh or
-single-device pivot reshards as needed) so that corresponding dimensions are
-consistently sharded across operands and results. It also verifies that
-`func.func` inputs and outputs do not have single-device shardings.
+This pass inserts `sdy.reshard` ops (as well as `sdy.all_reduce` and
+cross-mesh or single-device pivot reshards as needed) so that corresponding
+dimensions are consistently sharded across operands and results. It also
+verifies that `func.func` inputs and outputs do not have single-device
+shardings, and rejects any input shardings that contain unreduced axes.
 
 Example:
 
@@ -118,7 +118,7 @@ has compatible shardings.
 #### Options
 
 ```
--enable-full-version                     : If true, inserts explicit reshards for all ops. If false (default), only inserts them for `mhlo.ragged_dot`, `stablehlo.dot` / `stablehlo.dot_general` results, `func.call` operands, and `stablehlo.concatenate` with mismatched shardings (in addition to unreduced collectives and single-device reshards).
+-enable-full-version                     : If true, inserts explicit reshards for all ops. If false (default), only inserts them for `mhlo.ragged_dot`, `stablehlo.dot` / `stablehlo.dot_general` results, `func.call` operands, and `stablehlo.concatenate` with mismatched shardings (in addition to single-device reshards).
 -mark-partial-result-with-unreduced-axes : Whether to mark partial reduction results with unreduced axes.
 -shardy-generates-device-code            : Whether Shardy generates device code (i.e. sdy-convert-global-to-local).
 ```
