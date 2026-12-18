@@ -1321,6 +1321,10 @@ class StablehloConvolutionOpPattern
             newLhsDilation[i] = paddedLhsB;
             updatedWindowStrides = true;
             updatedLhsDilation = true;
+            // Every output window multiplies all paddedRhsB kernel lanes
+            // (by zero for k != b), so padded rhs lanes must be zeroed to
+            // prevent 0.0 * NaN / 0.0 * inf poisoning.
+            rhsEnforceDims.push_back(rhsDim);
           }
           continue;
         }

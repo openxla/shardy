@@ -410,13 +410,20 @@ func.func @padded_conv_batch_as_spatial_dim(%arg0: tensor<1x7x16xf32>, %arg1: te
   // CHECK-NEXT: %[[RHS_SLICE:.*]] = sdy.all_slice [{"y"}, {}, {}] %[[PAD1]] out_sharding=<@mesh_4_2, [{"y"}, {}, {}]> : tensor<8x16x32xf32>
   // CHECK-NEXT: %[[RHS_ABS:.*]] = stablehlo.abs %[[RHS_SLICE]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"y"}, {}, {}]>]>} : tensor<8x16x32xf32>
 
-  // Verify no select/compare zero-masking is generated for the parallel batch dimension.
-  // CHECK-NOT: stablehlo.select
-  // CHECK-NOT: stablehlo.compare
+  // LHS padded lanes are never read by valid output windows, so LHS stays
+  // unmasked; RHS padded lanes are multiplied by lhs-dilation zero in every
+  // output window, so RHS must be zero-masked to prevent 0.0 * inf/NaN.
+  // CHECK-NEXT: %[[CST2:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-NEXT: %[[IOTA:.*]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"y"}, {}, {}]>]>} : tensor<8x16x32xi32>
+  // CHECK-NEXT: %[[LIMIT:.*]] = stablehlo.constant dense<7> : tensor<i32>
+  // CHECK-NEXT: %[[BCAST_LIMIT:.*]] = stablehlo.broadcast_in_dim %[[LIMIT]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"y"}, {}, {}]>]>} : (tensor<i32>) -> tensor<8x16x32xi32>
+  // CHECK-NEXT: %[[MASK:.*]] = stablehlo.compare LT, %[[IOTA]], %[[BCAST_LIMIT]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"y"}, {}, {}]>]>} : (tensor<8x16x32xi32>, tensor<8x16x32xi32>) -> tensor<8x16x32xi1>
+  // CHECK-NEXT: %[[BCAST_ZERO:.*]] = stablehlo.broadcast_in_dim %[[CST2]], dims = [] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"y"}, {}, {}]>]>} : (tensor<f32>) -> tensor<8x16x32xf32>
+  // CHECK-NEXT: %[[RHS_MASKED:.*]] = stablehlo.select %[[MASK]], %[[RHS_ABS]], %[[BCAST_ZERO]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"y"}, {}, {}]>]>} : tensor<8x16x32xi1>, tensor<8x16x32xf32>
 
   // Verify convolution window strides and lhs dilation are updated:
   // stride = [7], lhs_dilate = [8].
-  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[LHS_ABS]], %[[RHS_ABS]])
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[LHS_ABS]], %[[RHS_MASKED]])
   // CHECK-SAME: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f]
   // CHECK-SAME{LITERAL}: window = {stride = [7], lhs_dilate = [8]}
   // CHECK-SAME: {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {}, {}]>]>}
