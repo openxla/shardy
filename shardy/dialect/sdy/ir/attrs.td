@@ -631,7 +631,10 @@ def Sdy_TensorSharding : AttrDef<Sdy_Dialect, "TensorSharding"> {
     `stablehlo.add` (as long as both lhs and rhs are unreduced) and all-reduced
     afterwards. The reduction type (`reduction_op`) defaults to `sum` (printed
     as `unreduced={...}`), and also supports `max` and `min` (printed as
-    `unreduced=max{...}` and `unreduced=min{...}`).
+    `unreduced=max{...}` and `unreduced=min{...}`). The unreduced_axes field is
+    for internal use by the partitioner only; frontends must not set it,
+    because it is populated during export to mark partial results of
+    reductions.
 
     **Constraints:**
     - Elements in `dim_shardings` must satisfy the constraints listed in

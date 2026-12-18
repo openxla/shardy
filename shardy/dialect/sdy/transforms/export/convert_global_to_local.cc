@@ -1433,6 +1433,9 @@ class ConstantOpPattern : public OpConversionPattern<sdy::ConstantOp> {
     if (sharding && !mesh) {
       return op.emitOpError("failed to resolve mesh for constant");
     }
+    if (sharding && !sharding.getUnreducedAxes().empty()) {
+      return op.emitOpError("constants cannot have unreduced axes");
+    }
 
     Value result;
     // Unsharded or splat constants.
@@ -1460,15 +1463,6 @@ class ConstantOpPattern : public OpConversionPattern<sdy::ConstantOp> {
       result =
           emitDynamicSliceForAxes(loc, globalConst, mesh, slicingAxesPerDim,
                                   localType, conversionState, rewriter);
-    }
-
-    if (sharding && !sharding.getUnreducedAxes().empty()) {
-      SDY_CHECK(sharding.getReductionOp() == ReductionOp::SUM)
-          << "Only SUM reduction is supported for constants with unreduced "
-             "axes.";
-      result = maskNonLeaderShardsToZero(loc, result, mesh,
-                                         sharding.getUnreducedAxes(),
-                                         conversionState, rewriter);
     }
 
     rewriter.replaceOp(op, result);
@@ -1892,99 +1886,6 @@ class ReduceScatterOpPattern : public OpConversionPattern<ReduceScatterOp> {
   ConversionState& conversionState;
   bool combineMultiDimensionReduceScatter;
   bool enableRGV3;
-};
-
-class ReplicatedToUnreducedOpPattern
-    : public OpConversionPattern<ReplicatedToUnreducedOp> {
- public:
-  ReplicatedToUnreducedOpPattern(TypeConverter& converter, MLIRContext* ctx,
-                                 ConversionState& state)
-      : OpConversionPattern<ReplicatedToUnreducedOp>(converter, ctx),
-        conversionState(state) {}
-
-  LogicalResult matchAndRewrite(
-      ReplicatedToUnreducedOp op, OpAdaptor adaptor,
-      ConversionPatternRewriter& rewriter) const override {
-    TensorShardingAttr outSharding = op.getOutSharding();
-    SDY_CHECK(outSharding.getReductionOp() == ReductionOp::SUM)
-        << "Only SUM reduction is supported for ReplicatedToUnreducedOp.";
-    auto* converter =
-        static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
-    MeshAttr mesh = outSharding.getMesh(converter->getSymbolTable());
-    if (!mesh) {
-      return op.emitOpError("failed to resolve mesh");
-    }
-
-    Value result =
-        maskNonLeaderShardsToZero(op.getLoc(), adaptor.getTensor(), mesh,
-                                  op.getAxes(), conversionState, rewriter);
-    rewriter.replaceOp(op, result);
-    conversionState.removeToConvertOp(op);
-    return success();
-  }
-
- private:
-  ConversionState& conversionState;
-};
-
-class ShardedToUnreducedOpPattern
-    : public OpConversionPattern<ShardedToUnreducedOp> {
- public:
-  ShardedToUnreducedOpPattern(TypeConverter& converter, MLIRContext* ctx,
-                              ConversionState& state)
-      : OpConversionPattern<ShardedToUnreducedOp>(converter, ctx),
-        conversionState(state) {}
-
-  LogicalResult matchAndRewrite(
-      ShardedToUnreducedOp op, OpAdaptor adaptor,
-      ConversionPatternRewriter& rewriter) const override {
-    Location loc = op.getLoc();
-    TensorShardingAttr outSharding = op.getOutSharding();
-    SDY_CHECK(outSharding.getReductionOp() == ReductionOp::SUM)
-        << "Only SUM reduction is supported for ShardedToUnreducedOp.";
-    auto* converter =
-        static_cast<const GlobalToLocalTypeConverter*>(getTypeConverter());
-    MeshAttr mesh = outSharding.getMesh(converter->getSymbolTable());
-    if (!mesh) {
-      return op.emitOpError("failed to resolve mesh");
-    }
-
-    Value localInput = adaptor.getTensor();
-    auto localInputType = cast<RankedTensorType>(localInput.getType());
-    auto localResultType = cast<RankedTensorType>(converter->convertType(op));
-    if (!localResultType.hasStaticShape()) {
-      return op.emitOpError("dynamic shape not supported");
-    }
-    Value zeroTensor = createZeroConstant(loc, localResultType, rewriter);
-
-    bool useI64 = requires64BitIndex(localResultType);
-    auto indexTy =
-        RankedTensorType::get({}, getIndexOrOffsetType(rewriter, useI64));
-    Value zeroOffset;
-    SmallVector<Value> startIndices;
-    startIndices.reserve(localResultType.getRank());
-    for (int64_t i = 0; i < localResultType.getRank(); ++i) {
-      ArrayRef<AxisRefAttr> axes = op.getAxes()[i].getValue();
-      if (axes.empty()) {
-        if (!zeroOffset) {
-          zeroOffset = createZeroConstant(loc, indexTy, rewriter);
-        }
-        startIndices.push_back(zeroOffset);
-        continue;
-      }
-      startIndices.push_back(
-          getDimensionOffset(loc, mesh, axes, localInputType.getDimSize(i),
-                             conversionState, rewriter, useI64));
-    }
-
-    rewriter.replaceOpWithNewOp<stablehlo::DynamicUpdateSliceOp>(
-        op, localResultType, zeroTensor, localInput, startIndices);
-    conversionState.removeToConvertOp(op);
-    return success();
-  }
-
- private:
-  ConversionState& conversionState;
 };
 
 class StablehloConcatenateOpPattern
@@ -5089,8 +4990,7 @@ struct ConvertGlobalToLocalPass
                  CollectivePermuteOpPattern, ConstantOpPattern,
                  FuncOpSignaturePattern, GenericOpPattern,
                  ManualComputationOpPattern, PartitioningOpInterfacePattern,
-                 ReplicatedToUnreducedOpPattern, ReshardOpPattern,
-                 ShardedToUnreducedOpPattern, StablehloConcatenateOpPattern,
+                 ReshardOpPattern, StablehloConcatenateOpPattern,
                  StablehloDynamicSliceOpPattern,
                  StablehloDynamicUpdateSliceOpPattern, StablehloIotaOpPattern,
                  StablehloPadOpPattern, StablehloReduceWindowOpPattern,

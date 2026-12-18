@@ -358,6 +358,33 @@ func.func @all_gather_slice_to_1_complex(%arg0: tensor<2xcomplex<f32>> {sdy.shar
 
 // -----
 
+sdy.mesh @mesh_non_iota = <["x"=2, "y"=2], device_ids=[3, 2, 1, 0]>
+
+// CHECK-LABEL: func @all_gather_slice_non_iota_mesh
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"x", "y"}]>}) -> tensor<2xf32>
+func.func @all_gather_slice_non_iota_mesh(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh_non_iota, [{"x", "y"}]>}) -> tensor<2xf32> {
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[LEADER:.*]] = stablehlo.constant dense<3> : tensor<ui32>
+  // CHECK-NEXT: %[[IS_LEADER:.*]] = stablehlo.compare EQ, %[[PID]], %[[LEADER]] : (tensor<ui32>, tensor<ui32>) -> tensor<i1>
+  // CHECK-NEXT: %[[ZERO:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<2xf32>
+  // CHECK-NEXT: %[[MASKED:.*]] = stablehlo.select %[[IS_LEADER]], %[[ARG0]], %[[ZERO]] : tensor<i1>, tensor<2xf32>
+  // CHECK-NEXT: %[[AR:.*]] = "stablehlo.all_reduce"(%[[MASKED]]) <{
+  // CHECK-SAME:   channel_handle = #stablehlo.channel_handle<handle = {{.*}}, type = 1>,
+  // CHECK-SAME:   replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @mesh_non_iota, axes = [#stablehlo.axis_ref<name = "x">, #stablehlo.axis_ref<name = "y">]>,
+  // CHECK-SAME:   use_global_device_ids
+  // CHECK-SAME: }> ({
+  // CHECK-NEXT: ^bb0(%[[LHS:.*]]: tensor<f32>, %[[RHS:.*]]: tensor<f32>):
+  // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[LHS]], %[[RHS]] : tensor<f32>
+  // CHECK-NEXT:   stablehlo.return %[[ADD]] : tensor<f32>
+  // CHECK-NEXT: }) : (tensor<2xf32>) -> tensor<2xf32>
+  // CHECK-NEXT: return %[[AR]] : tensor<2xf32>
+  %0 = sdy.all_gather [{"x", "y"}] %arg0 out_sharding=<@mesh_non_iota, [{}]> : tensor<8xf32>
+  %1 = stablehlo.slice %0 [0:2] : (tensor<8xf32>) -> tensor<2xf32>
+  return %1 : tensor<2xf32>
+}
+
+// -----
+
 sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
 
 func.func @mismatched_missing_in_sharding(%arg0: tensor<32x16xf32>)

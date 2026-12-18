@@ -35,26 +35,6 @@ func.func private @pad_collective_permute(
   return %0 : tensor<7x8xf32>
 }
 
-// CHECK-LABEL: func private @pad_sharded_to_unreduced
-func.func private @pad_sharded_to_unreduced(
-  %arg0: tensor<7x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})
-  -> (tensor<7x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}], unreduced={"y"}>}) {
-  // CHECK-NEXT: %[[S2U:.*]] = sdy.sharded_to_unreduced [{}, {"y"}] %arg0 out_sharding=<@mesh_4_2, [{"x"}, {}], unreduced={"y"}> : tensor<8x8xf32>
-  // CHECK-NEXT: return %[[S2U]] : tensor<8x8xf32>
-  %0 = sdy.sharded_to_unreduced [{}, {"y"}] %arg0 out_sharding=<@mesh_4_2, [{"x"}, {}], unreduced={"y"}> : tensor<7x8xf32>
-  return %0 : tensor<7x8xf32>
-}
-
-// CHECK-LABEL: func private @pad_replicated_to_unreduced
-func.func private @pad_replicated_to_unreduced(
-  %arg0: tensor<7x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>})
-  -> (tensor<7x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}], unreduced={"y"}>}) {
-  // CHECK-NEXT: %[[R2U:.*]] = sdy.replicated_to_unreduced {"y"} %arg0 out_sharding=<@mesh_4_2, [{"x"}, {}], unreduced={"y"}> : tensor<8x8xf32>
-  // CHECK-NEXT: return %[[R2U]] : tensor<8x8xf32>
-  %0 = sdy.replicated_to_unreduced {"y"} %arg0 out_sharding=<@mesh_4_2, [{"x"}, {}], unreduced={"y"}> : tensor<7x8xf32>
-  return %0 : tensor<7x8xf32>
-}
-
 // CHECK-LABEL: func private @pad_manual_computation_free_axis
 func.func private @pad_manual_computation_free_axis(
   %arg0: tensor<7x8xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {"y"}]>})

@@ -875,11 +875,8 @@ struct PerInstructionPartitioningPass
         }
         // TODO(b/545097355): fine tune the list of ops to skip.
         //
-        // We skip metadata/control ops and unreduced-related collective
-        // operations (sdy.replicated_to_unreduced, sdy.sharded_to_unreduced)
-        // because unreduced collectives are handled later in export.
-        if (isa<DataFlowEdgeOp, ManualComputationOp, MeshOp,
-                ReplicatedToUnreducedOp, ReturnOp, ShardedToUnreducedOp,
+        // We skip metadata and control ops.
+        if (isa<DataFlowEdgeOp, ManualComputationOp, MeshOp, ReturnOp,
                 ShardingConstraintOp, ShardingGroupOp>(&op)) {
           continue;
         }

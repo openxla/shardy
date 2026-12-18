@@ -572,8 +572,7 @@ class GenericOpPattern : public ConversionPattern {
     Dialect* dialect = op->getDialect();
     if ((dialect && dialect->getNamespace() != "stablehlo" &&
          !isa<func::CallOp, func::ReturnOp, ShardableDataFlowOpInterface,
-              sdy::ReturnOp, sdy::AllReduceOp, sdy::CollectivePermuteOp,
-              sdy::ShardedToUnreducedOp, sdy::ReplicatedToUnreducedOp>(op)) ||
+              sdy::ReturnOp, sdy::AllReduceOp, sdy::CollectivePermuteOp>(op)) ||
         hasCustomPadHandling(op)) {
       return failure();
     }
@@ -2218,8 +2217,7 @@ struct PadForDivisibilityPass
         }
         return llvm::all_of(returnOp.getOperands(), isLegalValue);
       }
-      if (isa<AllReduceOp, CollectivePermuteOp, ConstantOp,
-              ShardedToUnreducedOp, ReplicatedToUnreducedOp>(op)) {
+      if (isa<AllReduceOp, CollectivePermuteOp, ConstantOp>(op)) {
         return llvm::all_of(op->getOperands(), isLegalValue) &&
                llvm::all_of(op->getResults(), isLegalValue);
       }
