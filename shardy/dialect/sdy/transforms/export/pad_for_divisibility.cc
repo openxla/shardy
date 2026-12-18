@@ -42,6 +42,7 @@ limitations under the License.
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/IR/Value.h"
+#include "mlir/IR/Visitors.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
@@ -181,7 +182,8 @@ class PaddedTypeConverter : public TypeConverter {
       }
       if (auto shardableRegionOp =
               dyn_cast<ShardableDataFlowOpInterface>(parentOp)) {
-        return shardableRegionOp.getEdgeOwnerSharding(blockArg);
+        return shardableRegionOp.getEdgeOwnerSharding(
+            shardableRegionOp.getEdgeOwnerFromTarget(blockArg));
       }
       return nullptr;
     }
@@ -904,8 +906,8 @@ class StablehloReshapeOpPattern
       ConversionPatternRewriter& rewriter) const override {
     auto* converter =
         static_cast<const PaddedTypeConverter*>(getTypeConverter());
-    TensorShardingAttr inSharding = getSharding(op.getOperand());
-    TensorShardingAttr outSharding = getSharding(op.getResult());
+    TensorShardingAttr inSharding = converter->getSharding(op.getOperand());
+    TensorShardingAttr outSharding = converter->getSharding(op.getResult());
     MeshAttr mesh =
         inSharding ? inSharding.getMesh(converter->getSymbolTable()) : nullptr;
 
@@ -961,7 +963,7 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
       ConversionPatternRewriter& rewriter) const override {
     auto* converter =
         static_cast<const PaddedTypeConverter*>(getTypeConverter());
-    TensorShardingAttr sharding = getSharding(op.getResult());
+    TensorShardingAttr sharding = converter->getSharding(op.getResult());
     RankedTensorType resultType = op.getResult().getType();
     RankedTensorType paddedType = cast<RankedTensorType>(getDivisiblePaddedType(
         resultType, sharding, converter->getSymbolTable()));
@@ -976,7 +978,8 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
     ArrayRef<int64_t> limitIndices = op.getLimitIndices();
     SmallVector<int64_t> newLimits = llvm::to_vector(limitIndices);
 
-    TensorShardingAttr operandSharding = getSharding(adaptor.getOperand());
+    TensorShardingAttr operandSharding =
+        converter->getSharding(op.getOperand());
     MeshAttr mesh = sharding.getMesh(converter->getSymbolTable());
 
     bool preservesOperandPadding = true;
@@ -1038,8 +1041,9 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
     }
 
     Value result = op.getResult();
-    RankedTensorType paddedType = cast<RankedTensorType>(getDivisiblePaddedType(
-        result.getType(), getSharding(result), symbolTable));
+    TensorShardingAttr outSharding = converter->getSharding(result);
+    RankedTensorType paddedType = cast<RankedTensorType>(
+        getDivisiblePaddedType(result.getType(), outSharding, symbolTable));
 
     ArrayRef<int64_t> low = op.getEdgePaddingLow();
     ArrayRef<int64_t> high = op.getEdgePaddingHigh();
@@ -1102,7 +1106,7 @@ class StablehloPadOpPattern : public OpConversionPattern<stablehlo::PadOp> {
 
     // Copy sharding attribute to the new result.
     copyPaddedOpAttrs(op, newPadOp);
-    setSharding(newPadOp.getResult(), getSharding(result));
+    setSharding(newPadOp.getResult(), outSharding);
 
     if (paddingKind && !hasNegativeHighOnPaddedDim) {
       if (input.getType() == op.getOperand().getType() || needsInputMasking ||
@@ -1739,7 +1743,7 @@ class StablehloGatherOpPattern
     // offset dim is padded to the same size. For padded dims in
     // start_index_map, also widen narrow index types if needed, and clamp
     // start indices when the slice size is not increased.
-    TensorShardingAttr outSharding = getSharding(op.getResult());
+    TensorShardingAttr outSharding = converter->getSharding(op.getResult());
     auto paddedResultType = cast<RankedTensorType>(getDivisiblePaddedType(
         op.getType(), outSharding, converter->getSymbolTable()));
     ArrayRef<int64_t> offsetDims = op.getDimensionNumbers().getOffsetDims();
@@ -1922,7 +1926,7 @@ class DynamicSlicePattern : public OpConversionPattern<OpTy> {
       return failure();
     }
 
-    TensorShardingAttr outSharding = getSharding(op.getResult());
+    TensorShardingAttr outSharding = converter->getSharding(op.getResult());
     auto paddedResultType = cast<RankedTensorType>(getDivisiblePaddedType(
         origResultType, outSharding, converter->getSymbolTable()));
 
@@ -2080,7 +2084,7 @@ struct PadForDivisibilityPass
     moduleOp.walk([&](func::FuncOp funcOp) {
       typeConverter.populateArgShardings(funcOp);
     });
-    moduleOp.walk([&](Operation* op) {
+    moduleOp.walk<WalkOrder::PreOrder>([&](Operation* op) {
       if (auto dataFlowOp = dyn_cast<ShardableDataFlowOpInterface>(op)) {
         typeConverter.populateArgShardings(dataFlowOp);
       }

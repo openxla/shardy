@@ -199,3 +199,217 @@ func.func @while_with_all_gather(%arg0: tensor<7x8xf32>) -> tensor<7x8xf32> {
   // CHECK-NEXT: return %[[OUT_TRIM]] : tensor<7x8xf32>
   return %2 : tensor<7x8xf32>
 }
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+// Reshape consuming a stablehlo.while block argument must resolve its operand
+// sharding through PaddedTypeConverter.
+// CHECK-LABEL: func.func @while_reshape_block_arg(
+// CHECK-SAME:    %[[ARG0:.*]]: tensor<7x6xf32>) -> tensor<7x6xf32> {
+func.func @while_reshape_block_arg(%arg0: tensor<7x6xf32>) -> tensor<7x6xf32> {
+  // CHECK-NEXT: %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-NEXT: %[[PAD:.*]] = stablehlo.pad %[[ARG0]], %[[CST]], low = [0, 0], high = [1, 0], interior = [0, 0] : (tensor<7x6xf32>, tensor<f32>) -> tensor<8x6xf32>
+  // CHECK-NEXT: %[[SLICE:.*]] = sdy.all_slice [{"x"}, {}] %[[PAD]] out_sharding=<@mesh_4_2, [{"x"}, {}]> : tensor<8x6xf32>
+  %0 = sdy.all_slice [{"x"}, {}] %arg0 out_sharding=<@mesh_4_2, [{"x"}, {}]> : tensor<7x6xf32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[C1:.*]] = stablehlo.constant dense<1> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  // CHECK-NEXT: %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT: %[[WHILE:.*]]:2 = stablehlo.while(%[[ITER:.*]] = %[[SLICE]], %[[I:.*]] = %[[C0]]) : tensor<8x6xf32>, tensor<i32>
+  // CHECK-SAME:     attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+  // CHECK-NEXT: cond {
+  // CHECK-NEXT:   %[[COND:.*]] = stablehlo.compare LT, %[[I]], %[[C2]] : (tensor<i32>, tensor<i32>) -> tensor<i1>
+  // CHECK-NEXT:   stablehlo.return %[[COND]] : tensor<i1>
+  // CHECK-NEXT: } do {
+  // CHECK-NEXT:   %[[NEXT_I:.*]] = stablehlo.add %[[I]], %[[C1]] : tensor<i32>
+  // CHECK-NEXT:   %[[R1:.*]] = stablehlo.reshape %[[ITER]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}, {}]>]>} : (tensor<8x6xf32>) -> tensor<8x2x3xf32>
+  // CHECK-NEXT:   %[[R2:.*]] = stablehlo.reshape %[[R1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<8x2x3xf32>) -> tensor<8x6xf32>
+  // CHECK-NEXT:   stablehlo.return %[[R2]], %[[NEXT_I]] : tensor<8x6xf32>, tensor<i32>
+  // CHECK-NEXT: }
+  %1:2 = stablehlo.while(%iterArg = %0, %iterArg_1 = %c0) : tensor<7x6xf32>, tensor<i32>
+    attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+    cond {
+      %cond = stablehlo.compare LT, %iterArg_1, %c2 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %step = stablehlo.add %iterArg_1, %c1 : tensor<i32>
+      %r1 = stablehlo.reshape %iterArg {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}, {}]>]>} : (tensor<7x6xf32>) -> tensor<7x2x3xf32>
+      %r2 = stablehlo.reshape %r1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<7x2x3xf32>) -> tensor<7x6xf32>
+      stablehlo.return %r2, %step : tensor<7x6xf32>, tensor<i32>
+    }
+  // CHECK-NEXT: %[[GATHER:.*]] = sdy.all_gather [{"x"}, {}] %[[WHILE]]#0 out_sharding=<@mesh_4_2, [{}, {}]> : tensor<8x6xf32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[GATHER]] [0:7, 0:6] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {}]>]>} : (tensor<8x6xf32>) -> tensor<7x6xf32>
+  %2 = sdy.all_gather [{"x"}, {}] %1#0 out_sharding=<@mesh_4_2, [{}, {}]> : tensor<7x6xf32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<7x6xf32>
+  return %2 : tensor<7x6xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+// Nested stablehlo.while loops with sdy.sharding resolve inner block-argument
+// shardings through PaddedTypeConverter for inner reshapes.
+// CHECK-LABEL: func.func @nested_while_reshape_block_arg(
+// CHECK-SAME:    %[[ARG0:.*]]: tensor<7x6xf32>) -> tensor<7x6xf32> {
+func.func @nested_while_reshape_block_arg(%arg0: tensor<7x6xf32>) -> tensor<7x6xf32> {
+  // CHECK-NEXT: %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-NEXT: %[[PAD:.*]] = stablehlo.pad %[[ARG0]], %[[CST]], low = [0, 0], high = [1, 0], interior = [0, 0] : (tensor<7x6xf32>, tensor<f32>) -> tensor<8x6xf32>
+  // CHECK-NEXT: %[[SLICE:.*]] = sdy.all_slice [{"x"}, {}] %[[PAD]] out_sharding=<@mesh_4_2, [{"x"}, {}]> : tensor<8x6xf32>
+  %0 = sdy.all_slice [{"x"}, {}] %arg0 out_sharding=<@mesh_4_2, [{"x"}, {}]> : tensor<7x6xf32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[C1:.*]] = stablehlo.constant dense<1> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  // CHECK-NEXT: %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT: %[[OUTER_WHILE:.*]]:2 = stablehlo.while(%[[OUTER:.*]] = %[[SLICE]], %[[I:.*]] = %[[C0]]) : tensor<8x6xf32>, tensor<i32>
+  // CHECK-SAME:     attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+  // CHECK-NEXT: cond {
+  // CHECK-NEXT:   %[[OUTER_COND:.*]] = stablehlo.compare LT, %[[I]], %[[C2]] : (tensor<i32>, tensor<i32>) -> tensor<i1>
+  // CHECK-NEXT:   stablehlo.return %[[OUTER_COND]] : tensor<i1>
+  // CHECK-NEXT: } do {
+  // CHECK-NEXT:   %[[NEXT_I:.*]] = stablehlo.add %[[I]], %[[C1]] : tensor<i32>
+  // CHECK-NEXT:   %[[INNER_WHILE:.*]]:2 = stablehlo.while(%[[INNER:.*]] = %[[OUTER]], %[[J:.*]] = %[[C0]]) : tensor<8x6xf32>, tensor<i32>
+  // CHECK-SAME:       attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+  // CHECK-NEXT:   cond {
+  // CHECK-NEXT:     %[[INNER_COND:.*]] = stablehlo.compare LT, %[[J]], %[[C2]] : (tensor<i32>, tensor<i32>) -> tensor<i1>
+  // CHECK-NEXT:     stablehlo.return %[[INNER_COND]] : tensor<i1>
+  // CHECK-NEXT:   } do {
+  // CHECK-NEXT:     %[[NEXT_J:.*]] = stablehlo.add %[[J]], %[[C1]] : tensor<i32>
+  // CHECK-NEXT:     %[[R1:.*]] = stablehlo.reshape %[[INNER]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}, {}]>]>} : (tensor<8x6xf32>) -> tensor<8x2x3xf32>
+  // CHECK-NEXT:     %[[R2:.*]] = stablehlo.reshape %[[R1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<8x2x3xf32>) -> tensor<8x6xf32>
+  // CHECK-NEXT:     stablehlo.return %[[R2]], %[[NEXT_J]] : tensor<8x6xf32>, tensor<i32>
+  // CHECK-NEXT:   }
+  // CHECK-NEXT:   stablehlo.return %[[INNER_WHILE]]#0, %[[NEXT_I]] : tensor<8x6xf32>, tensor<i32>
+  // CHECK-NEXT: }
+  %1:2 = stablehlo.while(%outer = %0, %i = %c0) : tensor<7x6xf32>, tensor<i32>
+    attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+    cond {
+      %cond = stablehlo.compare LT, %i, %c2 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %next_i = stablehlo.add %i, %c1 : tensor<i32>
+      %inner_res:2 = stablehlo.while(%inner = %outer, %j = %c0) : tensor<7x6xf32>, tensor<i32>
+        attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+        cond {
+          %c = stablehlo.compare LT, %j, %c2 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+          stablehlo.return %c : tensor<i1>
+        } do {
+          %next_j = stablehlo.add %j, %c1 : tensor<i32>
+          %r1 = stablehlo.reshape %inner {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}, {}]>]>} : (tensor<7x6xf32>) -> tensor<7x2x3xf32>
+          %r2 = stablehlo.reshape %r1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<7x2x3xf32>) -> tensor<7x6xf32>
+          stablehlo.return %r2, %next_j : tensor<7x6xf32>, tensor<i32>
+        }
+      stablehlo.return %inner_res#0, %next_i : tensor<7x6xf32>, tensor<i32>
+    }
+  // CHECK-NEXT: %[[GATHER:.*]] = sdy.all_gather [{"x"}, {}] %[[OUTER_WHILE]]#0 out_sharding=<@mesh_4_2, [{}, {}]> : tensor<8x6xf32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[GATHER]] [0:7, 0:6] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{}, {}]>]>} : (tensor<8x6xf32>) -> tensor<7x6xf32>
+  %2 = sdy.all_gather [{"x"}, {}] %1#0 out_sharding=<@mesh_4_2, [{}, {}]> : tensor<7x6xf32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<7x6xf32>
+  return %2 : tensor<7x6xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+// Slice consuming a stablehlo.while block argument resolves its sharding
+// through PaddedTypeConverter and expands the padded limit dimension.
+// CHECK-LABEL: func.func private @while_slice_block_arg(
+// CHECK-SAME:    %[[ARG0:.*]]: tensor<8x5xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>},
+// CHECK-SAME:    %[[ARG1:.*]]: tensor<8x3xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>})
+// CHECK-SAME:    -> (tensor<8x3xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) {
+func.func private @while_slice_block_arg(
+    %arg0: tensor<7x5xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>},
+    %arg1: tensor<7x3xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>})
+    -> (tensor<7x3xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>}) {
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[C1:.*]] = stablehlo.constant dense<1> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  // CHECK-NEXT: %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT: %[[WHILE:.*]]:3 = stablehlo.while(%[[ITER:.*]] = %[[ARG0]], %[[ACC:.*]] = %[[ARG1]], %[[I:.*]] = %[[C0]]) : tensor<8x5xf32>, tensor<8x3xf32>, tensor<i32>
+  // CHECK-SAME:     attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+  // CHECK-NEXT: cond {
+  // CHECK-NEXT:   %[[COND:.*]] = stablehlo.compare LT, %[[I]], %[[C2]] : (tensor<i32>, tensor<i32>) -> tensor<i1>
+  // CHECK-NEXT:   stablehlo.return %[[COND]] : tensor<i1>
+  // CHECK-NEXT: } do {
+  // CHECK-NEXT:   %[[NEXT_I:.*]] = stablehlo.add %[[I]], %[[C1]] : tensor<i32>
+  // CHECK-NEXT:   %[[SLICE:.*]] = stablehlo.slice %[[ITER]] [0:8, 0:3] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<8x5xf32>) -> tensor<8x3xf32>
+  // CHECK-NEXT:   stablehlo.return %[[ITER]], %[[SLICE]], %[[NEXT_I]] : tensor<8x5xf32>, tensor<8x3xf32>, tensor<i32>
+  // CHECK-NEXT: }
+  %0:3 = stablehlo.while(%iter = %arg0, %acc = %arg1, %i = %c0) : tensor<7x5xf32>, tensor<7x3xf32>, tensor<i32>
+    attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, [{"x"}, {}]>, <@mesh_4_2, []>]>}
+    cond {
+      %cond = stablehlo.compare LT, %i, %c2 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %next_i = stablehlo.add %i, %c1 : tensor<i32>
+      %s = stablehlo.slice %iter [0:7, 0:3] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<7x5xf32>) -> tensor<7x3xf32>
+      stablehlo.return %iter, %s, %next_i : tensor<7x5xf32>, tensor<7x3xf32>, tensor<i32>
+    }
+  // CHECK-NEXT: return %[[WHILE]]#1 : tensor<8x3xf32>
+  return %0#1 : tensor<7x3xf32>
+}
+
+// -----
+
+sdy.mesh @mesh_4_2 = <["x"=4, "y"=2]>
+
+// When neither nested stablehlo.while carries sdy.sharding, PreOrder population
+// lets the inner loop inherit the outer block argument's sharding.
+// CHECK-LABEL: func.func private @nested_while_without_sharding(
+// CHECK-SAME:    %[[ARG0:.*]]: tensor<8x6xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>})
+// CHECK-SAME:    -> tensor<i32> {
+func.func private @nested_while_without_sharding(
+    %arg0: tensor<7x6xf32> {sdy.sharding = #sdy.sharding<@mesh_4_2, [{"x"}, {}]>})
+    -> tensor<i32> {
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[C1:.*]] = stablehlo.constant dense<1> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  // CHECK-NEXT: %[[C2:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  // CHECK-NEXT: %[[OUTER_WHILE:.*]]:2 = stablehlo.while(%[[OUTER:.*]] = %[[ARG0]], %[[I:.*]] = %[[C0]]) : tensor<8x6xf32>, tensor<i32>
+  // CHECK-NEXT: cond {
+  // CHECK-NEXT:   %[[OUTER_COND:.*]] = stablehlo.compare LT, %[[I]], %[[C2]] : (tensor<i32>, tensor<i32>) -> tensor<i1>
+  // CHECK-NEXT:   stablehlo.return %[[OUTER_COND]] : tensor<i1>
+  // CHECK-NEXT: } do {
+  // CHECK-NEXT:   %[[INNER_WHILE:.*]]:2 = stablehlo.while(%[[INNER:.*]] = %[[OUTER]], %[[J:.*]] = %[[C0]]) : tensor<8x6xf32>, tensor<i32>
+  // CHECK-NEXT:   cond {
+  // CHECK-NEXT:     %[[INNER_COND:.*]] = stablehlo.compare LT, %[[J]], %[[C2]] : (tensor<i32>, tensor<i32>) -> tensor<i1>
+  // CHECK-NEXT:     stablehlo.return %[[INNER_COND]] : tensor<i1>
+  // CHECK-NEXT:   } do {
+  // CHECK-NEXT:     %[[NEXT_J:.*]] = stablehlo.add %[[J]], %[[C1]] : tensor<i32>
+  // CHECK-NEXT:     %[[R1:.*]] = stablehlo.reshape %[[INNER]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}, {}]>]>} : (tensor<8x6xf32>) -> tensor<8x2x3xf32>
+  // CHECK-NEXT:     %[[R2:.*]] = stablehlo.reshape %[[R1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<8x2x3xf32>) -> tensor<8x6xf32>
+  // CHECK-NEXT:     stablehlo.return %[[R2]], %[[NEXT_J]] : tensor<8x6xf32>, tensor<i32>
+  // CHECK-NEXT:   }
+  // CHECK-NEXT:   stablehlo.return %[[OUTER]], %[[INNER_WHILE]]#1 : tensor<8x6xf32>, tensor<i32>
+  // CHECK-NEXT: }
+  %0:2 = stablehlo.while(%outer = %arg0, %i = %c0) : tensor<7x6xf32>, tensor<i32>
+    cond {
+      %cond = stablehlo.compare LT, %i, %c2 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %inner_res:2 = stablehlo.while(%inner = %outer, %j = %c0) : tensor<7x6xf32>, tensor<i32>
+        cond {
+          %c = stablehlo.compare LT, %j, %c2 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+          stablehlo.return %c : tensor<i1>
+        } do {
+          %next_j = stablehlo.add %j, %c1 : tensor<i32>
+          %r1 = stablehlo.reshape %inner {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}, {}]>]>} : (tensor<7x6xf32>) -> tensor<7x2x3xf32>
+          %r2 = stablehlo.reshape %r1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh_4_2, [{"x"}, {}]>]>} : (tensor<7x2x3xf32>) -> tensor<7x6xf32>
+          stablehlo.return %r2, %next_j : tensor<7x6xf32>, tensor<i32>
+        }
+      stablehlo.return %outer, %inner_res#1 : tensor<7x6xf32>, tensor<i32>
+    }
+  // CHECK-NEXT: return %[[OUTER_WHILE]]#1 : tensor<i32>
+  return %0#1 : tensor<i32>
+}
