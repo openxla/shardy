@@ -760,63 +760,6 @@ Interfaces: `CollectiveOpInterface`, `InferTypeOpInterface`, `SymbolUserOpInterf
 
 
 
-### `sdy.replicated_to_unreduced` (sdy::ReplicatedToUnreducedOp)
-
-_Move implicitly or explicitly replicated axes to unreduced axes._
-
-Syntax:
-
-```
-operation ::= `sdy.replicated_to_unreduced` $axes $tensor `out_sharding````=```$out_sharding attr-dict `:` type($result)
-```
-
-The `axes` should be implicitly or explicitly replicated in the operand.
-This operation makes them unreduced in the result. We have the following
-relationship:
-
-all-reduce(replicated-to-unreduced(x, axes), axes) = x
-
-Example:
-```mlir
-%1 = stablehlo.tanh(%0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"b"}, {}, {}], replicated={"c", "d"}, unreduced={"e"}>]>} : tensor<8x8x8xf32>
-%2 = sdy.replicated_to_unreduced {"a", "c", "f"} %1 out_sharding=<@mesh, [{"b"}, {}, {}], replicated={"d"}, unreduced={"a", "c", "e", "f"}> : tensor<8x8x8xf32>
-```
-
-**Constraints:**
-- Must satisfy the constraints listed in `CollectiveOpInterface`.
-- `axes` must satisfy the constraints listed in `AxisRefListAttr`.
-- `axes` must be sorted w.r.t. the mesh.
-- `axes` are not empty.
-- The input and output sharding must have the same dimension shardings.
-- `axes` must be implicitly or explicitly replicated in the operand sharding.
-- inUnreducedAxes + axes = outUnreducedAxes.
-
-Traits: `SameOperandsAndResultType`
-
-Interfaces: `InferTypeOpInterface`, `Sdy_CollectiveOpInterface`, `SymbolUserOpInterface`
-
-#### Attributes:
-
-<table>
-<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
-<tr><td><code>axes</code></td><td>::mlir::sdy::AxisRefListAttr</td><td>List of axis refs</td></tr>
-<tr><td><code>out_sharding</code></td><td>::mlir::sdy::TensorShardingAttr</td><td>Tensor sharding</td></tr>
-</table>
-
-#### Operands:
-
-| Operand | Description |
-| :-----: | ----------- |
-| `tensor` | shaped of any non-token type values |
-
-#### Results:
-
-| Result | Description |
-| :----: | ----------- |
-| `result` | shaped of any non-token type values |
-
-
-
 ### `sdy.reshard` (sdy::ReshardOp)
 
 _Reshards a tensor to a different sharding_
@@ -892,59 +835,6 @@ Effects: `MemoryEffects::Effect{}`
 | Operand | Description |
 | :-----: | ----------- |
 | `results` | variadic of any non-token type |
-
-
-
-### `sdy.sharded_to_unreduced` (sdy::ShardedToUnreducedOp)
-
-_Move some sharded axes of the operand to unreduced axes of the result._
-
-Syntax:
-
-```
-operation ::= `sdy.sharded_to_unreduced` $axes $tensor `out_sharding````=```$out_sharding attr-dict `:` type($result)
-```
-
-The `axes` should be used to shard the operand. This operation makes them
-unreduced in the result. We have the following relationship:
-
-all-gather(x, axes) = all-reduce(sharded-to-unreduced(x, axes), axes), where
-all-gather, sharded-to-unreduced, all-reduce are applied on the same axes.
-
-Example:
-```mlir
-%1 = stablehlo.tanh(%0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a", "b", "c"}, {}, {"d"}], unreduced={"e"}>]>} : tensor<8x8x8xf32>
-%2 = sdy.sharded_to_unreduced [{"b", "c"}, {}, {"d"}] %1 out_sharding=<@mesh, [{"a"}, {}, {}], unreduced={"b", "c", "d", "e"}> : tensor<8x8x8xf32>
-```
-
-**Constraints:**
-- Must satisfy the constraints listed in `CollectiveOpInterface`.
-- Elements in `axes` must satisfy the constraints listed in `AxisRefListAttr`.
-- Applying `axes` to the operand sharding gets `out_sharding`.
-
-Traits: `SameOperandsAndResultType`
-
-Interfaces: `InferTypeOpInterface`, `Sdy_CollectiveOpInterface`, `SymbolUserOpInterface`
-
-#### Attributes:
-
-<table>
-<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
-<tr><td><code>axes</code></td><td>::mlir::sdy::ListOfAxisRefListsAttr</td><td>List of axis ref lists</td></tr>
-<tr><td><code>out_sharding</code></td><td>::mlir::sdy::TensorShardingAttr</td><td>Tensor sharding</td></tr>
-</table>
-
-#### Operands:
-
-| Operand | Description |
-| :-----: | ----------- |
-| `tensor` | shaped of any non-token type values |
-
-#### Results:
-
-| Result | Description |
-| :----: | ----------- |
-| `result` | shaped of any non-token type values |
 
 
 
@@ -1577,7 +1467,10 @@ immediately, it can remain unreduced when passed to linear operations like
 `stablehlo.add` (as long as both lhs and rhs are unreduced) and all-reduced
 afterwards. The reduction type (`reduction_op`) defaults to `sum` (printed
 as `unreduced={...}`), and also supports `max` and `min` (printed as
-`unreduced=max{...}` and `unreduced=min{...}`).
+`unreduced=max{...}` and `unreduced=min{...}`). The unreduced_axes field is
+for internal use by the partitioner only; frontends must not set it,
+because it is populated during export to mark partial results of
+reductions.
 
 **Constraints:**
 - Elements in `dim_shardings` must satisfy the constraints listed in
