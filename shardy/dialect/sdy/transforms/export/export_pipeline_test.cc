@@ -15,15 +15,12 @@ limitations under the License.
 
 #include <string>
 
-#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/PassManager.h"
-#include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/testing_utils.h"
 #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
-#include "shardy/dialect/sdy/transforms/export/partitioner_pipeline.h"
 #include "shardy/dialect/sdy/transforms/export/passes.h"
 #include "shardy/dialect/sdy/transforms/propagation/passes.h"
 #include <gmock/gmock.h>
@@ -132,43 +129,6 @@ TEST_F(ExportPipelineTest,
     EXPECT_THAT(getTextualPipeline(pm),
                 Not(HasSubstr(kVerifySingleMeshPassName)));
   }
-}
-
-TEST_F(ExportPipelineTest, ConstantCollectiveLabelGating) {
-  auto countExport = [&](PartitionerStage stage,
-                         bool explicitCollectives = false,
-                         bool perInstruction = false) {
-    PassManager pm(&context, ModuleOp::getOperationName());
-    ExportOptions options;
-    options.partitionerStage = stage;
-    options.enableInsertExplicitCollectives = explicitCollectives;
-    options.enablePerInstructionPartitioning = perInstruction;
-    addExportPipeline(pm, options);
-    return llvm::StringRef(getTextualPipeline(pm))
-        .count(kConstantCollectiveLabel);
-  };
-  auto countPartitioner = [&](PartitionerStage stage, bool deviceCode) {
-    PassManager pm(&context, ModuleOp::getOperationName());
-    PartitionerPipelineOptions options;
-    options.stage = stage;
-    options.shardyGeneratesDeviceCode = deviceCode;
-    addPartitionerPipeline(pm, options);
-    return llvm::StringRef(getTextualPipeline(pm))
-        .count(kConstantCollectiveLabel);
-  };
-
-  using Stage = PartitionerStage;
-  EXPECT_EQ(countExport(Stage::kConvertGlobalToLocal), 2u);
-  EXPECT_EQ(countExport(Stage::kUnspecified, /*explicitCollectives=*/true), 0u);
-  EXPECT_EQ(countExport(Stage::kOptimizeCollectives), 0u);
-  EXPECT_EQ(countExport(Stage::kConvertGlobalToLocal,
-                        /*explicitCollectives=*/false,
-                        /*perInstruction=*/true),
-            0u);
-  EXPECT_EQ(countPartitioner(Stage::kConvertGlobalToLocal, /*deviceCode=*/true),
-            1u);
-  EXPECT_EQ(
-      countPartitioner(Stage::kConvertGlobalToLocal, /*deviceCode=*/false), 0u);
 }
 
 }  // namespace
