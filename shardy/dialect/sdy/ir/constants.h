@@ -80,7 +80,6 @@ inline constexpr int kStartAtZ = 'z' - 'i';  // 17
 inline const std::string kReshardLabel = "sdy-reshard";
 inline const std::string kCollectiveLabel = "sdy-collective";
 inline const std::string kIotaCollectiveLabel = "sdy-iota-collective";
-inline const std::string kConstantCollectiveLabel = "sdy-constant-collective";
 
 // Symbol name for the empty mesh.
 inline const std::string kEmptyMeshSymbol = "empty_mesh";

@@ -188,7 +188,6 @@ cc_test(
     srcs = ["export_pipeline_test.cc"],
     deps = [
         ":passes",
-        "//shardy/dialect/sdy/ir:dialect",
         "//shardy/dialect/sdy/ir:testing_utils",
         "//shardy/dialect/sdy/transforms/common:partitioner_stage",
         "//shardy/dialect/sdy/transforms/common:propagation_options",
