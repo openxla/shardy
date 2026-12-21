@@ -351,11 +351,11 @@ class BroadcastTest(absltest.TestCase):
   def test_jax_jit_can_execute(self):
     """Checks that jax.jit can execute the broadcast op."""
     t = np.zeros((10, 10), dtype=jnp.float32)
-    np.testing.assert_allclose(jax.jit(ops.broadcast)(t), t)
+    np.testing.assert_allclose(jax.jit(ops.broadcast)(t), t)  # pyrefly: ignore[bad-argument-type]
 
   def test_vmap(self):
     result = jax.jit(jax.vmap(ops.broadcast, in_axes=0))(
-        np.zeros((3, 5, 7), dtype=jnp.float32)
+        np.zeros((3, 5, 7), dtype=jnp.float32)  # pyrefly: ignore[bad-argument-type]
     )
     self.assertEqual(result.shape, (3, 5, 7))
 
