@@ -190,8 +190,8 @@ struct ExportPipelineOptions
   Option<std::string> paramTransferPattern{
       *this, "param-transfer-pattern",
       llvm::cl::desc(
-          "Regex pattern to match against the location info of transferred "
-          "tensors."),
+          "Substring pattern to match against the location info of "
+          "transferred tensors."),
       llvm::cl::init("params['transformer")};
 };
 

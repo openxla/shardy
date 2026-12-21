@@ -18,12 +18,17 @@ limitations under the License.
 
 include "mlir/IR/OpBase.td"
 
-// Introduce the MPMD dialect to ODS framework.
-// The MPMD dialect allows partitioning a single MLIR program into multiple
-// fragments, each represents a sub-computation of an SPMD program on a mesh
-// within an MPMD topology of meshes.
 def Mpmd_Dialect : Dialect {
   let name = "mpmd";
+  let summary = "The Shardy MPMD (Multiple Program, Multiple Data) dialect.";
+  let description = [{
+    The MPMD dialect represents and transforms computations partitioned across
+    multiple SPMD device meshes within an MPMD topology (`#mpmd.topology`). It
+    provides mesh-bound tensor types (`!mpmd.mesh_tensor`), named computations
+    and tensors for user mesh assignment, mesh-local `mpmd.fragment` and
+    `mpmd.fragment_call` operations, and explicit `mpmd.transfer` operations for
+    inter-mesh and memory-space transfers.
+  }];
   let cppNamespace = "::mlir::mpmd";
 
   let dependentDialects = [

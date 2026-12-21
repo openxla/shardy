@@ -2,6 +2,15 @@
 
 # 'mpmd' Dialect
 
+_The Shardy MPMD (Multiple Program, Multiple Data) dialect._
+
+The MPMD dialect represents and transforms computations partitioned across
+multiple SPMD device meshes within an MPMD topology (`#mpmd.topology`). It
+provides mesh-bound tensor types (`!mpmd.mesh_tensor`), named computations
+and tensors for user mesh assignment, mesh-local `mpmd.fragment` and
+`mpmd.fragment_call` operations, and explicit `mpmd.transfer` operations for
+inter-mesh and memory-space transfers.
+
 [TOC]
 
 ## Operations
@@ -16,17 +25,18 @@ Syntax:
 operation ::= `mpmd.assign` attr-dict $tensor `:` functional-type(operands, results)
 ```
 
-Assigns a local tensor to a mesh as fully replicated within that mesh.
+Assigns an unassigned (regular) tensor to a mesh as fully replicated within
+that mesh.
 
-This is a temporary op that is introduced when lowering jax ops, to move
-from local types to mesh types. These ops will be eliminated during import,
-when the inputs and results of the func op become mesh tensors.
+This is a temporary op introduced during lowering to move from unassigned
+tensor types to mesh tensor types. These ops are eliminated during import
+once the inputs and results of the function become mesh tensors.
 
 The mesh name of the result type should correspond to a mesh in the
 topology, and its global type should be identical to the operand type.
 
-The origin of the assign op is the origin of mesh, e.g. named_computation,
-mesh inference, etc.
+The optional `origin` attribute records where the mesh assignment came from
+(e.g., `named_computation`, mesh inference, etc.).
 
 Traits: `AlwaysSpeculatableImplTrait`, `HasParent<::mlir::func::FuncOp, ForOp>`
 
@@ -145,6 +155,16 @@ must be the same -- e.g. all tensor types or all MPMD mesh types etc. This
 allows us to use the op at various levels, sharing implementation and
 transformations.
 
+Example:
+
+```mlir
+%0 = mpmd.for (%arg0) {iterations = 3 : ui32, unroll_factor = 3 : ui32}
+    (%arg1: tensor<10xui32>, %index: tensor<ui32>) {
+  %1 = stablehlo.add %arg1, %arg1 : tensor<10xui32>
+  mpmd.return %1 : tensor<10xui32>
+} : tensor<10xui32>
+```
+
 Traits: `HLO_PairwiseSameOperandAndResultType`, `RecursiveMemoryEffects`, `RecursivelySpeculatableImplTrait`, `SingleBlockImplicitTerminator<ReturnOp>`, `SingleBlock`
 
 Interfaces: `ConditionallySpeculatable`, `LoopLikeOpInterface`, `OpAsmOpInterface`, `ShardableDataFlowOpInterface`
@@ -179,21 +199,31 @@ Assigns a computation, i.e. a block of operations, to a specific mesh in an
 MPMD topology, that is intended to be executed as an individual SPMD program
 fragment.
 
-The fragment takes and returns only mesh tensors that are assigned to the
-same mesh as the fragment.
+The fragment takes and returns mesh tensors assigned to the same mesh as the
+fragment.
 
 The mesh name of the fragment should correspond to a mesh in the topology.
 
-The fragment includes a list of origins, i.e., metadata with information re
-the original named_computations that formed this fragment, and a staged_id
-defined _iff_ it is a user defined fragment, i.e., it has a non-empty list
-of origins. The optional in_shardings specifies the sharding of the
-block arguments of a fragment, which correspond to the operands.
-The optional out_shardings specifies the shardings of the results.
+The fragment includes a list of origins (metadata regarding the original
+`named_computation` ops that formed this fragment) and an optional
+`stage_id` (printed as `stage=...`), which may only be set on user-defined
+fragments (fragments with a non-empty list of origins). The optional
+`in_shardings` attribute specifies the shardings of the block arguments,
+which correspond to the operands; the optional `out_shardings` attribute
+specifies the shardings of the results.
 
 The fragment's region shouldn't have any free variables, and the type of
-each block arguments and returned values in the region is the global tensor
+each block argument and returned value in the region is the global tensor
 type of the corresponding mesh tensor.
+
+Example:
+
+```mlir
+%0 = mpmd.fragment<mesh="mesh1", origin=["f1"], stage=0> (%arg0) (%arg1: tensor<12x16xf32>) {
+  mpmd.return %arg1 : tensor<12x16xf32>
+} : (!mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>>)
+  -> (!mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>>)
+```
 
 Traits: `HasParent<::mlir::func::FuncOp, ForOp>`, `IsolatedFromAbove`, `RecursiveMemoryEffects`, `RecursivelySpeculatableImplTrait`, `SingleBlockImplicitTerminator<ReturnOp>`, `SingleBlock`
 
@@ -238,7 +268,7 @@ the enclosing function, and that mesh shape should match that of the callee.
 The origin specifies the user named computations that contributed to this
 fragment call e.g. through merging.
 
-The function input and result types of the callee must be the local tensor
+The function input and result types of the callee must be the global tensor
 types of the corresponding mesh tensors of this op's operands and results
 respectively.
 
@@ -246,7 +276,8 @@ Example:
 
 ```mlir
 %2 = mpmd.fragment_call<mesh="m1", origin=[]> @my_fragment(%0, %1) :
-  (mesh_tensor<...>, mesh_tensor<...>) -> mesh_tensor<...>
+  (!mpmd.mesh_tensor<"m1", tensor<4x8xf32>>, !mpmd.mesh_tensor<"m1", tensor<4x8xf32>>)
+  -> !mpmd.mesh_tensor<"m1", tensor<4x8xf32>>
 ```
 
 Traits: `HasParent<::mlir::func::FuncOp>`, `MemRefsNormalizable`
@@ -288,8 +319,17 @@ The transpose count (default=0) denotes whether the named computation has
 been produced by a certain number of JAX AD transpose transformations.
 
 The op's region shouldn't have any free variables, and the type of
-each block arguments and returned values in the region must be the same as
+each block argument and returned value in the region must be the same as
 the type of the inputs and the return type of the op.
+
+Example:
+
+```mlir
+%0 = mpmd.named_computation<"stage1"> (%arg0) (%arg1: tensor<4x8xf32>) {
+  %1 = stablehlo.add %arg1, %arg1 : tensor<4x8xf32>
+  mpmd.return %1 : tensor<4x8xf32>
+} : (tensor<4x8xf32>) -> tensor<4x8xf32>
+```
 
 Traits: `IsolatedFromAbove`, `RecursiveMemoryEffects`, `RecursivelySpeculatableImplTrait`, `SingleBlockImplicitTerminator<ReturnOp>`, `SingleBlock`
 
@@ -326,12 +366,14 @@ Syntax:
 operation ::= `mpmd.named_tensor` $tensor `name````=```$name attr-dict `:` type($result)
 ```
 
-An identity op that associates the result of the tensor with a given name.
-This NamedTensor can be used to assign a mesh to the tensor in MPMD.
+An identity op that associates a tensor with a given name so it can be
+explicitly assigned to a mesh in MPMD.
 
-NOTE: this is different than TagOp in that TagOp is used for naming a tensor
-and can be used to partition that tensor. NamedTensorOp is for MPMD programs
-for tensors that may be explicitly assigned to meshes.
+Example:
+
+```mlir
+%0 = mpmd.named_tensor %arg0 name="my_tensor" : tensor<4x8xf32>
+```
 
 Traits: `AlwaysSpeculatableImplTrait`, `SameOperandsAndResultType`
 
@@ -402,16 +444,18 @@ Effects: `MemoryEffects::Effect{}`
 
 ### `mpmd.return` (mpmd::ReturnOp)
 
-_The `mpmd.return` operation terminates the regions attached to mpmd
-    region-based ops. It is variadic: it takes as arguments a list of values
-    whose types can be any (but of the same kind, e.g. `AnyTensor`) and
-    therefore can be reused at various levels of the MPMD IR stack._
+_Terminates regions attached to MPMD region-based ops._
 
 Syntax:
 
 ```
 operation ::= `mpmd.return` attr-dict $results (`:` type($results)^)?
 ```
+
+The `mpmd.return` operation terminates the regions attached to MPMD
+region-based ops (`mpmd.named_computation`, `mpmd.fragment`, and
+`mpmd.for`). It is variadic and accepts values of any type so it can be
+reused across different levels of the MPMD IR stack.
 
 Traits: `AlwaysSpeculatableImplTrait`, `Terminator`
 
@@ -437,7 +481,9 @@ Syntax:
 operation ::= `mpmd.transfer` attr-dict $tensor `:` functional-type(operands, results)
 ```
 
-Transfers a distributed tensor from one mesh to another.
+Transfers a distributed tensor across meshes (inter-mesh transfer) or
+within the same mesh (intra-mesh transfer) to change its `memory_kind`
+(such as between `"device"` and `"pinned_host"`) or its SPMD sharding.
 
 The mesh names of the operand and result types should correspond to meshes
 in the topology, and their global types should be identical.
@@ -472,14 +518,18 @@ Syntax:
 operation ::= `mpmd.unassign` attr-dict $tensor `:` functional-type(operands, results)
 ```
 
-Unassigns a fully replicated tensor from a mesh.
+Unassigns a fully replicated tensor from a mesh back to an unassigned
+(regular) tensor.
 
-This is a temporary op that is introduced when lowering jax ops, to move
-from local types to mesh types. These ops will be eliminated during import,
-when the inputs and results of the func op become mesh tensors.
+This is a temporary op introduced during lowering to move from mesh tensor
+types to unassigned tensor types. These ops are eliminated during import
+once the inputs and results of the function become mesh tensors.
 
 The mesh name of the operand type should correspond to a mesh in the
 topology, and its global type should be identical to the result type.
+
+The optional `origin` attribute records the source origin of the mesh
+assignment.
 
 Traits: `AlwaysSpeculatableImplTrait`, `HasParent<::mlir::func::FuncOp, ForOp>`, `InferTensorType`
 
@@ -541,6 +591,9 @@ Syntax:
   ::llvm::ArrayRef<MeshWithOriginsAttr>   # value
 >
 ```
+
+An ordered list of `#mpmd.mesh_with_origins` attributes used during mesh
+inference to track candidate meshes and their origins.
 
 #### Parameters:
 
@@ -644,8 +697,8 @@ Syntax:
 
 | Parameter | C++ type | Description |
 | :-------: | :-------: | ----------- |
-| userName | `::mlir::StringAttr` |  |
-| transposeCount | `int64_t` |  |
+| userName | `::mlir::StringAttr` | user-provided computation name |
+| transposeCount | `int64_t` | AD transpose count (0 for forward, >0 for transposed/backward) |
 
 ## Types
 
@@ -653,11 +706,20 @@ Syntax:
 
 _Mesh tensor type_
 
-Assigns a RankedTensorType to a specific SPMD mesh in the program's
+Assigns a `RankedTensorType` to a specific SPMD mesh in the program's
 MPMD topology of meshes.
-The type holds an optional sharding that specifies how the tensor is
-sharded w.r.t to the SPMD mesh.
-If the sharding is not present the tensor is fully replicated.
+
+The type holds an optional `sharding` (`#sdy.sharding`) specifying how the
+tensor is sharded with respect to that SPMD mesh (if omitted, the tensor is
+fully replicated), and an optional `memory_kind` string (such as `"device"`
+or `"pinned_host"`) specifying where the tensor resides.
+
+Example:
+
+```mlir
+!mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>>
+!mpmd.mesh_tensor<"mesh1", tensor<12x16xf32>, sharding=<@mesh, [{?}, {"y"}]>, memory_kind="pinned_host">
+```
 
 #### Parameters:
 
@@ -665,8 +727,8 @@ If the sharding is not present the tensor is fully replicated.
 | :-------: | :-------: | ----------- |
 | mesh_name | `::llvm::StringRef` | mesh name |
 | ranked_tensor_type | `::mlir::RankedTensorType` | ranked tensor type |
-| sharding | `::mlir::sdy::TensorShardingAttr` |  |
-| memory_kind | `::mlir::StringAttr` |  |
+| sharding | `::mlir::sdy::TensorShardingAttr` | optional SPMD sharding on the mesh |
+| memory_kind | `::mlir::StringAttr` | optional memory kind (e.g. "device", "pinned_host") |
 
 ## Enums
 

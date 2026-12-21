@@ -85,7 +85,7 @@ fragment (%t) (%arg) {
 }
 ```
 
-Note: this pass doesn't cleanup any unused code.
+Note: this pass doesn't clean up any unused code.
 
 This can be beneficial for runtime performance: it enables potential
 optimizations by putting the constant together with its users and it avoids
@@ -97,7 +97,7 @@ reduce the space needed for parameters of the computation.
 _Erases any mpmd callee block argument that isn't used by an (hlo) computation._
 
 Erases unused block arguments from functions called by mpmd.calls. We
-consider a block argument to be unused if it has no used or is used only by
+consider a block argument to be unused if it has no uses or is used only by
 the function's terminator, i.e., if it is not used by any hlo computation.
 
 ### `-mpmd-fragment-dce`
@@ -162,8 +162,8 @@ _Merges sets of transfers that share the same producer and consumer fragments._
 
 Merges sets of transfers of the same payload type which
 share the same producer and consumer fragments. The payload values of these
-transfers have less elements than a given threshold, are not sharded and do
-not live in pinned_host.
+transfers have at most a threshold number of elements (currently 1), are not
+sharded, and do not live in `pinned_host`.
 
 Merging a set of transfers means: concatenating the transferred values at
 producer site and splitting them at consumer site.
@@ -213,7 +213,7 @@ E.g. in symbols:
   x0_1 = x0
   x1_1 = x1
 
-i.e. we then we break the cycle by using the existing values, removing the
+i.e. we break the cycle by using the existing values, removing the
 unnecessary transfers.
 
 Note that this could increase memory overhead, since transferring the data
@@ -230,7 +230,7 @@ everything is canonicalized, and also it's more expensive to apply.
 _Merges fragments based on user-defined rules._
 
 Merges fragments based on a specified list of rules, each specifying a list
-of source fragment to merge (by their fragment info) and the target info to
+of source fragments to merge (by their fragment info) and the target info to
 label the merged fragment.
 
 #### Options
@@ -243,6 +243,11 @@ label the merged fragment.
 ### `-mpmd-scheduling-units-verifier`
 
 _Verifies if the program contains the required scheduling units._
+
+Checks that each schedulable mesh in a microbatched function has the
+expected number of forward and backward scheduling units matching the
+microbatch count. Emits warnings on mismatch without failing the pass, and
+skips functions that are not microbatched.
 
 ### `-mpmd-sink-negligible-ops-into-call-op`
 
@@ -260,7 +265,7 @@ computation is most likely negligible as it takes no operands.
 
 ### `-mpmd-split-and-prioritize-transfer-independent-computations`
 
-_Splits backward fragments based on transferred results._
+_Splits fragments to pull out transfer-independent computations._
 
 Splits a fragment into two fragments, so that we can start computation
 early. I.e. we split the fragment into two fragments A -> B, where A does
@@ -321,6 +326,9 @@ Similarly, if a function returns a block argument, this pass creates an
 identity fragment for that block argument, guaranteeing that values are
 passed by value to the function, not by reference.
 
+When `-use-transfer-instead-of-fragment` is true, this pass inserts
+intra-mesh `mpmd.transfer` ops instead of identity `mpmd.fragment` ops.
+
 #### Options
 
 ```
@@ -349,9 +357,11 @@ fragments in terms of assignment and counters.
 Two fragments are equivalent in terms of assignment and counters _iff_
 a. they are assigned to the same mesh,
 b. they are assigned to the same stage,
-c. they have the same transpose count, and
+c. they have the same transpose count,
 d. either both have the same call counter or one of them doesn't have a call
-counter defined (i.e., an undefined call counter matches any call counter).
+counter defined (i.e., an undefined call counter matches any call counter),
+e. they have the same split fragment type, and
+f. they have the same remat flag.
 
 This is needed to guarantee to the user that any computation assigned to the
 same stage is executed contiguously.

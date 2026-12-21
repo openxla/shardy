@@ -17,13 +17,14 @@ And it should be enough to express many state-of-the-art pipeline schedules.
 For each fragment `f1` that must be scheduled before `f2`, the scheduler
 pass creates a control-dependency from `f1` to `f2`. Then, it applies a
 topological sort on the module to guarantee that all dependencies are
-respected (and the program is in a valid SSA form). Finally, the pass
-removes from the graph any control-dependency introduced.
+respected (and the program is in a valid SSA form). Finally, unless
+`remove-control-dependencies=false`, the pass removes from the graph any
+control-dependency introduced.
 
 #### Options
 
 ```
--must-happen-before          : A comparator that determines whether a fragment must be scheduled before another. Can be parsed from a built-in `PipelineSchedule` as follows: `builtin:<schedule-as-string>`.
+-must-happen-before          : A comparator that determines whether a fragment must be scheduled before another. Can be parsed from a built-in `PipelineSchedule` name (case-insensitive), where the value is one of: `none`, `1F1B`, `GPipe`, `Circular`, `CircularWithReversedBackward`, `GPipeBut1F1BForLastMesh`, `ZeroBubbleH1`, `ZeroBubbleH2ZeroTxLatency`, `ZeroBubbleH2HalfTxLatency`, `ZeroBubbleH2FullTxLatency`, or `ParallelPipelinesWithWrapAround`.
 -remove-control-dependencies : Whether to remove control dependencies at the end of the pass.
 ```
 
@@ -32,12 +33,12 @@ removes from the graph any control-dependency introduced.
 _Rematerializes fragments._
 
 Finds pairs of fragments (forward+backward) that need to be rematerialized
-and clones every forward fragment before its backward user, replace all
+and clones every forward fragment before its backward user, replacing all
 backward uses of values produced by the forward fragment with the cloned
 counterparts. This can be used for activation rematerialization in pipeline
 parallelism.
 
-When `merge_remat_fragments` is true, then we merge the remat fragments into
+When `merge-remat-fragments` is true, then we merge the remat fragments into
 their consumer fragments.
 
 #### Options

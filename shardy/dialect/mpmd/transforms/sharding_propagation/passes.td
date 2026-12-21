@@ -20,14 +20,16 @@ def ConvertSdyShardingsToMpmdTypesPass :
              "DistributedFunctionPass"> {
   let summary = "Moves shardings from op attrs to `!mpmd.mesh_tensor` types.";
   let description = [{
-    Moves shardings from the attributes of MPMD ops (e.g. fragments, transfer)
-    to the `MeshTensorType` of their results. Assuming we apply SDY propagation
-    before this pass, the SPMD shardings are attached to the op's attributes.
-    This pass moves the sharding to `MeshTensorType`s since later passes require
-    the type to contain a sharding.
+    Moves shardings from the attributes of MPMD ops (such as `mpmd.fragment`,
+    `mpmd.transfer`, and `mpmd.for`) and `func.func` arguments/results onto the
+    corresponding `MeshTensorType`s. Assuming SDY propagation ran before this
+    pass, the SPMD shardings are stored on op/function attributes; this pass
+    moves them onto `MeshTensorType`s as required by later passes.
 
-    This pass also removes any sharding from ops that don't have a
-    `MeshTensorType`, i.e., ops inside `mpmd.fragment` ops.
+    This pass also removes `sdy.sharding` attributes from ops inside
+    `mpmd.fragment` bodies that do not have a `MeshTensorType`, except for
+    `stablehlo.send` and `stablehlo.recv` ops whose `sdy.sharding` attributes
+    are preserved.
   }];
 
   let dependentDialects = ["mlir::mpmd::MpmdDialect"];
@@ -52,9 +54,9 @@ def PopulateUnreducedOutShardingPass :
   let description = [{
     Iterates through each fragment, looks at its return values, checks if that
     value has an unreduced axis sharding constraint, and if so, amends the
-    fragment `out_sharding` attribute to have the unreduced sharding.
+    fragment `out_shardings` attribute to have the unreduced sharding.
 
-    If the `out_sharding` attribute doesn't exist, it is added with default
+    If the `out_shardings` attribute doesn't exist, it is added with default
     replicated shardings (with the exception of the unreduced axes).
 
     This is needed because the SDY propagation pipeline does not populate the
@@ -72,7 +74,7 @@ def EnforceUserShardingsPass :
   let description = [{
     Enforces the input and output shardings of fragments that take function
     arguments or produce function results respectively, to be the ones specified
-    by the user, i.e., the input and outputs shardings of the function.
+    by the user, i.e., the input and output shardings of the function.
 
     After this pass, fragment and transfer users of function arguments and
     producers of function results should have the same shardings as the ones
@@ -116,7 +118,7 @@ def ExtractReshardsFromInterMeshTransfersPass :
 
 def SimplifyProgramPass :
     Pass<"mpmd-simplify-program", "func::FuncOp"> {
-  let summary = "Removes redundant arg/results from fragments.";
+  let summary = "Removes redundant args/results from fragments and loops.";
   let description = [{
     Simplifies a fragment or loop, its operands and results, and their
     corresponding block arguments and return values.
