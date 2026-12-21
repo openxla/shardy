@@ -766,6 +766,41 @@ class CollectiveOfIotaPattern : public OpRewritePattern<CollectiveOpTy> {
   }
 };
 
+bool hasUnreducedAxes(TensorShardingAttr sharding) {
+  return sharding && !sharding.getUnreducedAxes().empty();
+}
+
+// Folds a collective op into a single-use sdy.constant in the same region by
+// updating the constant sharding, when neither sharding has unreduced axes.
+template <typename CollectiveOpTy>
+class CollectiveOfConstantPattern : public OpRewritePattern<CollectiveOpTy> {
+ public:
+  using OpRewritePattern<CollectiveOpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(CollectiveOpTy collectiveOp,
+                                PatternRewriter& rewriter) const override {
+    auto constOp =
+        collectiveOp.getTensor().template getDefiningOp<ConstantOp>();
+    if (!constOp || !constOp->hasOneUse()) {
+      return failure();
+    }
+    if (constOp->getParentRegion() != collectiveOp->getParentRegion()) {
+      return failure();
+    }
+
+    TensorShardingAttr outSharding = collectiveOp.getOutSharding();
+    TensorShardingAttr inSharding = getSharding(constOp.getResult());
+    if (hasUnreducedAxes(outSharding) || hasUnreducedAxes(inSharding)) {
+      return failure();
+    }
+
+    rewriter.modifyOpInPlace(
+        constOp, [&]() { setSharding(constOp.getResult(), outSharding); });
+    rewriter.replaceOp(collectiveOp, constOp.getResult());
+    return success();
+  }
+};
+
 }  // namespace
 
 void ManualComputationOp::getCanonicalizationPatterns(
@@ -787,6 +822,8 @@ void AllGatherOp::getCanonicalizationPatterns(RewritePatternSet& results,
       StringRef(kCollectiveLabel), context);
   results.addWithLabel<CollectiveOfIotaPattern<AllGatherOp>>(
       StringRef(kIotaCollectiveLabel), context);
+  results.addWithLabel<CollectiveOfConstantPattern<AllGatherOp>>(
+      StringRef(kConstantCollectiveLabel), context);
 }
 
 void AllSliceOp::getCanonicalizationPatterns(RewritePatternSet& results,
@@ -795,6 +832,8 @@ void AllSliceOp::getCanonicalizationPatterns(RewritePatternSet& results,
       StringRef(kCollectiveLabel), context);
   results.addWithLabel<CollectiveOfIotaPattern<AllSliceOp>>(
       StringRef(kIotaCollectiveLabel), context);
+  results.addWithLabel<CollectiveOfConstantPattern<AllSliceOp>>(
+      StringRef(kConstantCollectiveLabel), context);
 }
 
 void AllReduceOp::getCanonicalizationPatterns(RewritePatternSet& results,
@@ -809,6 +848,8 @@ void AllToAllOp::getCanonicalizationPatterns(RewritePatternSet& results,
       StringRef(kCollectiveLabel), context);
   results.addWithLabel<CollectiveOfIotaPattern<AllToAllOp>>(
       StringRef(kIotaCollectiveLabel), context);
+  results.addWithLabel<CollectiveOfConstantPattern<AllToAllOp>>(
+      StringRef(kConstantCollectiveLabel), context);
 }
 
 void CollectivePermuteOp::getCanonicalizationPatterns(
@@ -817,6 +858,8 @@ void CollectivePermuteOp::getCanonicalizationPatterns(
       StringRef(kCollectiveLabel), context);
   results.addWithLabel<CollectiveOfIotaPattern<CollectivePermuteOp>>(
       StringRef(kIotaCollectiveLabel), context);
+  results.addWithLabel<CollectiveOfConstantPattern<CollectivePermuteOp>>(
+      StringRef(kConstantCollectiveLabel), context);
 }
 
 void ReduceScatterOp::getCanonicalizationPatterns(RewritePatternSet& results,
