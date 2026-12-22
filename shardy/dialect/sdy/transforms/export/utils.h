@@ -344,9 +344,11 @@ Value padHighSideToType(Location loc, Value operand, Type targetType,
 // reduction type (SUM, MAX, MIN).
 std::optional<ReductionOp> getReductionType(Region& region);
 
-// Returns the reduction type for an operation, or std::nullopt if not
-// supported. Defaults to SUM for ops without a region (e.g., Dot, Convolution,
-// Gather).
+// Returns the reduction type for an operation, or std::nullopt if its region
+// (for Reduce or Scatter) is unsupported or reduction lowering is deferred to
+// ConvertGlobalToLocal (for zeroless float Gather ops, or unsigned or zeroless
+// float Dot, DotGeneral, and Convolution ops). Defaults to SUM for other ops
+// without a region.
 std::optional<ReductionOp> getReductionType(Operation* op);
 
 // Returns the identity attribute for the given element type and reduction op

@@ -291,10 +291,13 @@ LogicalResult verifyMatchingDimAxes(Operation* op, int64_t dim,
 
 Operation* createLocalGenericOp(Operation* op, ValueRange operands,
                                 const GlobalToLocalTypeConverter* typeConverter,
-                                ConversionPatternRewriter& rewriter) {
+                                ConversionPatternRewriter& rewriter,
+                                TypeRange resultTypes = {}) {
   OperationState state(op->getLoc(), op->getName());
   state.addOperands(operands);
-  state.addTypes(typeConverter->convertResultTypes(op->getResults()));
+  state.addTypes(resultTypes.empty()
+                     ? typeConverter->convertResultTypes(op->getResults())
+                     : llvm::to_vector(resultTypes));
   state.addAttributes(op->getAttrs());
   state.addSuccessors(op->getSuccessors());
   for (int i = 0; i < op->getNumRegions(); ++i) {
@@ -2355,6 +2358,21 @@ void applyPostOpWindowSlice(Location loc, MutableArrayRef<Value> results,
   }
 }
 
+// Returns f32 result type for unsigned or zeroless float contractions so zero
+// or negative local partial sums do not turn into NaN before reduction. Both
+// f8E8M0FNU and f8E5M3FNU are 8 bit and exact in f32 (including 2^-127).
+RankedTensorType getAccumType(Operation* op, Type origType, OpBuilder& b,
+                              bool promote = true) {
+  auto r = cast<RankedTensorType>(origType);
+  return (!promote || getReductionType(op)) ? r : r.clone(b.getF32Type());
+}
+
+Value convertTo(Value val, Type dst, OpBuilder& b) {
+  return val.getType() == dst
+             ? val
+             : Value(stablehlo::ConvertOp::create(b, val.getLoc(), dst, val));
+}
+
 class StablehloConvolutionOpPattern
     : public OpConversionPattern<stablehlo::ConvolutionOp> {
  public:
@@ -2520,8 +2538,9 @@ class StablehloConvolutionOpPattern
             ? makeWindowPaddingAttr(rewriter, windowPlan->localPadding)
             : op.getPaddingAttr();
 
-    auto localConvResultType =
-        localResultType.clone(windowPlan->localOpOutShape);
+    bool needsAllReduce = !reductionAxes.empty() && !introducesPartialResult;
+    auto outType = getAccumType(op, localResultType, rewriter, needsAllReduce);
+    auto localConvResultType = outType.clone(windowPlan->localOpOutShape);
     auto localConv = stablehlo::ConvolutionOp::create(
         rewriter, loc, localConvResultType, localLhs, adaptor.getRhs(),
         windowStridesAttr, paddingAttr, lhsDilationAttr,
@@ -2531,18 +2550,18 @@ class StablehloConvolutionOpPattern
 
     Value convResult = localConv.getResult();
     if (!windowPlan->postOpOffsetsPerDim.empty()) {
-      applyPostOpWindowSlice(loc, convResult, localResultType,
+      applyPostOpWindowSlice(loc, convResult, outType,
                              windowPlan->postOpOffsetsPerDim, conversionState,
                              rewriter, deviceId);
     }
 
     ValueRange results = convResult;
-    if (!reductionAxes.empty() && !introducesPartialResult) {
+    if (needsAllReduce) {
       results = createAllReduceForUnreducedAxes(loc, results, reductionAxes,
                                                 mesh, meshOrRef, enableRGV3,
                                                 conversionState, rewriter);
     }
-    rewriter.replaceOp(op, results);
+    rewriter.replaceOp(op, convertTo(results[0], localResultType, rewriter));
 
     conversionState.removeToConvertOp(op);
     return success();
@@ -2598,13 +2617,15 @@ class StablehloDotOpPattern : public OpConversionPattern<stablehlo::DotOp> {
         // the result is explicitly unreduced.
         if (!doesOpIntroducePartialResult(op, contractingAxes, "dot", mesh,
                                           converter)) {
-          Operation* localDot = createLocalGenericOp(op, adaptor.getOperands(),
-                                                     converter, rewriter);
+          Type origType = converter->convertType(op.getResult());
+          Operation* localDot = createLocalGenericOp(
+              op, adaptor.getOperands(), converter, rewriter,
+              {getAccumType(op, origType, rewriter)});
           ValueRange results = createAllReduceForUnreducedAxes(
               op.getLoc(), localDot->getResults(), contractingAxes, mesh,
               lhsSharding.getMeshOrRef(), enableRGV3, conversionState,
               rewriter);
-          rewriter.replaceOp(op, results);
+          rewriter.replaceOp(op, convertTo(results[0], origType, rewriter));
           conversionState.removeToConvertOp(op);
           return success();
         }
@@ -2670,13 +2691,15 @@ class StablehloDotGeneralOpPattern
         // the result is explicitly unreduced.
         if (!doesOpIntroducePartialResult(op, reductionAxes, "dot_general",
                                           mesh, converter)) {
+          Type origType = converter->convertType(op.getResult());
           Operation* localDotGeneral = createLocalGenericOp(
-              op, adaptor.getOperands(), converter, rewriter);
+              op, adaptor.getOperands(), converter, rewriter,
+              {getAccumType(op, origType, rewriter)});
           ValueRange results = createAllReduceForUnreducedAxes(
               op.getLoc(), localDotGeneral->getResults(), reductionAxes, mesh,
               lhsSharding.getMeshOrRef(), enableRGV3, conversionState,
               rewriter);
-          rewriter.replaceOp(op, results);
+          rewriter.replaceOp(op, convertTo(results[0], origType, rewriter));
           conversionState.removeToConvertOp(op);
           return success();
         }
