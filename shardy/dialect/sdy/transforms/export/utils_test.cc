@@ -325,6 +325,58 @@ TEST_F(ExportUtilsTest, GetReductionType) {
   EXPECT_EQ(getReductionType(reduceWrongArgIdx), std::nullopt);
 }
 
+TEST_F(ExportUtilsTest, GetReductionTypeZerolessAndUnsignedFloats) {
+  OwningOpRef<ModuleOp> module = mlir::parseSourceString<ModuleOp>(
+      R"mlir(
+        func.func @test_ops(%a: tensor<2x2xf32>, %b: tensor<2x2xf32>,
+                            %ca: tensor<1x2x2xf32>, %cb: tensor<1x2x2xf32>,
+                            %g0: tensor<4xf8E8M0FNU>, %g1: tensor<4xf8E5M3FNU>,
+                            %idx: tensor<2x1xi32>) {
+          %0 = stablehlo.dot %a, %b : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf8E8M0FNU>
+          %1 = stablehlo.dot %a, %b : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf8E5M3FNU>
+          %2 = stablehlo.dot %a, %b : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf8E4M3FN>
+          %3 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf8E8M0FNU>
+          %4 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf8E5M3FNU>
+          %5 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf8E4M3FN>
+          %6 = stablehlo.convolution(%ca, %cb) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [1], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x2x2xf32>, tensor<1x2x2xf32>) -> tensor<1x2x2xf8E8M0FNU>
+          %7 = stablehlo.convolution(%ca, %cb) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [1], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x2x2xf32>, tensor<1x2x2xf32>) -> tensor<1x2x2xf8E5M3FNU>
+          %8 = stablehlo.convolution(%ca, %cb) dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [1], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x2x2xf32>, tensor<1x2x2xf32>) -> tensor<1x2x2xf8E4M3FN>
+          %9 = "stablehlo.gather"(%g0, %idx) <{dimension_numbers = #stablehlo.gather<offset_dims = [], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<4xf8E8M0FNU>, tensor<2x1xi32>) -> tensor<2xf8E8M0FNU>
+          %10 = "stablehlo.gather"(%g1, %idx) <{dimension_numbers = #stablehlo.gather<offset_dims = [], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<4xf8E5M3FNU>, tensor<2x1xi32>) -> tensor<2xf8E5M3FNU>
+          return
+        }
+      )mlir",
+      &context);
+  ASSERT_TRUE(module);
+  auto funcOp = cast<func::FuncOp>(module->lookupSymbol("test_ops"));
+  auto it = funcOp.getBody().front().begin();
+  // TODO(samginzburg): Unsigned and zeroless float contractions currently
+  // return ReductionOp::SUM instead of std::nullopt. If these expectations
+  // fail, the bug may now be fixed.
+  constexpr const char* kTodoMsg =
+      "TODO(samginzburg): unsigned or zeroless float contractions should "
+      "return std::nullopt; if this fails, the bug may now be fixed.";
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM)
+      << kTodoMsg;  // dot f8E8M0FNU
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM)
+      << kTodoMsg;                                        // dot f8E5M3FNU
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM);  // dot f8E4M3FN
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM)
+      << kTodoMsg;  // dot_general f8E8M0FNU
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM)
+      << kTodoMsg;  // dot_general f8E5M3FNU
+  EXPECT_EQ(getReductionType(&*it++),
+            ReductionOp::SUM);  // dot_general f8E4M3FN
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM)
+      << kTodoMsg;  // convolution f8E8M0FNU
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM)
+      << kTodoMsg;  // convolution f8E5M3FNU
+  EXPECT_EQ(getReductionType(&*it++),
+            ReductionOp::SUM);                            // conv f8E4M3FN
+  EXPECT_EQ(getReductionType(&*it++), std::nullopt);      // gather f8E8M0FNU
+  EXPECT_EQ(getReductionType(&*it++), ReductionOp::SUM);  // gather f8E5M3FNU
+}
+
 TEST_F(ExportUtilsTest, GetReductionIdentityAttr) {
   OpBuilder builder(&context);
   Type i1Type = builder.getI1Type();
