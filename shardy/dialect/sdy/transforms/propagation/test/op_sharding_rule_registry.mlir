@@ -426,6 +426,42 @@ func.func @conv_batch_as_spatial_dim_empty_padding(%arg0: tensor<8x24x64x4xf32>,
   return %0 : tensor<8x24x38x4xf32>
 }
 
+// CHECK-LABEL: func @conv_f8e8m0fnu_padded_spatial_need_replication
+func.func @conv_f8e8m0fnu_padded_spatial_need_replication(%arg0: tensor<2x8x4xf8E8M0FNU>, %arg1: tensor<3x4x6xf8E8M0FNU>) -> tensor<2x8x6xf32> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, l], [k, l, m])->([i, j, m]) {i=2, j=8, k=3, l=4, m=6} reduction={l} need_replication={j, k}>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [1], pad = [[1, 1]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64
+    } : (tensor<2x8x4xf8E8M0FNU>, tensor<3x4x6xf8E8M0FNU>) -> tensor<2x8x6xf32>
+  return %0 : tensor<2x8x6xf32>
+}
+
+// CHECK-LABEL: func @conv_f8e8m0fnu_contracting_spatial_need_replication
+func.func @conv_f8e8m0fnu_contracting_spatial_need_replication(%arg0: tensor<2x8x4xf8E8M0FNU>, %arg1: tensor<8x4x6xf8E8M0FNU>) -> tensor<2x3x6xf32> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, l], [j, l, m])->([i, k, m]) {i=2, j=8, k=3, l=4, m=6} reduction={l} need_replication={j, k}>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [1], pad = [[1, 1]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64
+    } : (tensor<2x8x4xf8E8M0FNU>, tensor<8x4x6xf8E8M0FNU>) -> tensor<2x3x6xf32>
+  return %0 : tensor<2x3x6xf32>
+}
+
+// CHECK-LABEL: func @conv_f8e8m0fnu_passthrough_spatial_dim
+func.func @conv_f8e8m0fnu_passthrough_spatial_dim(%arg0: tensor<2x16x4xf8E8M0FNU>, %arg1: tensor<1x4x6xf8E8M0FNU>) -> tensor<2x16x6xf32> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, l], [k, l, m])->([i, j, m]) {i=2, j=16, k=1, l=4, m=6} reduction={l} need_replication={k}>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [1], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64
+    } : (tensor<2x16x4xf8E8M0FNU>, tensor<1x4x6xf8E8M0FNU>) -> tensor<2x16x6xf32>
+  return %0 : tensor<2x16x6xf32>
+}
+
 // CHECK-LABEL: func @custom_call_inspect_sharding
 func.func @custom_call_inspect_sharding(%arg0: tensor<4x8xf32>) -> tensor<4x8xf32> {
   // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, j]) {i=4, j=8}>

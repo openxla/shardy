@@ -247,6 +247,23 @@ func.func @parallel_convolution_lhs_dilation_min_rem(
     : (tensor<1x4x1xf32>, tensor<3x1x1xf32>) -> tensor<1x10x1xf32>
   return %0 : tensor<1x10x1xf32>
 }
+
+// 1D padded convolution on zeroless float f8E8M0FNU requires replication along
+// the spatial dim so halo exchange never materializes zero padding.
+func.func @parallel_convolution_f8e8m0fnu_padded(
+  %arg0: tensor<1x8x1xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {"x"}, {}]>},
+  %arg1: tensor<3x1x1xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {}, {}]>})
+  -> (tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}, {}, {}]>}) {
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [1], pad = [[1, 1]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x8x1xf8E8M0FNU>, tensor<3x1x1xf8E8M0FNU>) -> tensor<1x8x1xf32>
+  return %0 : tensor<1x8x1xf32>
+}
 //--- part2.mlir
 
 func.func @main() {
@@ -490,5 +507,25 @@ func.func @main() {
     -> (tensor<1x10x1xf32>, tensor<1x10x1xf32>)
   "check.expect_eq"(%res_mr#0, %seq_mr) : (tensor<1x10x1xf32>, tensor<1x10x1xf32>) -> ()
   "check.expect_eq"(%res_mr#1, %seq_mr) : (tensor<1x10x1xf32>, tensor<1x10x1xf32>) -> ()
+
+  // 14. Padded spatial convolution on zeroless float f8E8M0FNU.
+  %raw_lhs_e8m0 = stablehlo.constant dense<[[[127], [128], [129], [130], [131], [132], [133], [134]]]> : tensor<1x8x1xui8>
+  %lhs_e8m0 = stablehlo.bitcast_convert %raw_lhs_e8m0 : (tensor<1x8x1xui8>) -> tensor<1x8x1xf8E8M0FNU>
+  %raw_rhs_e8m0 = stablehlo.constant dense<[[[127]], [[128]], [[127]]]> : tensor<3x1x1xui8>
+  %rhs_e8m0 = stablehlo.bitcast_convert %raw_rhs_e8m0 : (tensor<3x1x1xui8>) -> tensor<3x1x1xf8E8M0FNU>
+  %seq_e8m0 = func.call @sequential_convolution_f8e8m0fnu_padded(%lhs_e8m0, %rhs_e8m0)
+    : (tensor<1x8x1xf8E8M0FNU>, tensor<3x1x1xf8E8M0FNU>) -> tensor<1x8x1xf32>
+  %e8m0_0 = "stablehlo.slice"(%lhs_e8m0) {start_indices = array<i64: 0, 0, 0>, limit_indices = array<i64: 1, 2, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf8E8M0FNU>) -> tensor<1x2x1xf8E8M0FNU>
+  %e8m0_1 = "stablehlo.slice"(%lhs_e8m0) {start_indices = array<i64: 0, 2, 0>, limit_indices = array<i64: 1, 4, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf8E8M0FNU>) -> tensor<1x2x1xf8E8M0FNU>
+  %e8m0_2 = "stablehlo.slice"(%lhs_e8m0) {start_indices = array<i64: 0, 4, 0>, limit_indices = array<i64: 1, 6, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf8E8M0FNU>) -> tensor<1x2x1xf8E8M0FNU>
+  %e8m0_3 = "stablehlo.slice"(%lhs_e8m0) {start_indices = array<i64: 0, 6, 0>, limit_indices = array<i64: 1, 8, 1>, strides = array<i64: 1, 1, 1>} : (tensor<1x8x1xf8E8M0FNU>) -> tensor<1x2x1xf8E8M0FNU>
+  %res_e8m0:4 = "interpreter.run_parallel"(%e8m0_0, %rhs_e8m0, %e8m0_1, %rhs_e8m0, %e8m0_2, %rhs_e8m0, %e8m0_3, %rhs_e8m0) {
+    programs = [[@parallel_convolution_f8e8m0fnu_padded, @parallel_convolution_f8e8m0fnu_padded, @parallel_convolution_f8e8m0fnu_padded, @parallel_convolution_f8e8m0fnu_padded]]
+  } : (tensor<1x2x1xf8E8M0FNU>, tensor<3x1x1xf8E8M0FNU>, tensor<1x2x1xf8E8M0FNU>, tensor<3x1x1xf8E8M0FNU>, tensor<1x2x1xf8E8M0FNU>, tensor<3x1x1xf8E8M0FNU>, tensor<1x2x1xf8E8M0FNU>, tensor<3x1x1xf8E8M0FNU>)
+    -> (tensor<1x8x1xf32>, tensor<1x8x1xf32>, tensor<1x8x1xf32>, tensor<1x8x1xf32>)
+  "check.expect_eq"(%res_e8m0#0, %seq_e8m0) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
+  "check.expect_eq"(%res_e8m0#1, %seq_e8m0) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
+  "check.expect_eq"(%res_e8m0#2, %seq_e8m0) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
+  "check.expect_eq"(%res_e8m0#3, %seq_e8m0) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
   return
 }

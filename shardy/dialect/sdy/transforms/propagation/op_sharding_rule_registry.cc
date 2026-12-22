@@ -23,6 +23,7 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
@@ -577,6 +578,13 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
                             dimNums.getOutputBatchDimension(), outBatchSize);
         }
 
+        // Spatial halo exchange materializes zero padding, which zeroless
+        // floats like f8E8M0FNU cannot represent.
+        auto hasZero = [](RankedTensorType t) {
+          auto ft = dyn_cast<FloatType>(t.getElementType());
+          return !ft || llvm::APFloat::semanticsHasZero(ft.getFloatSemantics());
+        };
+        bool hasZeroPad = hasZero(lhsType) && hasZero(rhsType);
         if (!conservativePropagation) {
           // Only add a factor for spatial dimensions if we are not in
           // conservative mode.
@@ -617,7 +625,8 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
                                        windowStrides, spatialDimIdx,
                                        lhsDilation, rhsDilation)
                     ? FactorType::kPassThrough
-                    : FactorType::kPermutation;
+                    : (hasZeroPad ? FactorType::kPermutation
+                                  : FactorType::kNeedReplication);
             // Map every spatial dimension explicitly so OpShardingRuleBuilder
             // never synthesizes an unlinked size 1 kPassThrough factor.
             bool lhsMapped = false;
@@ -631,7 +640,7 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
                 // factor.
                 builder.addFactor({kNullDim, isContracting ? rhsDim : kNullDim},
                                   isContracting ? kNullDim : outDim, factorSize,
-                                  factorSize > 1
+                                  hasZeroPad && factorSize > 1
                                       ? FactorType::kPermutation
                                       : FactorType::kNeedReplication);
               } else {
@@ -639,10 +648,10 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
                 // TODO(tomnatan): A sharded spatial dimension that needs
                 // reduction also needs permutation (halo-swap), so perhaps we
                 // should add combined type or allow having both types.
-                builder.addFactor({lhsDim, isContracting ? rhsDim : kNullDim},
-                                  isContracting ? kNullDim : outDim,
-                                  lhsFactorSize,
-                                  isContracting ? FactorType::kReduction
+                builder.addFactor(
+                    {lhsDim, isContracting ? rhsDim : kNullDim},
+                    isContracting ? kNullDim : outDim, lhsFactorSize,
+                    isContracting && hasZeroPad ? FactorType::kReduction
                                                 : nonContractingFactorType);
                 if (lhsFactorSize > 1) {
                   remainingLhsSize /= lhsFactorSize;
