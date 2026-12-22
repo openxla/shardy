@@ -50,6 +50,7 @@ limitations under the License.
 #include "mlir/Transforms/DialectConversion.h"
 #include "shardy/common/logging.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
+#include "shardy/dialect/sdy/ir/enums.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "shardy/dialect/sdy/transforms/export/passes.h"  // IWYU pragma: keep
 #include "shardy/dialect/sdy/transforms/export/utils.h"
@@ -1199,10 +1200,12 @@ int64_t computePaddedWindowHighPad(int64_t origIn, int64_t paddedIn,
   return minPadHigh;
 }
 
-// Adjusts window stride (normalizing to 1 for padded 1-element outputs) and
-// high-side padding for a single window dimension so paddedIn produces
-// paddedOut. Returns failure if a changed dimension is dynamic; otherwise
-// returns true if the dimension's high-side padding changed.
+// Adjusts window stride and high-side padding for a single window dimension so
+// paddedIn produces paddedOut. When a 1-element output is padded, normalizes
+// stride to (paddedIn / paddedOut) * baseDil when paddedIn is a positive
+// multiple of paddedOut, or to 1 otherwise. Returns failure if a changed
+// dimension is dynamic; otherwise returns true if the dimension's high-side
+// padding changed.
 FailureOr<bool> adjustPaddedWindowDim(
     int64_t wIdx, int64_t origIn, int64_t paddedIn, int64_t origOut,
     int64_t paddedOut, int64_t windowSize, ArrayRef<int64_t> strides,
@@ -1222,13 +1225,24 @@ FailureOr<bool> adjustPaddedWindowDim(
   int64_t winDil = winDilations.empty() ? 1 : winDilations[wIdx];
   int64_t padLow = newPadding[2 * wIdx];
   int64_t origPadHigh = newPadding[2 * wIdx + 1];
-  if (origOut == 1 && paddedOut > 1 && stride != 1) {
-    // A 1-element output only evaluates at window index 0, so normalizing
-    // stride to 1 avoids unbounded high-padding blowup.
-    SDY_CHECK_EQ(newWindowStrides.size(), strides.size());
-    newWindowStrides[wIdx] = 1;
-    stride = 1;
-    updatedWindowStrides = true;
+  if (origOut == 1 && paddedOut > 1) {
+    // A 1-element output only evaluates at window index 0. Because origOut == 1
+    // implies paddedOut == shardCount, paddedIn / paddedOut equals the
+    // per-shard input size (sIn), so normalizing stride to sIn * baseDil avoids
+    // unbounded high padding and keeps the offset shift zero during local
+    // lowering.
+    int64_t targetStride = (paddedIn > 0 && paddedIn % paddedOut == 0)
+                               ? (paddedIn / paddedOut) * baseDil
+                               : 1;
+    if (stride != targetStride) {
+      if (newWindowStrides.empty()) {
+        newWindowStrides.assign(newPadding.size() / 2, 1);
+      }
+      SDY_CHECK_EQ(newWindowStrides.size(), newPadding.size() / 2);
+      newWindowStrides[wIdx] = targetStride;
+      stride = targetStride;
+      updatedWindowStrides = true;
+    }
   }
   int64_t newPadHigh =
       computePaddedWindowHighPad(origIn, paddedIn, paddedOut, windowSize,

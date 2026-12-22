@@ -86,8 +86,9 @@ func.func @pad_reduce_window_comm_free_indivisible_output(
   return %1 : tensor<3xi32>
 }
 
-// Unit output (origOut == 1) padded to 2 shards normalizes large stride to 1
-// (avoiding huge high padding) and preserves discardable attributes.
+// Unit output (origOut == 1) padded to 2 shards normalizes large stride to
+// sIn * baseDil (4), avoiding huge high padding and keeping the local offset
+// shift zero, while preserving discardable attributes.
 // CHECK-LABEL: func @pad_reduce_window_unit_output_large_stride_and_attrs
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>})
 // CHECK-SAME: -> tensor<1xi32>
@@ -96,7 +97,7 @@ func.func @pad_reduce_window_unit_output_large_stride_and_attrs(
     -> tensor<1xi32> {
   // CHECK-NEXT: %[[INIT:.*]] = stablehlo.constant dense<0> : tensor<i32>
   // CHECK-NEXT: %[[RW:.*]] = "stablehlo.reduce_window"(%[[ARG0]], %[[INIT]])
-  // CHECK-SAME{LITERAL}: <{padding = dense<[[0, -6]]> : tensor<1x2xi64>, window_dimensions = array<i64: 1>, window_strides = array<i64: 1>}> ({
+  // CHECK-SAME: <{padding = dense<0> : tensor<1x2xi64>, window_dimensions = array<i64: 1>, window_strides = array<i64: 4>}> ({
   // CHECK-NEXT: ^bb0(%[[RARG0:.*]]: tensor<i32>, %[[RARG1:.*]]: tensor<i32>):
   // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[RARG0]], %[[RARG1]] : tensor<i32>
   // CHECK-NEXT:   stablehlo.return %[[ADD]] : tensor<i32>
@@ -115,6 +116,138 @@ func.func @pad_reduce_window_unit_output_large_stride_and_attrs(
     stablehlo.return %sum : tensor<i32>
   }) {mhlo.frontend_attributes = {foo = "bar"}, sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>}
   : (tensor<8xi32>, tensor<i32>) -> tensor<1xi32>
+  %1 = sdy.all_gather [{"x"}] %0 out_sharding=<@mesh_x2, [{}]> : tensor<1xi32>
+  return %1 : tensor<1xi32>
+}
+
+// Unit output on dimension 1 with omitted window_strides fills untouched
+// dimensions with 1, materializes stride sIn * baseDil (4) on dimension 1, and
+// eliminates negative high padding.
+// CHECK-LABEL: func @pad_reduce_window_unit_output_omitted_stride
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2x8xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {"x"}]>})
+// CHECK-SAME: -> tensor<2x1xi32>
+func.func @pad_reduce_window_unit_output_omitted_stride(
+    %arg0: tensor<2x8xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {"x"}]>})
+    -> tensor<2x1xi32> {
+  // CHECK-NEXT: %[[INIT:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[RW:.*]] = "stablehlo.reduce_window"(%[[ARG0]], %[[INIT]])
+  // CHECK-SAME: <{padding = dense<0> : tensor<2x2xi64>, window_dimensions = array<i64: 1, 1>, window_strides = array<i64: 1, 4>}> ({
+  // CHECK-NEXT: ^bb0(%[[RARG0:.*]]: tensor<i32>, %[[RARG1:.*]]: tensor<i32>):
+  // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[RARG0]], %[[RARG1]] : tensor<i32>
+  // CHECK-NEXT:   stablehlo.return %[[ADD]] : tensor<i32>
+  // CHECK-NEXT: }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}]>]>} : (tensor<2x8xi32>, tensor<i32>) -> tensor<2x2xi32>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{}, {"x"}] %[[RW]] out_sharding=<@mesh_x2, [{}, {}]> : tensor<2x2xi32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:2, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {}]>]>} : (tensor<2x2xi32>) -> tensor<2x1xi32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<2x1xi32>
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{
+    padding = dense<[[0, 0], [0, -7]]> : tensor<2x2xi64>,
+    window_dimensions = array<i64: 1, 1>
+  }> ({
+  ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+    %sum = stablehlo.add %a, %b : tensor<i32>
+    stablehlo.return %sum : tensor<i32>
+  }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}]>]>}
+  : (tensor<2x8xi32>, tensor<i32>) -> tensor<2x1xi32>
+  %1 = sdy.all_gather [{}, {"x"}] %0 out_sharding=<@mesh_x2, [{}, {}]> : tensor<2x1xi32>
+  return %1 : tensor<2x1xi32>
+}
+
+// Unit output with base_dilations > 1 normalizes stride to sIn * baseDil
+// (2 * 3 = 6, distinct from 2 + 3 = 5).
+// CHECK-LABEL: func @pad_reduce_window_unit_output_base_dilation
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>})
+// CHECK-SAME: -> tensor<1xi32>
+func.func @pad_reduce_window_unit_output_base_dilation(
+    %arg0: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>})
+    -> tensor<1xi32> {
+  // CHECK-NEXT: %[[INIT:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[RW:.*]] = "stablehlo.reduce_window"(%[[ARG0]], %[[INIT]])
+  // CHECK-SAME: <{base_dilations = array<i64: 3>, padding = dense<0> : tensor<1x2xi64>, window_dimensions = array<i64: 1>, window_strides = array<i64: 6>}> ({
+  // CHECK-NEXT: ^bb0(%[[RARG0:.*]]: tensor<i32>, %[[RARG1:.*]]: tensor<i32>):
+  // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[RARG0]], %[[RARG1]] : tensor<i32>
+  // CHECK-NEXT:   stablehlo.return %[[ADD]] : tensor<i32>
+  // CHECK-NEXT: }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>} : (tensor<4xi32>, tensor<i32>) -> tensor<2xi32>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x"}] %[[RW]] out_sharding=<@mesh_x2, [{}]> : tensor<2xi32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}]>]>} : (tensor<2xi32>) -> tensor<1xi32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<1xi32>
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{
+    base_dilations = array<i64: 3>,
+    padding = dense<[[0, 0]]> : tensor<1x2xi64>,
+    window_dimensions = array<i64: 1>,
+    window_strides = array<i64: 1000000>
+  }> ({
+  ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+    %sum = stablehlo.add %a, %b : tensor<i32>
+    stablehlo.return %sum : tensor<i32>
+  }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>}
+  : (tensor<4xi32>, tensor<i32>) -> tensor<1xi32>
+  %1 = sdy.all_gather [{"x"}] %0 out_sharding=<@mesh_x2, [{}]> : tensor<1xi32>
+  return %1 : tensor<1xi32>
+}
+
+// Unit output with zero-sized input (paddedIn == 0) falls back to normalizing
+// stride to 1.
+// CHECK-LABEL: func @pad_reduce_window_unit_output_zero_sized_input
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<0xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>})
+// CHECK-SAME: -> tensor<1xi32>
+func.func @pad_reduce_window_unit_output_zero_sized_input(
+    %arg0: tensor<0xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>})
+    -> tensor<1xi32> {
+  // CHECK-NEXT: %[[INIT:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[RW:.*]] = "stablehlo.reduce_window"(%[[ARG0]], %[[INIT]])
+  // CHECK-SAME{LITERAL}: <{padding = dense<[[0, 3]]> : tensor<1x2xi64>, window_dimensions = array<i64: 2>, window_strides = array<i64: 1>}> ({
+  // CHECK-NEXT: ^bb0(%[[RARG0:.*]]: tensor<i32>, %[[RARG1:.*]]: tensor<i32>):
+  // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[RARG0]], %[[RARG1]] : tensor<i32>
+  // CHECK-NEXT:   stablehlo.return %[[ADD]] : tensor<i32>
+  // CHECK-NEXT: }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>} : (tensor<0xi32>, tensor<i32>) -> tensor<2xi32>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x"}] %[[RW]] out_sharding=<@mesh_x2, [{}]> : tensor<2xi32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}]>]>} : (tensor<2xi32>) -> tensor<1xi32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<1xi32>
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{
+    padding = dense<[[0, 2]]> : tensor<1x2xi64>,
+    window_dimensions = array<i64: 2>,
+    window_strides = array<i64: 100>
+  }> ({
+  ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+    %sum = stablehlo.add %a, %b : tensor<i32>
+    stablehlo.return %sum : tensor<i32>
+  }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>}
+  : (tensor<0xi32>, tensor<i32>) -> tensor<1xi32>
+  %1 = sdy.all_gather [{"x"}] %0 out_sharding=<@mesh_x2, [{}]> : tensor<1xi32>
+  return %1 : tensor<1xi32>
+}
+
+// Standalone unit output where paddedIn is not a multiple of paddedOut (5 % 2
+// != 0, because the input is unsharded while the output is sharded on 2 devices)
+// falls back to normalizing stride to 1 rather than floor(5 / 2) = 2.
+// CHECK-LABEL: func @pad_reduce_window_unit_output_non_multiple_input
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<5xi32>) -> tensor<1xi32>
+func.func @pad_reduce_window_unit_output_non_multiple_input(%arg0: tensor<5xi32>)
+    -> tensor<1xi32> {
+  // CHECK-NEXT: %[[INIT:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[RW:.*]] = "stablehlo.reduce_window"(%[[ARG0]], %[[INIT]])
+  // CHECK-SAME: <{padding = dense<0> : tensor<1x2xi64>, window_dimensions = array<i64: 4>, window_strides = array<i64: 1>}> ({
+  // CHECK-NEXT: ^bb0(%[[RARG0:.*]]: tensor<i32>, %[[RARG1:.*]]: tensor<i32>):
+  // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[RARG0]], %[[RARG1]] : tensor<i32>
+  // CHECK-NEXT:   stablehlo.return %[[ADD]] : tensor<i32>
+  // CHECK-NEXT: }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>} : (tensor<5xi32>, tensor<i32>) -> tensor<2xi32>
+  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x"}] %[[RW]] out_sharding=<@mesh_x2, [{}]> : tensor<2xi32>
+  // CHECK-NEXT: %[[TRIM:.*]] = stablehlo.slice %[[AG]] [0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}]>]>} : (tensor<2xi32>) -> tensor<1xi32>
+  // CHECK-NEXT: return %[[TRIM]] : tensor<1xi32>
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) <{
+    padding = dense<[[0, 0]]> : tensor<1x2xi64>,
+    window_dimensions = array<i64: 4>,
+    window_strides = array<i64: 100>
+  }> ({
+  ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+    %sum = stablehlo.add %a, %b : tensor<i32>
+    stablehlo.return %sum : tensor<i32>
+  }) {sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>}
+  : (tensor<5xi32>, tensor<i32>) -> tensor<1xi32>
   %1 = sdy.all_gather [{"x"}] %0 out_sharding=<@mesh_x2, [{}]> : tensor<1xi32>
   return %1 : tensor<1xi32>
 }
