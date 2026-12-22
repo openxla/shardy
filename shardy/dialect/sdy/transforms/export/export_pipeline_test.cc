@@ -13,18 +13,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstddef>
+#include <memory>
 #include <string>
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Support/TypeID.h"
 #include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/testing_utils.h"
 #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
 #include "shardy/dialect/sdy/transforms/export/partitioner_pipeline.h"
 #include "shardy/dialect/sdy/transforms/export/passes.h"
+#include "shardy/dialect/sdy/transforms/propagation/auto_partitioner_registry.h"
 #include "shardy/dialect/sdy/transforms/propagation/passes.h"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -169,6 +174,110 @@ TEST_F(ExportPipelineTest, ConstantCollectiveLabelGating) {
             1u);
   EXPECT_EQ(
       countPartitioner(Stage::kConvertGlobalToLocal, /*deviceCode=*/false), 0u);
+}
+
+TEST_F(ExportPipelineTest, ExportPipelineUnflattenCallGraphDisabledByDefault) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  addExportPipeline(pm);
+  std::string pipeline = getTextualPipeline(pm);
+  EXPECT_THAT(pipeline, Not(HasSubstr("sdy-unflatten-call-graph")));
+  EXPECT_THAT(pipeline, Not(HasSubstr("symbol-dce")));
+}
+
+TEST_F(ExportPipelineTest, ExportPipelineUnflattenCallGraphOrdering) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  ExportOptions options;
+  options.unflattenCallGraph = true;
+  addExportPipeline(pm, options);
+  std::string pipeline = getTextualPipeline(pm);
+
+  size_t closePos = pipeline.find("sdy-close-shardings");
+  size_t unflattenPos = pipeline.find("sdy-unflatten-call-graph");
+  size_t symbolDcePos = pipeline.find("symbol-dce", unflattenPos);
+  size_t insertReshardsPos = pipeline.find("sdy-insert-explicit-reshards");
+  ASSERT_NE(closePos, std::string::npos);
+  ASSERT_NE(unflattenPos, std::string::npos);
+  ASSERT_NE(symbolDcePos, std::string::npos);
+  ASSERT_NE(insertReshardsPos, std::string::npos);
+  EXPECT_LT(closePos, unflattenPos);
+  EXPECT_LT(unflattenPos, symbolDcePos);
+  EXPECT_LT(symbolDcePos, insertReshardsPos);
+}
+
+TEST_F(ExportPipelineTest,
+       PropagationPipelineUnflattensCallGraphAfterCloseShardings) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  addPropagationPipeline(pm);
+  std::string pipeline = getTextualPipeline(pm);
+
+  size_t closePos = pipeline.find("sdy-close-shardings");
+  size_t unflattenPos = pipeline.find("sdy-unflatten-call-graph");
+  size_t symbolDcePos = pipeline.find("symbol-dce", unflattenPos);
+  size_t insertReshardsPos = pipeline.find("sdy-insert-explicit-reshards");
+  ASSERT_NE(closePos, std::string::npos);
+  ASSERT_NE(unflattenPos, std::string::npos);
+  ASSERT_NE(symbolDcePos, std::string::npos);
+  ASSERT_NE(insertReshardsPos, std::string::npos);
+  EXPECT_LT(closePos, unflattenPos);
+  EXPECT_LT(unflattenPos, symbolDcePos);
+  EXPECT_LT(symbolDcePos, insertReshardsPos);
+}
+
+TEST_F(ExportPipelineTest,
+       PropagationPipelineAvoidExportForPartitioningUnflattensCallGraph) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  PropagationOptions options;
+  options.avoidExportForPartitioning = true;
+  addPropagationPipeline(pm, options);
+  std::string pipeline = getTextualPipeline(pm);
+
+  size_t closePos = pipeline.find("sdy-close-shardings");
+  size_t unflattenPos = pipeline.find("sdy-unflatten-call-graph");
+  size_t symbolDcePos = pipeline.find("symbol-dce", unflattenPos);
+  ASSERT_NE(closePos, std::string::npos);
+  ASSERT_NE(unflattenPos, std::string::npos);
+  ASSERT_NE(symbolDcePos, std::string::npos);
+  EXPECT_LT(closePos, unflattenPos);
+  EXPECT_LT(unflattenPos, symbolDcePos);
+  EXPECT_THAT(pipeline, Not(HasSubstr("sdy-insert-explicit-reshards")));
+}
+
+TEST_F(ExportPipelineTest,
+       PropagationPipelineEnableAutoPartitioningUnflattensAfterCloseShardings) {
+  struct DummyAutoPartitionerPass
+      : public PassWrapper<DummyAutoPartitionerPass, OperationPass<ModuleOp>> {
+    MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DummyAutoPartitionerPass)
+    StringRef getArgument() const override { return "test-auto-partitioner"; }
+
+   protected:
+    void runOnOperation() final {}
+  };
+  struct ScopedAutoPartitioner {
+    ScopedAutoPartitioner() {
+      AutoPartitionerRegistry::setCallback([](OpPassManager& pm) {
+        pm.addPass(std::make_unique<DummyAutoPartitionerPass>());
+      });
+    }
+    ~ScopedAutoPartitioner() { AutoPartitionerRegistry::clear(); }
+  } scopedAutoPartitioner;
+
+  PassManager pm(&context, ModuleOp::getOperationName());
+  PropagationOptions options;
+  options.enableAutoPartitioning = true;
+  addPropagationPipeline(pm, options);
+  std::string pipeline = getTextualPipeline(pm);
+
+  size_t autoPartitionerPos = pipeline.find("test-auto-partitioner");
+  size_t closePos = pipeline.find("sdy-close-shardings");
+  size_t unflattenPos = pipeline.find("sdy-unflatten-call-graph");
+  size_t symbolDcePos = pipeline.find("symbol-dce", unflattenPos);
+  ASSERT_NE(autoPartitionerPos, std::string::npos);
+  ASSERT_NE(closePos, std::string::npos);
+  ASSERT_NE(unflattenPos, std::string::npos);
+  ASSERT_NE(symbolDcePos, std::string::npos);
+  EXPECT_LT(autoPartitionerPos, closePos);
+  EXPECT_LT(closePos, unflattenPos);
+  EXPECT_LT(unflattenPos, symbolDcePos);
 }
 
 }  // namespace
