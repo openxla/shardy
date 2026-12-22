@@ -393,7 +393,8 @@ Operation* getOwningOp(Value value);
 // Instead we recursively loop through the defining op of these ops' operands.
 //
 // Returns an empty value if the given `value` has no shardable value, e.g., a
-// scalar block argument of a reduction function.
+// scalar block argument of a reduction function or a non-entry block argument
+// of a function.
 Value getShardableValue(Value value);
 
 // Returns the sharding of the given `value`, whose location depends on the type
