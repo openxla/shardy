@@ -336,14 +336,29 @@ the op with its input.
 
 _Unflattens the call graph._
 
-Unflattens the call graph by deduplicating functions that share the same
-origin (`sdy.original_func_name`), manual axes (`sdy.func_manual_axes`), and
-(by default) input/output shardings, then removes those helper attributes.
+By default, the pass redirects calls to a shared callee when functions have
+the same origin (`sdy.original_func_name`), recorded manual axes
+(`sdy.func_manual_axes`), and input and output shardings. It removes both
+helper attributes after deduplication.
+
+With `verify-body-equivalence`, the pass compares callees before callers.
+It requires structurally equivalent sharded bodies and matching function
+contracts: the function type, properties such as `no_inline`, and attributes
+on the function, arguments, and results. It compares origins rather than
+clone names and ignores locations and propagation debug metadata.
+
+In this mode, the pass also tracks manual axes inherited through `func.call`
+from enclosing `sdy.manual_computation` ops. Functions can merge only if
+they have the same unambiguous set of enclosing axes. If that set is
+nonempty, only leaf functions can merge. A wrapper that loses its last
+caller can survive symbol DCE and expose its callees to a second context
+with no inherited manual axes.
 
 #### Options
 
 ```
--dedup-functions-fully : If true, deduplicates all clones of the same original function (with matching manual axes) into a single shared callee (choosing the sharding variant with the most call sites), regardless of input and output shardings. If false (default), deduplicates only functions with identical input and output shardings.
+-dedup-functions-fully   : If true, deduplicates all clones of the same original function (with matching manual axes) into a single shared callee (choosing the sharding variant with the most call sites), regardless of input and output shardings. If false (default), deduplicates only functions with identical input and output shardings. Cannot be enabled together with `verify-body-equivalence`.
+-verify-body-equivalence : If true, compare function contracts and sharded bodies bottom-up, ignoring locations and propagation debug metadata. Enclosing manual axes must match. Only leaf functions can merge under nonempty manual axes. Cannot be enabled together with `dedup-functions-fully`.
 ```
 
 ### `-sdy-update-non-divisible-input-output-shardings`

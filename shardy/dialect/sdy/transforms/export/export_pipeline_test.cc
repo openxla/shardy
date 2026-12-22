@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstddef>
 #include <string>
 
 #include "llvm/ADT/StringRef.h"
@@ -169,6 +170,61 @@ TEST_F(ExportPipelineTest, ConstantCollectiveLabelGating) {
             1u);
   EXPECT_EQ(
       countPartitioner(Stage::kConvertGlobalToLocal, /*deviceCode=*/false), 0u);
+}
+
+TEST_F(ExportPipelineTest, ExportPipelineSkipsUnflatteningByDefault) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  addExportPipeline(pm);
+  std::string pipeline = getTextualPipeline(pm);
+
+  EXPECT_THAT(pipeline, Not(HasSubstr("sdy-unflatten-call-graph")));
+  EXPECT_THAT(pipeline, Not(HasSubstr("symbol-dce")));
+}
+
+TEST_F(ExportPipelineTest, ExportPipelineUnflattenCallGraphOrdering) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  ExportOptions options;
+  options.unflattenCallGraph = true;
+  addExportPipeline(pm, options);
+  std::string pipeline = getTextualPipeline(pm);
+
+  EXPECT_EQ(llvm::StringRef(pipeline).count("sdy-unflatten-call-graph"), 1u);
+  EXPECT_THAT(pipeline, HasSubstr("verify-body-equivalence=true"));
+  EXPECT_EQ(llvm::StringRef(pipeline).count("symbol-dce"), 1u);
+  size_t closePos = pipeline.find("sdy-close-shardings");
+  size_t unflattenPos = pipeline.find("sdy-unflatten-call-graph");
+  size_t dcePos = pipeline.find("symbol-dce");
+  size_t insertReshardsPos = pipeline.find("sdy-insert-explicit-reshards");
+  EXPECT_NE(closePos, std::string::npos);
+  EXPECT_NE(insertReshardsPos, std::string::npos);
+  EXPECT_LT(closePos, unflattenPos);
+  EXPECT_LT(unflattenPos, dcePos);
+  EXPECT_LT(dcePos, insertReshardsPos);
+}
+
+TEST_F(ExportPipelineTest, ExportPipelineUnflattensWithoutPartitioning) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  ExportOptions options;
+  options.unflattenCallGraph = true;
+  options.avoidExportForPartitioning = true;
+  addExportPipeline(pm, options);
+  std::string pipeline = getTextualPipeline(pm);
+
+  size_t unflattenPos = pipeline.find("sdy-unflatten-call-graph");
+  size_t dcePos = pipeline.find("symbol-dce");
+  EXPECT_LT(pipeline.find("sdy-close-shardings"), unflattenPos);
+  EXPECT_THAT(pipeline, HasSubstr("verify-body-equivalence=true"));
+  EXPECT_LT(unflattenPos, dcePos);
+  EXPECT_NE(dcePos, std::string::npos);
+  EXPECT_THAT(pipeline, Not(HasSubstr("sdy-insert-explicit-reshards")));
+}
+
+TEST_F(ExportPipelineTest, PropagationPipelineUnflattensExactlyOnce) {
+  PassManager pm(&context, ModuleOp::getOperationName());
+  addPropagationPipeline(pm);
+  std::string pipeline = getTextualPipeline(pm);
+
+  EXPECT_EQ(llvm::StringRef(pipeline).count("sdy-unflatten-call-graph"), 1u);
 }
 
 }  // namespace

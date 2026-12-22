@@ -114,6 +114,12 @@ sdy_opt --pass-pipeline='builtin.module(sdy-export-pipeline{partitioner-stage=co
         [SDY common passes](sdy_common_passes.md)).
     -   `update-non-divisible-input-output-shardings` (default `true`): trim
         non-divisible and sub-axis shardings on function inputs and outputs.
+    -   `unflatten-call-graph` (default `false`): after closing shardings, merge
+        clones of the same function only if their manual axes and input/output
+        shardings match and their sharded bodies are equivalent. Export then
+        runs symbol DCE on the entire module, which can remove unreferenced
+        `private` or `nested` entry points. Setting
+        `avoid-export-for-partitioning=true` does not skip either pass.
     -   `mark-partial-result-with-unreduced-axes` (default `false`): mark
         partial reduction results with `unreduced` axes instead of inserting
         immediate all-reduces (automatically enabled when `partitioner-stage` is
