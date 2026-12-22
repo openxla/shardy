@@ -1061,15 +1061,149 @@ Value mayCollectivePermute(Location loc, Value input,
   return permOp.getResult();
 }
 
+// Masks out-of-bounds neighbor entries in the concatenated HALO buffer with
+// paddingValue using a single post-concatenate select.
+//
+// localZeroOffset is the index in concat where element 0 of the local shard
+// starts (negative if the leading edge of the local shard was trimmed).
+// Element j of concat has global index id * sIn + j - localZeroOffset, so the
+// valid range [0, shardCount * sIn) maps to:
+//   [localZeroOffset - id * sIn, localZeroOffset + shardCount * sIn - id * sIn)
+//
+// Applying the mask after stablehlo.concatenate rather than per neighbor
+// segment lets downstream compilers fuse the select directly into the
+// concatenate fusion instead of materializing standalone per-segment select
+// fusions.
+Value maskHaloConcatBuffer(Location loc, Value concat, int64_t dim, int64_t sIn,
+                           int64_t shardCount, int64_t localZeroOffset,
+                           bool maskLeft, bool maskRight, Value paddingValue,
+                           Value idInPartitionGroup,
+                           TensorShardingAttr localSharding,
+                           IRRewriter& rewriter) {
+  SDY_CHECK(maskLeft || maskRight);
+  auto concatType = cast<RankedTensorType>(concat.getType());
+  int64_t concatDimSize = concatType.getShape()[dim];
+  SDY_CHECK_GT(concatDimSize, 0);
+  Type idElemTy =
+      cast<RankedTensorType>(idInPartitionGroup.getType()).getElementType();
+
+  // Compute scalar bounds in 64-bit arithmetic whenever intermediate terms can
+  // overflow int32_t, then clamp those scalar bounds to [0, concatDimSize] so
+  // the full-tensor iota and comparisons stay i32 whenever concatDimSize fits.
+  int64_t maxIdMulSIn = (shardCount - 1) * sIn;
+  int64_t leftBase = localZeroOffset;
+  int64_t rightBase = maskRight ? localZeroOffset + shardCount * sIn : 0;
+  bool maskUseI64 = requires64BitOffset(concatDimSize);
+  bool boundUseI64 =
+      maskUseI64 || requires64BitOffset({shardCount, sIn, maxIdMulSIn});
+  if (maskLeft) {
+    boundUseI64 =
+        boundUseI64 || requires64BitOffset({leftBase, leftBase - maxIdMulSIn});
+  }
+  if (maskRight) {
+    boundUseI64 = boundUseI64 ||
+                  requires64BitOffset({rightBase, rightBase - maxIdMulSIn});
+  }
+
+  Type boundElemTy = getIndexOrOffsetType(rewriter, boundUseI64);
+  Type maskElemTy = getIndexOrOffsetType(rewriter, maskUseI64);
+  auto boundScalarType = RankedTensorType::get({}, boundElemTy);
+  auto maskScalarType = RankedTensorType::get({}, maskElemTy);
+
+  Value id = idInPartitionGroup;
+  if (idElemTy != boundElemTy) {
+    id = stablehlo::ConvertOp::create(rewriter, loc, boundScalarType,
+                                      idInPartitionGroup);
+  }
+  Value idMulSIn =
+      sIn == 1 ? id
+               : Value(stablehlo::MulOp::create(
+                     rewriter, loc, id,
+                     createScalarIntConstant(loc, boundElemTy, sIn, rewriter)));
+
+  Value zeroClamp;
+  Value limitClamp;
+  auto computeMaskBound = [&](int64_t base) -> Value {
+    Value bound = stablehlo::SubtractOp::create(
+        rewriter, loc,
+        createScalarIntConstant(loc, boundElemTy, base, rewriter), idMulSIn);
+    if (boundElemTy != maskElemTy) {
+      if (!zeroClamp) {
+        zeroClamp = createScalarIntConstant(loc, boundElemTy, 0, rewriter);
+        limitClamp =
+            createScalarIntConstant(loc, boundElemTy, concatDimSize, rewriter);
+      }
+      bound = stablehlo::ClampOp::create(rewriter, loc, boundScalarType,
+                                         zeroClamp, bound, limitClamp);
+      bound =
+          stablehlo::ConvertOp::create(rewriter, loc, maskScalarType, bound);
+    }
+    return bound;
+  };
+
+  Value validStart = maskLeft ? computeMaskBound(leftBase) : Value();
+  Value validEnd = maskRight ? computeMaskBound(rightBase) : Value();
+
+  bool setLocalSharding = !isFullyReplicated(localSharding);
+  auto maybeSetSharding = [&](Value val) {
+    if (setLocalSharding) {
+      setSharding(val, localSharding);
+    }
+  };
+
+  auto iotaType = RankedTensorType::get(concatType.getShape(), maskElemTy);
+  Value iota = stablehlo::IotaOp::create(rewriter, loc, iotaType,
+                                         rewriter.getI64IntegerAttr(dim));
+  maybeSetSharding(iota);
+
+  auto compareIota = [&](Value scalarBound,
+                         stablehlo::ComparisonDirection dir) -> Value {
+    Value bcastBound = stablehlo::BroadcastInDimOp::create(
+        rewriter, loc, iotaType, scalarBound,
+        rewriter.getDenseI64ArrayAttr({}));
+    maybeSetSharding(bcastBound);
+    Value cmp =
+        stablehlo::CompareOp::create(rewriter, loc, iota, bcastBound, dir);
+    maybeSetSharding(cmp);
+    return cmp;
+  };
+
+  Value validPred;
+  if (validStart) {
+    validPred = compareIota(validStart, stablehlo::ComparisonDirection::GE);
+  }
+  if (validEnd) {
+    Value ltPred = compareIota(validEnd, stablehlo::ComparisonDirection::LT);
+    if (validPred) {
+      validPred = stablehlo::AndOp::create(rewriter, loc, validPred, ltPred);
+      maybeSetSharding(validPred);
+    } else {
+      validPred = ltPred;
+    }
+  }
+
+  Value broadcastPadding = stablehlo::BroadcastInDimOp::create(
+      rewriter, loc, concatType, paddingValue,
+      rewriter.getDenseI64ArrayAttr({}));
+  maybeSetSharding(broadcastPadding);
+  Value masked = stablehlo::SelectOp::create(
+      rewriter, loc, concatType, validPred, concat, broadcastPadding);
+  maybeSetSharding(masked);
+  return masked;
+}
+
 // Gathers boundary data from left and right neighboring shards along a single
-// sharded dimension, concatenates them with the local shard, and pads the
+// sharded dimension, concatenates them with the local shard, masks
+// out-of-bounds neighbor entries with paddingValue when needed, and pads the
 // accumulated buffer with lowPad, highPad, and interiorPad to assemble
 // the HALO exchanged buffer for the dimension.
 //
 // For an undilated HALO exchange buffer, interiorPad is 0. Otherwise,
 // interiorPad is baseDilation - 1. Optional callbacks shouldMaskNonTarget and
-// sliceSegment allow skipping non-target masking and trimming segment
-// bounds prior to collective-permute for a given hop offset.
+// sliceSegment allow skipping non-target masking and trimming segment bounds
+// prior to collective-permute for a given hop offset. When multiple segments
+// are concatenated, sliceSegment must only trim the low edge of segment 0 and
+// the high edge of the last segment.
 Value assembleHaloExchangeBuffer(
     Location loc, Value input, int64_t dim, int64_t lowPad, int64_t highPad,
     Value paddingValue, int64_t leftHops, int64_t rightHops,
@@ -1091,59 +1225,21 @@ Value assembleHaloExchangeBuffer(
   int64_t rank = inputType.getRank();
   int64_t sIn = inputType.getShape()[dim];
   int64_t shardCount = activeDimSharded.getShardedSize(mesh);
-  // StableHLO collective_permute (and mayCollectivePermute on empty pairs)
-  // zero-fills non-target partitions, so masking non-targets with a zero
-  // padding value is a no-op.
-  bool zeroPaddingValue = isZeroPaddingValue(paddingValue, state.rewriter);
-
-  auto maskNeighborData = [&](Value neighborData, int64_t thresholdVal,
-                              stablehlo::ComparisonDirection direction) {
-    if (paddingValue && !zeroPaddingValue && !manualAxesInDim.empty()) {
-      Value idInPartitionGroup =
-          getIdInPartitionGroup ? getIdInPartitionGroup() : Value();
-      if (!idInPartitionGroup) {
-        return neighborData;
-      }
-      // Ensure devices not in target set use paddingValue instead of zero.
-      Type idElemTy =
-          cast<RankedTensorType>(idInPartitionGroup.getType()).getElementType();
-      Value thresholdConst =
-          createScalarIntConstant(loc, idElemTy, thresholdVal, state.rewriter);
-      Value isTargetPred = stablehlo::CompareOp::create(
-          state.rewriter, loc, idInPartitionGroup, thresholdConst, direction);
-      auto neighborType = cast<RankedTensorType>(neighborData.getType());
-      Value broadcastPadding = stablehlo::BroadcastInDimOp::create(
-          state.rewriter, loc, neighborType, paddingValue,
-          state.rewriter.getDenseI64ArrayAttr({}));
-      Value broadcastPred = stablehlo::BroadcastInDimOp::create(
-          state.rewriter, loc,
-          RankedTensorType::get(neighborType.getShape(),
-                                state.rewriter.getI1Type()),
-          isTargetPred, state.rewriter.getDenseI64ArrayAttr({}));
-      neighborData = stablehlo::SelectOp::create(
-          state.rewriter, loc, neighborType, broadcastPred, neighborData,
-          broadcastPadding);
-      if (!isFullyReplicated(localSharding)) {
-        setSharding(broadcastPadding, localSharding);
-        setSharding(broadcastPred, localSharding);
-        setSharding(neighborData, localSharding);
-      }
-    }
-    return neighborData;
-  };
 
   auto getSegmentInput = [&](Value val, int64_t offset) -> Value {
     return sliceSegment ? sliceSegment(val, offset) : val;
   };
 
+  bool maskLeft = false;
+  bool maskRight = false;
+  int64_t localSegIdx = 0;
   SmallVector<Value> concatSegments;
   if (dimExchange.useSlicedHalo) {
     int64_t hLeft = leftHops > 0 ? dimExchange.leftHaloSize : 0;
     int64_t hRight = rightHops > 0 ? dimExchange.rightHaloSize : 0;
 
     auto fetchSlicedNeighbor = [&](int64_t sliceStart, int64_t sliceSize,
-                                   int64_t shardOffset, int64_t thresholdVal,
-                                   stablehlo::ComparisonDirection direction) {
+                                   int64_t shardOffset) {
       Value sliceToSend =
           sliceAlongDim(loc, input, dim, sliceStart, sliceStart + sliceSize,
                         localSharding, state.rewriter);
@@ -1154,9 +1250,6 @@ Value assembleHaloExchangeBuffer(
       if (!isFullyReplicated(localSharding)) {
         setSharding(neighborData, localSharding);
       }
-      if (!shouldMaskNonTarget || shouldMaskNonTarget(shardOffset)) {
-        neighborData = maskNeighborData(neighborData, thresholdVal, direction);
-      }
       return neighborData;
     };
 
@@ -1164,24 +1257,25 @@ Value assembleHaloExchangeBuffer(
     // Source t sends its rightmost hLeft elements to target t + 1.
     if (hLeft > 0) {
       concatSegments.push_back(fetchSlicedNeighbor(
-          /*sliceStart=*/sIn - hLeft, /*sliceSize=*/hLeft, /*shardOffset=*/1,
-          /*thresholdVal=*/1, stablehlo::ComparisonDirection::GE));
+          /*sliceStart=*/sIn - hLeft, /*sliceSize=*/hLeft, /*shardOffset=*/1));
+      maskLeft = !shouldMaskNonTarget || shouldMaskNonTarget(1);
     }
 
     // 2. Local Shard
+    localSegIdx = static_cast<int64_t>(concatSegments.size());
     concatSegments.push_back(getSegmentInput(input, /*offset=*/0));
 
     // 3. Fetch Right Neighbor (offset = -1):
     // Source t sends its leftmost hRight elements to target t - 1.
     if (hRight > 0) {
       concatSegments.push_back(fetchSlicedNeighbor(
-          /*sliceStart=*/0, /*sliceSize=*/hRight, /*shardOffset=*/-1,
-          /*thresholdVal=*/shardCount - 1, stablehlo::ComparisonDirection::LT));
+          /*sliceStart=*/0, /*sliceSize=*/hRight, /*shardOffset=*/-1));
+      maskRight = !shouldMaskNonTarget || shouldMaskNonTarget(-1);
     }
   } else {
     concatSegments.reserve(leftHops + 1 + rightHops);
 
-    auto fetchNeighbors = [&](int64_t start, int64_t end) {
+    auto fetchNeighbors = [&](int64_t start, int64_t end, bool& maskSide) {
       for (int64_t offset = start; offset >= end; --offset) {
         SmallVector<int64_t> pairs =
             getDataShiftSourceTargetPairs(mesh, manualAxesInDim, offset);
@@ -1191,23 +1285,20 @@ Value assembleHaloExchangeBuffer(
           setSharding(neighborData, localSharding);
         }
         if (!shouldMaskNonTarget || shouldMaskNonTarget(offset)) {
-          int64_t thresholdVal = offset > 0 ? offset : shardCount + offset;
-          neighborData =
-              maskNeighborData(neighborData, thresholdVal,
-                               offset > 0 ? stablehlo::ComparisonDirection::GE
-                                          : stablehlo::ComparisonDirection::LT);
+          maskSide = true;
         }
         concatSegments.push_back(neighborData);
       }
     };
 
     // Fetch Left Neighbors (hop count h = leftHops down to 1)
-    fetchNeighbors(leftHops, 1);
+    fetchNeighbors(leftHops, 1, maskLeft);
     // Local Shard
+    localSegIdx = static_cast<int64_t>(concatSegments.size());
     concatSegments.push_back(getSegmentInput(input, /*offset=*/0));
     // Fetch Right Neighbors (hop count h = 1 up to rightHops, offset maps to -1
     // down to -rightHops)
-    fetchNeighbors(-1, -rightHops);
+    fetchNeighbors(-1, -rightHops, maskRight);
   }
 
   Value concat;
@@ -1219,11 +1310,38 @@ Value assembleHaloExchangeBuffer(
     setSharding(concat, localSharding);
   }
 
+  auto concatType = cast<RankedTensorType>(concat.getType());
+  int64_t concatDimSize = concatType.getShape()[dim];
+  // StableHLO collective_permute (and mayCollectivePermute on empty pairs)
+  // zero-fills non-target partitions, so masking non-targets with a zero
+  // padding value is a no-op.
+  if ((maskLeft || maskRight) && paddingValue &&
+      !isZeroPaddingValue(paddingValue, state.rewriter) &&
+      !manualAxesInDim.empty() && concatDimSize > 0) {
+    if (Value idInPartitionGroup =
+            getIdInPartitionGroup ? getIdInPartitionGroup() : Value()) {
+      SDY_CHECK_GT(concatSegments.size(), 1u);
+      int64_t firstSegSize =
+          cast<RankedTensorType>(concatSegments.front().getType())
+              .getDimSize(dim);
+      SDY_CHECK_LE(firstSegSize, sIn);
+      // When multiple segments are concatenated, sliceSegment only trims the
+      // low edge of segment 0 (and sliced 1-hop left neighbors are untrimmed of
+      // size hLeft), so element 0 of the local shard sits at
+      // firstSegSize + (localSegIdx - 1) * sIn in both sliced and multi-hop
+      // buffers.
+      int64_t localZeroOffset = firstSegSize + (localSegIdx - 1) * sIn;
+      concat = maskHaloConcatBuffer(loc, concat, dim, sIn, shardCount,
+                                    localZeroOffset, maskLeft, maskRight,
+                                    paddingValue, idInPartitionGroup,
+                                    localSharding, state.rewriter);
+    }
+  }
+
   if (lowPad == 0 && highPad == 0 && interiorPad == 0) {
     return concat;
   }
 
-  auto concatType = cast<RankedTensorType>(concat.getType());
   SmallVector<int64_t> concatLow(rank, 0), concatHigh(rank, 0),
       concatInterior(rank, 0);
   concatLow[dim] = lowPad;
@@ -1232,7 +1350,6 @@ Value assembleHaloExchangeBuffer(
 
   SmallVector<int64_t> paddedConcatShape =
       llvm::to_vector(concatType.getShape());
-  int64_t concatDimSize = concatType.getShape()[dim];
   int64_t dilatedSize = getDilatedDimSize(concatDimSize, interiorPad);
   paddedConcatShape[dim] = dilatedSize + lowPad + highPad;
   auto paddedConcatType =
