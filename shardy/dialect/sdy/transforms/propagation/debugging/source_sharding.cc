@@ -17,25 +17,31 @@ limitations under the License.
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Action.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/Region.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Support/LLVM.h"
@@ -582,6 +588,174 @@ int64_t maximumPropagationStep(ModuleOp moduleOp) {
   return maxStep;
 }
 
+// Looks up the origin of `axisRef` in `axisToOriginSharding`, falling back to
+// a containing or contained axis (e.g., when a full axis was split into a
+// sub-axis by `ManualComputationOp` or a `(AC,)->(A, C)` reshape, or merged by
+// a `(A, C)->(AC)` reshape).
+std::optional<OriginSharding> findAxisOriginSharding(
+    const AxisToOriginShardingMap& axisToOriginSharding, AxisRefAttr axisRef) {
+  if (auto it = axisToOriginSharding.find(axisRef);
+      it != axisToOriginSharding.end()) {
+    return it->second;
+  }
+  for (auto [otherAxis, originSharding] : axisToOriginSharding) {
+    if (otherAxis.contains(axisRef) || axisRef.contains(otherAxis)) {
+      return originSharding;
+    }
+  }
+  return std::nullopt;
+}
+
+// Copies origin entries for axes in `edgeAxes` from `src` to
+// `edgeOp.getResult()`. Returns true if any new axis origin was inserted.
+bool copyMatchingOrigins(Value src, FuncDataFlowEdgeOp edgeOp,
+                         const SmallVector<AxisRefAttr>& edgeAxes,
+                         ValueToOriginShardingMap& valueToOriginShardingMap) {
+  Value srcKey = getShardableValue(src);
+  if (!srcKey) {
+    return false;
+  }
+  auto srcIt = valueToOriginShardingMap.find(srcKey);
+  if (srcIt == valueToOriginShardingMap.end()) {
+    return false;
+  }
+  // Buffer entries before indexing `valueToOriginShardingMap` since insertion
+  // can rehash the DenseMap and invalidate `srcIt`.
+  SmallVector<std::pair<AxisRefAttr, OriginSharding>> toInsert;
+  for (AxisRefAttr axisRef : edgeAxes) {
+    if (std::optional<OriginSharding> origin =
+            findAxisOriginSharding(srcIt->second, axisRef)) {
+      toInsert.emplace_back(axisRef, *origin);
+    }
+  }
+  if (toInsert.empty()) {
+    return false;
+  }
+  AxisToOriginShardingMap& dstMap =
+      valueToOriginShardingMap[edgeOp.getResult()];
+  bool changed = false;
+  for (const auto& [axisRef, origin] : toInsert) {
+    changed |= dstMap.try_emplace(axisRef, origin).second;
+  }
+  return changed;
+}
+
+// Seeds `valueToOriginShardingMap` for `FuncDataFlowEdgeOp`s that already carry
+// a sharding (e.g., from `AddFuncDataFlowEdgesPass` or prior import passes) by
+// copying matching-axis origins from their operands and call-boundary sources.
+void seedFuncDataFlowEdgeOrigins(
+    ModuleOp moduleOp, ValueToOriginShardingMap& valueToOriginShardingMap) {
+  struct ShardedEdge {
+    FuncDataFlowEdgeOp edgeOp;
+    SmallVector<AxisRefAttr> axes;
+  };
+  SmallVector<ShardedEdge> shardedEdges;
+  llvm::SmallDenseSet<Value> shardedEdgeValues;
+  for (func::FuncOp funcOp : moduleOp.getOps<func::FuncOp>()) {
+    funcOp.walk([&](FuncDataFlowEdgeOp edgeOp) {
+      TensorShardingAttr sharding = getSharding(edgeOp);
+      if (!sharding) {
+        return;
+      }
+      SmallVector<AxisRefAttr> axes;
+      for (DimensionShardingAttr dimSharding : sharding.getDimShardings()) {
+        llvm::append_range(axes, dimSharding.getAxes());
+      }
+      if (axes.empty()) {
+        return;
+      }
+      shardedEdgeValues.insert(edgeOp.getResult());
+      shardedEdges.push_back(ShardedEdge{edgeOp, std::move(axes)});
+    });
+  }
+  if (shardedEdges.empty()) {
+    return;
+  }
+
+  SymbolTableCollection symbolTableCollection;
+  SymbolUserMap userMap(symbolTableCollection, moduleOp);
+
+  llvm::SmallDenseMap<Value, SmallVector<size_t>> dependents;
+  SmallVector<size_t> worklist;
+  SmallVector<bool> inWorklist(shardedEdges.size(), false);
+
+  auto enqueueIfChanged = [&](size_t idx, bool changed) {
+    if (changed && !inWorklist[idx]) {
+      inWorklist[idx] = true;
+      worklist.push_back(idx);
+    }
+  };
+
+  for (size_t i = 0; i < shardedEdges.size(); ++i) {
+    FuncDataFlowEdgeOp edgeOp = shardedEdges[i].edgeOp;
+    const SmallVector<AxisRefAttr>& edgeAxes = shardedEdges[i].axes;
+    Value operand = edgeOp.getOperand();
+    bool seeded = false;
+
+    if (auto blockArg = dyn_cast<BlockArgument>(operand)) {
+      auto funcOp =
+          dyn_cast_or_null<func::FuncOp>(blockArg.getOwner()->getParentOp());
+      if (!funcOp || !blockArg.getOwner()->isEntryBlock()) {
+        continue;
+      }
+      seeded |= copyMatchingOrigins(operand, edgeOp, edgeAxes,
+                                    valueToOriginShardingMap);
+      int64_t argNum = blockArg.getArgNumber();
+      for (Operation* user : userMap.getUsers(funcOp)) {
+        auto callOp = dyn_cast<func::CallOp>(user);
+        if (!callOp ||
+            symbolTableCollection.lookupNearestSymbolFrom<func::FuncOp>(
+                callOp, callOp.getCalleeAttr()) != funcOp) {
+          continue;
+        }
+        Value src = callOp.getOperand(argNum);
+        if (shardedEdgeValues.contains(src)) {
+          dependents[src].push_back(i);
+        } else {
+          seeded |= copyMatchingOrigins(src, edgeOp, edgeAxes,
+                                        valueToOriginShardingMap);
+        }
+      }
+    } else if (auto callOp = operand.getDefiningOp<func::CallOp>()) {
+      seeded |= copyMatchingOrigins(operand, edgeOp, edgeAxes,
+                                    valueToOriginShardingMap);
+      auto callee = symbolTableCollection.lookupNearestSymbolFrom<func::FuncOp>(
+          callOp, callOp.getCalleeAttr());
+      if (callee && !callee.isExternal() && callee.getBody().hasOneBlock()) {
+        if (auto returnOp = dyn_cast_or_null<func::ReturnOp>(
+                callee.getBody().front().getTerminator())) {
+          Value src =
+              returnOp.getOperand(cast<OpResult>(operand).getResultNumber());
+          if (shardedEdgeValues.contains(src)) {
+            dependents[src].push_back(i);
+          } else {
+            seeded |= copyMatchingOrigins(src, edgeOp, edgeAxes,
+                                          valueToOriginShardingMap);
+          }
+        }
+      }
+    }
+    enqueueIfChanged(
+        i, seeded || valueToOriginShardingMap.contains(edgeOp.getResult()));
+  }
+
+  while (!worklist.empty()) {
+    size_t srcIdx = worklist.pop_back_val();
+    inWorklist[srcIdx] = false;
+    Value srcVal = shardedEdges[srcIdx].edgeOp.getResult();
+    auto it = dependents.find(srcVal);
+    if (it == dependents.end()) {
+      continue;
+    }
+    for (size_t dstIdx : it->second) {
+      enqueueIfChanged(dstIdx,
+                       copyMatchingOrigins(srcVal, shardedEdges[dstIdx].edgeOp,
+                                           shardedEdges[dstIdx].axes,
+                                           valueToOriginShardingMap));
+    }
+  }
+}
+
 // Sets up `valueToOriginShardingMap` with the initial sharding origin
 // information on the `moduleOp`.
 //
@@ -606,14 +780,19 @@ void prepareShardingOriginsHandler(
                                               /*index=*/0, sourceId},
                                context));
 
-    // Handle operand of ShardingConstraintOp
+    // Handle operand of ShardingConstraintOp. Skip `FuncDataFlowEdgeOp` because
+    // `ApplyShardingConstraintsPass` never writes a constraint's sharding onto
+    // it (it replaces uses with the constraint op instead), so any existing
+    // sharding on it comes from the function/call boundary.
     Value operand = shardingConstraintOp.getOperand();
-    if (TensorShardingAttr operandSharding = getSharding(operand)) {
-      // valueIndex is always 0 because ShardingConstraintOp can have only
-      // operand.
-      saveShardingOrigins(valueToOriginShardingMap, operandSharding,
-                          OriginShardingType::CONSTRAINT, operand,
-                          /*valueIndex=*/0, sourceId);
+    if (!operand.getDefiningOp<FuncDataFlowEdgeOp>()) {
+      if (TensorShardingAttr operandSharding = getSharding(operand)) {
+        // valueIndex is always 0 because ShardingConstraintOp can have only
+        // operand.
+        saveShardingOrigins(valueToOriginShardingMap, operandSharding,
+                            OriginShardingType::CONSTRAINT, operand,
+                            /*valueIndex=*/0, sourceId);
+      }
     }
     ++sourceId;
   });
@@ -631,12 +810,15 @@ void prepareShardingOriginsHandler(
                           OriginShardingType::MC_INPUT, edge.getResult(), i,
                           sourceId);
 
-      // Handle input sources of ManualComputationOp
+      // Handle input sources of ManualComputationOp. Skip `FuncDataFlowEdgeOp`
+      // for the same reason as `ShardingConstraintOp`.
       if (edge.getSources().size() == 1) {
         Value src = edge.getSources().front();
-        if (TensorShardingAttr srcSharding = getSharding(src)) {
-          saveShardingOrigins(valueToOriginShardingMap, srcSharding,
-                              OriginShardingType::MC_INPUT, src, i, sourceId);
+        if (!src.getDefiningOp<FuncDataFlowEdgeOp>()) {
+          if (TensorShardingAttr srcSharding = getSharding(src)) {
+            saveShardingOrigins(valueToOriginShardingMap, srcSharding,
+                                OriginShardingType::MC_INPUT, src, i, sourceId);
+          }
         }
       }
     }
@@ -675,6 +857,7 @@ void prepareShardingOriginsHandler(
           OriginShardingType::OUTPUT, returnOperand.get(), valueIndex);
     }
   }
+  seedFuncDataFlowEdgeOrigins(moduleOp, valueToOriginShardingMap);
 }
 
 // Sets up `funcResultToEdgesMap` for saving the edge source information
@@ -702,19 +885,9 @@ std::optional<OriginSharding> lookUpValueOriginSharding(
     SDY_LOG(WARNING) << "Couldn't find sharding origin for value";
     return std::nullopt;
   }
-  const AxisToOriginShardingMap& axisToOriginSharding = valueIt->second;
-  if (auto it = axisToOriginSharding.find(axisRef);
-      it != axisToOriginSharding.end()) {
-    return it->second;
-  }
-  // If we can't find the axis, it may mean it's been split due to a
-  // (AC,)->(A, C) reshape or merged due to a (A, C)->(AC) reshape.
-  // In that case, we just return the first sharding origin we find with
-  // the same full axis name.
-  for (auto [otherAxis, originSharding] : axisToOriginSharding) {
-    if (otherAxis.contains(axisRef) || axisRef.contains(otherAxis)) {
-      return originSharding;
-    }
+  if (std::optional<OriginSharding> origin =
+          findAxisOriginSharding(valueIt->second, axisRef)) {
+    return origin;
   }
   SDY_LOG(WARNING) << "Couldn't find sharding origin";
   return std::nullopt;
