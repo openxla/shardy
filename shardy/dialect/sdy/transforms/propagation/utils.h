@@ -17,6 +17,7 @@ limitations under the License.
 #define SHARDY_DIALECT_SDY_TRANSFORMS_PROPAGATION_UTILS_H_
 
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
@@ -42,6 +43,21 @@ PropagationDirection unionOfPropagationDirections(PropagationDirection d1,
 // - (Any, BOTH)         -> Any
 PropagationDirection intersectionOfPropagationDirections(
     PropagationDirection d1, PropagationDirection d2);
+
+// Returns true if `sharding` is non-null and not a fully open placeholder
+// sharding (i.e., empty replicated/unreduced axes and all dimension shardings
+// are open, empty, and without priorities; rank-0 shardings are treated as
+// non-placeholders).
+bool isNonPlaceholderSharding(TensorShardingAttr sharding);
+
+// Returns `value`'s sharding if it is a non-placeholder sharding (same as
+// `isNonPlaceholderSharding`, except rank-0 shardings on results of
+// multi-result ops are treated as placeholders), or null otherwise.
+TensorShardingAttr getNonPlaceholderSharding(Value value);
+
+// Returns true if `value` has a non-placeholder sharding (see
+// `getNonPlaceholderSharding`).
+bool hasNonPlaceholderSharding(Value value);
 
 // Returns whether `sharding` and `anotherSharding` are equivalent.
 bool isEquivalent(TensorShardingAttr sharding,
