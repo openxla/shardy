@@ -192,10 +192,12 @@ cc_test(
         "//shardy/dialect/sdy/ir:testing_utils",
         "//shardy/dialect/sdy/transforms/common:partitioner_stage",
         "//shardy/dialect/sdy/transforms/common:propagation_options",
+        "//shardy/dialect/sdy/transforms/propagation:auto_partitioner_registry",
         "//shardy/dialect/sdy/transforms/propagation:passes",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
     ],
 )

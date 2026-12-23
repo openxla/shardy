@@ -21,6 +21,7 @@ limitations under the License.
 #include "llvm/ADT/BitVector.h"  // IWYU pragma: keep
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"  // IWYU pragma: keep
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
@@ -51,6 +52,25 @@ bool bothForwardAndBackward(PropagationDirection lhs,
           rhs == PropagationDirection::FORWARD);
 }
 
+bool isNonPlaceholderShardingImpl(TensorShardingAttr sharding,
+                                  bool isMultiResultOpResult) {
+  if (!sharding) {
+    return false;
+  }
+  if (!sharding.getReplicatedAxes().empty() ||
+      !sharding.getUnreducedAxes().empty()) {
+    return true;
+  }
+  if (sharding.getRank() == 0) {
+    return !isMultiResultOpResult;
+  }
+  return !llvm::all_of(
+      sharding.getDimShardings(), [](const DimensionShardingAttr dimSharding) {
+        return dimSharding.emptyAxes() && !dimSharding.getIsClosed() &&
+               !dimSharding.getPriority().has_value();
+      });
+}
+
 }  // namespace
 
 PropagationDirection unionOfPropagationDirections(PropagationDirection d1,
@@ -63,6 +83,29 @@ PropagationDirection intersectionOfPropagationDirections(
     PropagationDirection d1, PropagationDirection d2) {
   return bothForwardAndBackward(d1, d2) ? PropagationDirection::NONE
                                         : std::min(d2, d1);
+}
+
+bool isNonPlaceholderSharding(TensorShardingAttr sharding) {
+  return isNonPlaceholderShardingImpl(sharding,
+                                      /*isMultiResultOpResult=*/false);
+}
+
+TensorShardingAttr getNonPlaceholderSharding(Value value) {
+  Value shardableValue = getShardableValue(value);
+  if (!shardableValue) {
+    return nullptr;
+  }
+  TensorShardingAttr sharding = getSharding(shardableValue);
+  auto opResult = dyn_cast<OpResult>(shardableValue);
+  bool isMultiResultOpResult =
+      opResult && opResult.getOwner()->getNumResults() > 1;
+  return isNonPlaceholderShardingImpl(sharding, isMultiResultOpResult)
+             ? sharding
+             : nullptr;
+}
+
+bool hasNonPlaceholderSharding(Value value) {
+  return getNonPlaceholderSharding(value) != nullptr;
 }
 
 bool isEquivalent(TensorShardingAttr sharding,
