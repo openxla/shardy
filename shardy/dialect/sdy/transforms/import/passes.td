@@ -89,6 +89,36 @@ def AddFuncDataFlowEdgesPass : Pass<"sdy-add-func-data-flow-edges", "ModuleOp"> 
   let dependentDialects = ["mlir::sdy::SdyDialect"];
 }
 
+def PropagateShardingToFuncDataFlowEdgesPass
+    : Pass<"sdy-propagate-sharding-to-func-data-flow-edges", "ModuleOp"> {
+  let summary = "Copies existing boundary shardings onto unsharded `FuncDataFlowEdgeOp`s.";
+  let description = [{
+    Copies existing non-placeholder, non-single-device shardings without
+    unreduced axes (preserving dimension closedness, open dims, replicated axes,
+    and priorities) across `func.call` boundaries onto unsharded
+    `sdy.func_data_flow_edge` ops:
+
+    * For a non-main `func.func` entry-block argument edge whose operand also
+      has no non-placeholder sharding, copies the operand sharding when the
+      function has at least one symbol user, all users are visible direct
+      `func.call` ops to that function, and every call passes the exact same
+      sharding at that argument index.
+    * For a `func.call` result edge whose operand also has no non-placeholder
+      sharding, copies the callee `func.return` operand sharding when the callee
+      is a single-block non-external function without a non-placeholder result
+      sharding at that index.
+
+    Skips attaching a sharding onto an edge if any referenced axis overlaps the
+    manual axes of an enclosing `sdy.manual_computation` or
+    `sdy.func_manual_axes` on the enclosing function.
+
+    Propagates transitively to a fixed point so chained calls and
+    producer-to-consumer calls retain closedness before
+    `sdy-apply-sharding-constraints` and propagation.
+  }];
+  let dependentDialects = ["mlir::sdy::SdyDialect"];
+}
+
 def ApplyShardingConstraintsPass : Pass<"sdy-apply-sharding-constraints", "ModuleOp"> {
   let summary = "Applies constraints that dictate the sharding of their input.";
   let description = [{
