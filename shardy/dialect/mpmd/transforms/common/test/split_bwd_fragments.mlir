@@ -155,6 +155,57 @@ func.func public @split_simple_cant_pull(%arg0: !mesh1_16x8_f32, %arg1 : !mesh1_
     func.return %0#0, %4 : !mesh1_16x16_f32, !mesh0_16x64_f32
 }
 
+// This is exactly like `split_simple_cant_pull`, but the function has an extra
+// op. Only the ops of the fragment decide whether there is anything to pull, so
+// the fragment is still not split.
+// CHECK-LABEL: @split_simple_cant_pull_extra_op
+func.func public @split_simple_cant_pull_extra_op(%arg0: !mesh1_16x8_f32, %arg1 : !mesh1_8x16_f32, %arg2: !mesh1_16x64_f32) -> (!mesh1_16x16_f32, !mesh0_16x64_f32, !mesh0_16x64_f32)
+  attributes {topology = #mpmd.topology<<"mesh0" : <["x"=1]>>, <"mesh1" : <["x"=1]>>>} {
+    // CHECK:      %[[F:.*]]:2 = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%arg0, %arg1, %arg2)
+    // CHECK-NEXT:   %[[D1:.*]] = stablehlo.dot %[[_:.*]], %[[_:.*]] {dot_one}
+    // CHECK-NEXT:   %[[D2:.*]] = stablehlo.dot %[[D1]], %[[_:.*]] {dot_two}
+    // CHECK-NEXT:   mpmd.return %[[D1]], %[[D2]]
+    // CHECK:      %[[T:.*]] = mpmd.transfer %[[F]]#1
+    // CHECK-NEXT: return %[[F]]#0, %[[T]]
+    %t = mpmd.transfer %arg2 : (!mesh1_16x64_f32) -> !mesh0_16x64_f32
+    %0:2 = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%arg0, %arg1, %arg2)
+      (%arg10: tensor<16x8xf32>, %arg11 : tensor<8x16xf32>, %arg12: tensor<16x64xf32>) {
+        %1 = "stablehlo.dot"(%arg10, %arg11) {dot_one} : (tensor<16x8xf32>, tensor<8x16xf32>) -> tensor<16x16xf32>
+        %2 = "stablehlo.dot"(%1, %arg12) {dot_two} : (tensor<16x16xf32>, tensor<16x64xf32>) -> tensor<16x64xf32>
+        mpmd.return %1, %2 : tensor<16x16xf32>, tensor<16x64xf32>
+      } : (!mesh1_16x8_f32, !mesh1_8x16_f32, !mesh1_16x64_f32) -> (!mesh1_16x16_f32, !mesh1_16x64_f32)
+    %4 = mpmd.transfer %0#1 : (!mesh1_16x64_f32) -> !mesh0_16x64_f32
+    func.return %0#0, %4, %t : !mesh1_16x16_f32, !mesh0_16x64_f32, !mesh0_16x64_f32
+}
+
+// The fragment has two non-pullable ops, and the function has three ops. Only
+// the ops of the fragment decide whether there is anything to pull, so the
+// second dot is still pulled out.
+// CHECK-LABEL: @split_simple_two_non_pullable_ops
+func.func public @split_simple_two_non_pullable_ops(%arg0: !mesh1_16x8_f32, %arg1 : !mesh1_8x16_f32, %arg2: !mesh1_16x64_f32) -> (!mesh0_16x16_f32, !mesh1_16x64_f32)
+  attributes {topology = #mpmd.topology<<"mesh0" : <["x"=1]>>, <"mesh1" : <["x"=1]>>>} {
+    // CHECK:     %[[F1:.*]]:2 = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%arg0, %arg1) {split_keep_transferred}
+    // CHECK-NEXT:   %[[D1:.*]] = stablehlo.dot %[[_:.*]], %[[_:.*]] {dot_one}
+    // CHECK-NEXT:   %[[ADD:.*]] = stablehlo.add %[[D1]], %[[D1]]
+    // CHECK-NEXT:   mpmd.return %[[ADD]], %[[D1]]
+
+    // CHECK:     %[[F2:.*]] = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%arg2, %[[F1]]#1) {split_drop_transferred}
+    // CHECK-NEXT:   %[[D2:.*]] = stablehlo.dot %[[_:.*]], %[[_:.*]] {dot_two}
+    // CHECK-NEXT:   mpmd.return %[[D2]]
+
+    // CHECK:     %[[T:.*]] = mpmd.transfer %[[F1]]#0
+    // CHECK-NEXT: return %[[T]], %[[F2]]
+    %0:2 = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%arg0, %arg1, %arg2)
+      (%arg10: tensor<16x8xf32>, %arg11 : tensor<8x16xf32>, %arg12: tensor<16x64xf32>) {
+        %1 = "stablehlo.dot"(%arg10, %arg11) {dot_one} : (tensor<16x8xf32>, tensor<8x16xf32>) -> tensor<16x16xf32>
+        %2 = stablehlo.add %1, %1 : tensor<16x16xf32>
+        %3 = "stablehlo.dot"(%1, %arg12) {dot_two} : (tensor<16x16xf32>, tensor<16x64xf32>) -> tensor<16x64xf32>
+        mpmd.return %2, %3 : tensor<16x16xf32>, tensor<16x64xf32>
+      } : (!mesh1_16x8_f32, !mesh1_8x16_f32, !mesh1_16x64_f32) -> (!mesh1_16x16_f32, !mesh1_16x64_f32)
+    %4 = mpmd.transfer %0#0 : (!mesh1_16x16_f32) -> !mesh0_16x16_f32
+    func.return %4, %0#1 : !mesh0_16x16_f32, !mesh1_16x64_f32
+}
+
 // CHECK-LABEL: @split_simple_multiple_matmuls
 func.func public @split_simple_multiple_matmuls(%arg0: !mesh1_16x8_f32, %arg1 : !mesh1_8x16_f32, %arg2: !mesh1_16x64_f32) -> (!mesh0_16x16_f32, !mesh1_8x64_f32)
   attributes {topology = #mpmd.topology<<"mesh0" : <["x"=1]>>, <"mesh1" : <["x"=1]>>>} {
