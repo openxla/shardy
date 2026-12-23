@@ -13,14 +13,15 @@ Inside `mlir::sdy::addPropagationPipeline`, Shardy checks
 `PropagationOptions::enableAutoPartitioning`:
 
 1.  Shardy runs import passes, user-priority propagation
-    (`UserPriorityPropagationPass`), function data-flow edge sinking, result
-    sharding propagation, and call-graph unflattening.
+    (`UserPriorityPropagationPass`), function data-flow edge sinking, and result
+    sharding propagation.
 2.  If `options.enableAutoPartitioning` is `true`, Shardy dumps
     `propagation_before_auto_partitioning.mlir` (when `dumpDirectory` is set)
     and calls `AutoPartitionerRegistry::addPasses(pm)` to append the registered
     auto-partitioning passes.
 3.  Shardy then runs `InsertFuncCallReshardsPass` and `addExportPipeline` to
-    finalize shardings and run the [SPMD partitioner](spmd_partitioner.md).
+    finalize shardings, unflatten the call graph, and run the
+    [SPMD partitioner](spmd_partitioner.md).
 
 Because user-specified shardings are propagated first, the automatic partitioner
 receives a module that already reflects all user constraints and only needs to
@@ -74,7 +75,7 @@ mlir::sdy::addPropagationPipeline(pm, options);
 ## Contract for auto-partitioning passes
 
 Passes added through `AutoPartitionerRegistry` operate in place on the
-`mlir::ModuleOp` and must follow two rules:
+`mlir::ModuleOp` and must follow these rules:
 
 -   **Annotate shardings only**: passes may add or update SDY sharding
     attributes on operations, function arguments, and function results, but
@@ -83,6 +84,10 @@ Passes added through `AutoPartitionerRegistry` operate in place on the
 -   **Respect existing shardings**: the module may already carry user-specified
     and propagated shardings on entry, and Shardy's export passes will process
     the resulting shardings afterward.
+-   **Preserve call-graph metadata**: when `dedupFunctionsFully` is `false`, the
+    call graph is still flattened at this stage and passes must preserve
+    `sdy.original_func_name` and `sdy.func_manual_axes` attributes so
+    `UnflattenCallGraphPass` can deduplicate clones after `CloseShardingsPass`.
 
 ## Integration with XLA
 
