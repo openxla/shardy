@@ -136,6 +136,39 @@ func.func public @split_simple_with_side_effects(%arg0: !mesh1_16x8_f32, %arg1 :
     func.return %4, %0#1 : !mesh0_16x16_f32, !mesh1_16x64_f32
 }
 
+// The custom call flows to no result, but it has side effects, so it is kept
+// and stays in the pulled fragment. Its operand is only needed by the
+// transferred result, so the pulled fragment must receive it as a residual.
+// CHECK-LABEL: @split_unused_op_with_side_effects
+func.func public @split_unused_op_with_side_effects(%arg0: !mesh1_16x8_f32, %arg1 : !mesh1_8x16_f32, %arg2: !mesh1_16x64_f32) -> (!mesh0_16x16_f32, !mesh1_16x64_f32)
+  attributes {topology = #mpmd.topology<<"mesh0" : <["x"=1]>>, <"mesh1" : <["x"=1]>>>} {
+    // CHECK:     %[[F1:.*]]:3 = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%arg0, %arg1) {split_keep_transferred}
+    // CHECK-DAG:   %[[C:.*]] = stablehlo.constant
+    // CHECK-DAG:   %[[D1:.*]] = stablehlo.dot %[[_:.*]], %[[_:.*]] {dot_one}
+    // CHECK:       %[[ADD:.*]] = stablehlo.add %[[D1]], %[[C]]
+    // CHECK-NEXT:  mpmd.return %[[ADD]], %[[C]], %[[D1]]
+
+    // CHECK:     %[[F2:.*]] = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%[[F1]]#1, %arg2, %[[F1]]#2) {split_drop_transferred}
+    // CHECK-SAME:  (%[[C_ARG:arg[0-9]+]]: tensor<16x16xf32>
+    // CHECK-NEXT:  stablehlo.custom_call @foo(%[[C_ARG]]) {has_side_effect = true}
+    // CHECK-NEXT:  %[[D2:.*]] = stablehlo.dot %[[_:.*]], %[[_:.*]] {dot_two}
+    // CHECK-NEXT:  mpmd.return %[[D2]]
+
+    // CHECK:     %[[T:.*]] = mpmd.transfer %[[F1]]#0
+    // CHECK-NEXT: return %[[T]], %[[F2]]
+    %0:2 = mpmd.fragment<mesh="mesh1", origin=["block"(1)]> (%arg0, %arg1, %arg2)
+      (%arg10: tensor<16x8xf32>, %arg11 : tensor<8x16xf32>, %arg12: tensor<16x64xf32>) {
+        %1 = "stablehlo.dot"(%arg10, %arg11) {dot_one} : (tensor<16x8xf32>, tensor<8x16xf32>) -> tensor<16x16xf32>
+        %c = stablehlo.constant dense<1.0> : tensor<16x16xf32>
+        %2 = stablehlo.add %1, %c : tensor<16x16xf32>
+        %3 = stablehlo.custom_call @foo(%c) {has_side_effect = true} : (tensor<16x16xf32>) -> tensor<16x16xf32>
+        %4 = "stablehlo.dot"(%1, %arg12) {dot_two} : (tensor<16x16xf32>, tensor<16x64xf32>) -> tensor<16x64xf32>
+        mpmd.return %2, %4 : tensor<16x16xf32>, tensor<16x64xf32>
+      } : (!mesh1_16x8_f32, !mesh1_8x16_f32, !mesh1_16x64_f32) -> (!mesh1_16x16_f32, !mesh1_16x64_f32)
+    %5 = mpmd.transfer %0#0 : (!mesh1_16x16_f32) -> !mesh0_16x16_f32
+    func.return %5, %0#1 : !mesh0_16x16_f32, !mesh1_16x64_f32
+}
+
 // CHECK-LABEL: @split_simple_cant_pull
 func.func public @split_simple_cant_pull(%arg0: !mesh1_16x8_f32, %arg1 : !mesh1_8x16_f32, %arg2: !mesh1_16x64_f32) -> (!mesh1_16x16_f32, !mesh0_16x64_f32)
   attributes {topology = #mpmd.topology<<"mesh0" : <["x"=1]>>, <"mesh1" : <["x"=1]>>>} {

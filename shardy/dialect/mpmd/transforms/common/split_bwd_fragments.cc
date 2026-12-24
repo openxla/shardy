@@ -225,9 +225,20 @@ void PullResultsOutOf(IRRewriter& rewriter, FragmentOp fragment,
       fragment->getBlock()->getOperations().size()) {
     return;
   }
-  // We calculate the residuals as the root values flowing to the pullables.
+  // We calculate the residuals as the root values flowing to the pullables, and
+  // to the ops that flow to no result. Those stay in the pulled fragment, where
+  // the non-pullable ops defining their operands are erased, and DCE keeps them
+  // when they may have side effects.
+  std::vector<Value> needed_in_pulled(pullable_results.begin(),
+                                      pullable_results.end());
+  DenseSet<Operation*> pullable_ops = CollectOpsFlowingTo(needed_in_pulled);
+  for (Operation& op : region.front().without_terminator()) {
+    if (!non_pullable_ops.contains(&op) && !pullable_ops.contains(&op)) {
+      llvm::append_range(needed_in_pulled, GetEffectiveOperands(&op));
+    }
+  }
   SetVector<Value> residuals = CollectRootsForValues(
-      /*values=*/std::move(pullable_results),
+      /*values=*/std::move(needed_in_pulled),
       /*boundary_ops=*/non_pullable_ops);
 
   // 1. Create the fragment with only transferred and residual results.
