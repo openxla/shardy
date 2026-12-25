@@ -946,6 +946,29 @@ OpShardingRuleAttr createOpShardingRule(Operation* op,
         return OpShardingRuleAttr();
       })
       .Case([](stablehlo::DotGeneralOp dotGeneral) {
+        if (dotGeneral.hasExtensions()) {
+          // TODO(b/587604140): Support sharding block-scaled and sparse dots.
+          // Replicate each dimension separately so free axes are gathered.
+          OpShardingRuleBuilder builder(dotGeneral);
+          SmallVector<int64_t> operandDims(dotGeneral.getNumOperands(),
+                                           kNullDim);
+          for (auto [operandIdx, operand] :
+               llvm::enumerate(dotGeneral.getOperands())) {
+            for (auto [dim, dimSize] :
+                 llvm::enumerate(getTensorShape(operand))) {
+              operandDims[operandIdx] = dim;
+              builder.addFactor(operandDims, kNullDim, dimSize,
+                                FactorType::kNeedReplication);
+            }
+            operandDims[operandIdx] = kNullDim;
+          }
+          for (auto [dim, dimSize] :
+               llvm::enumerate(getTensorShape(dotGeneral.getResult()))) {
+            builder.addFactorSameForAllResults(dim, dimSize,
+                                               FactorType::kNeedReplication);
+          }
+          return builder.build();
+        }
         stablehlo::DotDimensionNumbersAttr dimNums =
             dotGeneral.getDotDimensionNumbers();
         ArrayRef<int64_t> lhsBatchingDims = dimNums.getLhsBatchingDimensions();
