@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <string>
@@ -26,6 +27,7 @@ limitations under the License.
 
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -693,6 +695,45 @@ TEST_F(UtilsTest, GetShardableValue_AsyncStartOp) {
   ASSERT_TRUE(blockArg);
   ASSERT_TRUE(operand);
   EXPECT_EQ(getShardableValue(blockArg), operand);
+}
+
+TEST_F(UtilsTest, GetShardableValueFunctionNonEntryBlockArg) {
+  OwningOpRef<ModuleOp> localModule =
+      mlir::parseSourceString<ModuleOp>(R"mlir(module {
+  sdy.mesh @mesh = <["x"=2, "y"=2]>
+  func.func @main(%arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> tensor<8x8xf32> {
+    return %arg0 : tensor<8x8xf32>
+  ^bb1(%b0: tensor<8xf32>, %b1: tensor<8x8xf32>):
+    return %b1 : tensor<8x8xf32>
+  }
+})mlir",
+                                        &context);
+  ASSERT_TRUE(localModule);
+
+  auto funcOp = localModule->lookupSymbol<func::FuncOp>("main");
+  ASSERT_TRUE(funcOp);
+  ASSERT_EQ(funcOp.getBody().getBlocks().size(), 2);
+
+  Block& entryBlock = funcOp.getBody().front();
+  Block& secondBlock = *std::next(funcOp.getBody().begin());
+  Value entryArg = entryBlock.getArgument(0);
+  Value nonEntryArg0 = secondBlock.getArgument(0);
+  Value nonEntryArg1 = secondBlock.getArgument(1);
+
+  TensorShardingAttr entrySharding = getSharding(entryArg);
+  ASSERT_TRUE(entrySharding);
+  EXPECT_EQ(getShardableValue(entryArg), entryArg);
+
+  EXPECT_FALSE(getShardableValue(nonEntryArg0));
+  EXPECT_FALSE(getShardableValue(nonEntryArg1));
+  EXPECT_FALSE(getSharding(nonEntryArg0));
+  EXPECT_FALSE(getSharding(nonEntryArg1));
+
+  TensorShardingAttr otherSharding =
+      TensorShardingAttr::getFullyClosed(&context, /*rank=*/2, "mesh");
+  setSharding(nonEntryArg0, otherSharding);
+  setSharding(nonEntryArg1, otherSharding);
+  EXPECT_EQ(getSharding(entryArg), entrySharding);
 }
 
 TEST_F(UtilsTest, GetMainFuncOrDie_MainIsFirst) {

@@ -41,6 +41,7 @@ limitations under the License.
 #include "mlir/Analysis/CallGraph.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -376,7 +377,10 @@ Value getShardableValue(Value value) {
   }
 
   return TypeSwitch<Operation*, Value>(getOwningOp(value))
-      .Case([&](FunctionOpInterface) { return value; })
+      .Case([&](FunctionOpInterface) {
+        return cast<BlockArgument>(value).getOwner()->isEntryBlock() ? value
+                                                                     : nullptr;
+      })
       .Case([&](ShardableDataFlowOpInterface shardableRegionOp) {
         return shardableRegionOp.getEdgeOwnerFromTarget(value);
       })
