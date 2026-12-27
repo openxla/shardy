@@ -89,7 +89,7 @@ sdy_opt --pass-pipeline='builtin.module(sdy-export-pipeline{partitioner-stage=co
 -   **`sdy-propagation-pipeline`**: Runs `sdy-import-pipeline`, call-graph
     flattening (unless `dedup-functions-fully=true`), sharding constraint
     application, sharding group import, `UserPriorityPropagationPass`, function
-    result propagation, call-graph unflattening, optional
+    result propagation, optional
     [automatic partitioning](automatic_partitioner.md), call reshards, and
     `sdy-export-pipeline`. On the CLI, `sdy-propagation-pipeline` exposes
     `dedup-functions-fully` (default `false`) and disables mesh inlining
@@ -125,6 +125,8 @@ sdy_opt --pass-pipeline='builtin.module(sdy-export-pipeline{partitioner-stage=co
         `false`), and `dump-propagation-edges` (default `false`): dump
         intermediate MLIR modules and propagation debug metadata.
     -   `avoid-reshards-on-calls` (default `false`), `rng-bit-generator-unsafe`
-        (default `true`), and `verify-single-mesh-consistency` (default `true`
-        in debug builds, `false` in release builds): control call reshards, RNG
-        partitioning behavior, and single-mesh verification.
+        (default `true`), `verify-single-mesh-consistency` (default `true` in
+        debug builds, `false` in release builds), and `unflatten-call-graph`
+        (default `false`, enabled by `sdy-propagation-pipeline`): control call
+        reshards, RNG partitioning behavior, single-mesh verification, and
+        post-closing call-graph unflattening.
