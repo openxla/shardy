@@ -57,13 +57,13 @@ class OpShardingRuleBuilder {
   explicit OpShardingRuleBuilder(
       Operation* op, std::optional<int64_t> reserveNumFactors = std::nullopt);
 
-  // Builds the `OpShardingRuleAttr`.
+  // Builds the OpShardingRuleAttr.
   //
-  // Since all dimensions must have at least one factor, this method will add a
-  // factor of size 1 to all dimensions that don't have a factor. This is done
-  // in place for `factorSizes`, hence this method is not const, however the
-  // additional factor sizes are removed after `OpShardingRuleAttr` is created,
-  // so the builder is unchanged.
+  // Since all dimensions must have at least one factor, this method adds a
+  // need-replication factor of size 1 to all dimensions that don't have a
+  // factor. This is done in place for factorSizes and needReplicationFactors,
+  // hence this method is not const; however, the additional entries are
+  // removed after OpShardingRuleAttr is created, so the builder is unchanged.
   OpShardingRuleAttr build();
 
   // Generic builder for any pointwise op (e.g. tanh, add, and, ceiling, etc.)
