@@ -820,6 +820,34 @@ func.func @dot_general_many_mixed_dims(%arg0: tensor<2x4x8x4x64x32xf32>, %arg1: 
   return %0 : tensor<2x4x8x4x16xf32>
 }
 
+// CHECK-LABEL: func @dot_general_block_scaling_lhs_only
+func.func @dot_general_block_scaling_lhs_only(%arg0: tensor<3x64xf4E2M1FN>, %arg1: tensor<64x5xf4E2M1FN>, %arg2: tensor<3x2xf8E8M0FNU>) -> tensor<3x5xbf16> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [k, l], [m, n])->([o, p]) {i=3, j=64, k=64, l=5, m=3, n=2, o=3, p=5} need_replication={i, j, k, l, m, n, o, p}>
+  %0 = stablehlo.dot_general %arg0, %arg1, [%arg2], contracting_dims = [1] x [0] {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>>} : (tensor<3x64xf4E2M1FN>, tensor<64x5xf4E2M1FN>, tensor<3x2xf8E8M0FNU>) -> tensor<3x5xbf16>
+  return %0 : tensor<3x5xbf16>
+}
+
+// CHECK-LABEL: func @dot_general_block_scaling_lhs_and_rhs
+func.func @dot_general_block_scaling_lhs_and_rhs(%arg0: tensor<3x64xf8E4M3FN>, %arg1: tensor<64x5xf8E4M3FN>, %arg2: tensor<3x2xf8E8M0FNU>, %arg3: tensor<4x5xf8E8M0FNU>) -> tensor<3x5xbf16> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [k, l], [m, n], [o, p])->([q, r]) {i=3, j=64, k=64, l=5, m=3, n=2, o=4, p=5, q=3, r=5} need_replication={i, j, k, l, m, n, o, p, q, r}>
+  %0 = stablehlo.dot_general %arg0, %arg1, [%arg2, %arg3], contracting_dims = [1] x [0] {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>, rhs = <scale_idx = 3>>} : (tensor<3x64xf8E4M3FN>, tensor<64x5xf8E4M3FN>, tensor<3x2xf8E8M0FNU>, tensor<4x5xf8E8M0FNU>) -> tensor<3x5xbf16>
+  return %0 : tensor<3x5xbf16>
+}
+
+// CHECK-LABEL: func @dot_general_sparsity
+func.func @dot_general_sparsity(%arg0: tensor<3x64xbf16>, %arg1: tensor<16x8xbf16>, %arg2: tensor<16x2xi8>) -> tensor<3x8xbf16> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j], [k, l], [m, n])->([o, p]) {i=3, j=64, k=16, l=8, m=16, n=2, o=3, p=8} need_replication={i, j, k, l, m, n, o, p}>
+  %0 = stablehlo.dot_general %arg0, %arg1, [%arg2], contracting_dims = [1] x [0] {sparsity_config = #stablehlo.sparsity_config<rhs = <num_non_zero = 1, block_size = 4, dimension = 0, stride = 1, idx = 2>>} : (tensor<3x64xbf16>, tensor<16x8xbf16>, tensor<16x2xi8>) -> tensor<3x8xbf16>
+  return %0 : tensor<3x8xbf16>
+}
+
+// CHECK-LABEL: func @dot_general_block_scaling_scalar_result
+func.func @dot_general_block_scaling_scalar_result(%arg0: tensor<64xf8E4M3FN>, %arg1: tensor<64xf8E4M3FN>, %arg2: tensor<2xf8E8M0FNU>) -> tensor<bf16> {
+  // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i], [j], [k])->([]) {i=64, j=64, k=2} need_replication={i, j, k}>
+  %0 = stablehlo.dot_general %arg0, %arg1, [%arg2], contracting_dims = [0] x [0] {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>>} : (tensor<64xf8E4M3FN>, tensor<64xf8E4M3FN>, tensor<2xf8E8M0FNU>) -> tensor<bf16>
+  return %0 : tensor<bf16>
+}
+
 // CHECK-LABEL: func @dynamic_slice
 func.func @dynamic_slice(%arg0: tensor<32x4x8xf32>, %arg1: tensor<i32>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> tensor<32x1x2xf32> {
   // CHECK: sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k], [], [], [])->([i, j, k]) {i=32, j=4, k=8} need_replication={j, k} blocked_propagation={j, k}>

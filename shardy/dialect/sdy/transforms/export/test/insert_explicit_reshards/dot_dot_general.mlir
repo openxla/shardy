@@ -747,3 +747,50 @@ func.func @dot_general_scalar_result_multiple_contracting_dims_sharded(
   %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [0, 1] x [0, 1] : (tensor<6x12xf32>, tensor<6x12xf32>) -> tensor<f32>
   return %0 : tensor<f32>
 }
+
+// CHECK-LABEL: func @dot_general_block_scaling_replicates_all_operands_and_result
+func.func @dot_general_block_scaling_replicates_all_operands_and_result(
+    %arg0: tensor<12x128xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %arg1: tensor<128x6xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg2: tensor<12x4xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+    %arg3: tensor<4x6xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>})
+    -> (tensor<12x6xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
+  // CHECK-NEXT: %[[LHS:.*]] = sdy.reshard %arg0 <@mesh, [{}, {}]> : tensor<12x128xf8E4M3FN>
+  // CHECK-NEXT: %[[RHS:.*]] = sdy.reshard %arg1 <@mesh, [{}, {}]> : tensor<128x6xf8E4M3FN>
+  // CHECK-NEXT: %[[RHS_SCALE:.*]] = sdy.reshard %arg3 <@mesh, [{}, {}]> : tensor<4x6xf8E8M0FNU>
+  // CHECK-NEXT: %[[DOT:.*]] = stablehlo.dot_general %[[LHS]], %[[RHS]], [%arg2, %[[RHS_SCALE]]], contracting_dims = [1] x [0]
+  // CHECK-SAME:   {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>, rhs = <scale_idx = 3>>, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>}
+  // CHECK-NEXT: %[[RES:.*]] = sdy.reshard %[[DOT]] <@mesh, [{"x"}, {}]> : tensor<12x6xbf16>
+  // CHECK-NEXT: return %[[RES]] : tensor<12x6xbf16>
+  %0 = stablehlo.dot_general %arg0, %arg1, [%arg2, %arg3], contracting_dims = [1] x [0]
+      {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>, rhs = <scale_idx = 3>>,
+       sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>}
+      : (tensor<12x128xf8E4M3FN>, tensor<128x6xf8E4M3FN>, tensor<12x4xf8E8M0FNU>, tensor<4x6xf8E8M0FNU>) -> tensor<12x6xbf16>
+  return %0 : tensor<12x6xbf16>
+}
+
+// CHECK-LABEL: func @dot_general_block_scaling_in_manual_computation
+func.func @dot_general_block_scaling_in_manual_computation(
+    %arg0: tensor<12x128xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %arg1: tensor<128x6xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>},
+    %arg2: tensor<12x4xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
+    -> (tensor<12x6xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) {
+  // CHECK-NEXT: %[[MC:.*]] = sdy.manual_computation(%arg0, %arg1, %arg2)
+  // CHECK-SAME:   manual_axes={"x", "y"} (%arg3: tensor<3x64xf8E4M3FN>, %arg4: tensor<64x6xf8E4M3FN>, %arg5: tensor<3x2xf8E8M0FNU>) {
+  // CHECK-NEXT:   %[[DOT:.*]] = stablehlo.dot_general %arg3, %arg4, [%arg5], contracting_dims = [1] x [0]
+  // CHECK-SAME:     {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>>}
+  // CHECK-NEXT:   sdy.return %[[DOT]] : tensor<3x6xbf16>
+  // CHECK-NEXT: }
+  // CHECK-NEXT: return %[[MC]] : tensor<12x6xbf16>
+  %0 = sdy.manual_computation(%arg0, %arg1, %arg2)
+      in_shardings=[<@mesh, [{"x"}, {"y"}]>, <@mesh, [{"y"}, {}]>, <@mesh, [{"x"}, {"y"}]>]
+      out_shardings=[<@mesh, [{"x"}, {}]>]
+      manual_axes={"x", "y"}
+      (%arg3: tensor<3x64xf8E4M3FN>, %arg4: tensor<64x6xf8E4M3FN>, %arg5: tensor<3x2xf8E8M0FNU>) {
+    %1 = stablehlo.dot_general %arg3, %arg4, [%arg5], contracting_dims = [1] x [0]
+        {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>>}
+        : (tensor<3x64xf8E4M3FN>, tensor<64x6xf8E4M3FN>, tensor<3x2xf8E8M0FNU>) -> tensor<3x6xbf16>
+    sdy.return %1 : tensor<3x6xbf16>
+  } : (tensor<12x128xf8E4M3FN>, tensor<128x6xf8E4M3FN>, tensor<12x4xf8E8M0FNU>) -> tensor<12x6xbf16>
+  return %0 : tensor<12x6xbf16>
+}

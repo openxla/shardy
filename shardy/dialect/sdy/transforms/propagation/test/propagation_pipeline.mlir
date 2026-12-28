@@ -277,6 +277,67 @@ func.func @do_not_propagate_manual_axes_to_manual_computation(%arg0: tensor<8xf3
 }
 
 // -----
+sdy.mesh @mesh = <["a"=4]>
+
+// CHECK-LABEL: func @manual_computation_with_block_scaled_dot_general(
+func.func @manual_computation_with_block_scaled_dot_general(
+    %arg0: tensor<12x64xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>},
+    %arg1: tensor<64x5xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+    %arg2: tensor<12x2xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>},
+    %arg3: tensor<2x5xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>},
+    %arg4: tensor<3x5xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>})
+    -> (tensor<3x5xbf16> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>}) {
+  // CHECK-NEXT: %[[MAN_COMP:.*]] = sdy.manual_computation(%arg0, %arg1, %arg2, %arg3, %arg4)
+  // CHECK-SAME:   manual_axes={"a"}
+  // CHECK-SAME:   (%arg5: tensor<3x64xf8E4M3FN>, %arg6: tensor<64x5xf8E4M3FN>, %arg7: tensor<3x2xf8E8M0FNU>, %arg8: tensor<2x5xf8E8M0FNU>, %arg9: tensor<3x5xbf16>) {
+  // CHECK:        %[[WHILE:.*]]:2 = stablehlo.while
+  // CHECK:        } do {
+  // CHECK-NEXT:     %[[DOT:.*]] = stablehlo.dot_general %arg5, %arg6, [%arg7, %arg8], contracting_dims = [1] x [0]
+  // CHECK-SAME:       {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>, rhs = <scale_idx = 3>>}
+  // CHECK-NEXT:     %[[AR:.*]] = "stablehlo.all_reduce"(%[[DOT]])
+  // CHECK:          %[[ADD:.*]] = stablehlo.add %iterArg_0, %[[AR]] : tensor<3x5xbf16>
+  // CHECK:          stablehlo.return {{.*}}, %[[ADD]] : tensor<i32>, tensor<3x5xbf16>
+  // CHECK-NEXT:   }
+  // CHECK-NEXT:   sdy.return %[[WHILE]]#1 : tensor<3x5xbf16>
+  // CHECK-NEXT: }
+  // CHECK-NEXT: return %[[MAN_COMP]] : tensor<3x5xbf16>
+  %0 = sdy.manual_computation(%arg0, %arg1, %arg2, %arg3, %arg4)
+      in_shardings=[<@mesh, [{"a"}, {}]>, <@mesh, [{}, {}]>, <@mesh, [{"a"}, {}]>, <@mesh, [{}, {}]>, <@mesh, [{}, {}]>]
+      out_shardings=[<@mesh, [{}, {}]>]
+      manual_axes={"a"}
+      (%arg5: tensor<3x64xf8E4M3FN>, %arg6: tensor<64x5xf8E4M3FN>,
+       %arg7: tensor<3x2xf8E8M0FNU>, %arg8: tensor<2x5xf8E8M0FNU>,
+       %arg9: tensor<3x5xbf16>) {
+    %c0 = stablehlo.constant dense<0> : tensor<i32>
+    %c1 = stablehlo.constant dense<1> : tensor<i32>
+    %c3 = stablehlo.constant dense<3> : tensor<i32>
+    %w:2 = stablehlo.while(%iterArg = %c0, %iterArg_0 = %arg9) : tensor<i32>, tensor<3x5xbf16>
+    cond {
+      %cond = stablehlo.compare LT, %iterArg, %c3 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %dot = stablehlo.dot_general %arg5, %arg6, [%arg7, %arg8], contracting_dims = [1] x [0]
+          {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>, rhs = <scale_idx = 3>>}
+          : (tensor<3x64xf8E4M3FN>, tensor<64x5xf8E4M3FN>, tensor<3x2xf8E8M0FNU>, tensor<2x5xf8E8M0FNU>) -> tensor<3x5xbf16>
+      %ar = "stablehlo.all_reduce"(%dot) <{
+        channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>,
+        replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>,
+        use_global_device_ids
+      }> ({
+      ^bb0(%a: tensor<bf16>, %b: tensor<bf16>):
+        %s = stablehlo.add %a, %b : tensor<bf16>
+        stablehlo.return %s : tensor<bf16>
+      }) : (tensor<3x5xbf16>) -> tensor<3x5xbf16>
+      %next_acc = stablehlo.add %iterArg_0, %ar : tensor<3x5xbf16>
+      %next_i = stablehlo.add %iterArg, %c1 : tensor<i32>
+      stablehlo.return %next_i, %next_acc : tensor<i32>, tensor<3x5xbf16>
+    }
+    sdy.return %w#1 : tensor<3x5xbf16>
+  } : (tensor<12x64xf8E4M3FN>, tensor<64x5xf8E4M3FN>, tensor<12x2xf8E8M0FNU>, tensor<2x5xf8E8M0FNU>, tensor<3x5xbf16>) -> tensor<3x5xbf16>
+  return %0 : tensor<3x5xbf16>
+}
+
+// -----
 sdy.mesh @mesh = <["a"=2, "b"=2, "c"=2]>
 sdy.mesh @mesh_a_2 = <["a"=2]>
 

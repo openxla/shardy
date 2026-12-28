@@ -322,6 +322,21 @@ func.func @dot_result_conflicting_sharding_mismatch_with_reduction_axes_3(
   return %0 : tensor<4x8xf32>
 }
 
+// CHECK-LABEL: func @dot_general_block_scaling_skipped
+func.func @dot_general_block_scaling_skipped(
+    %arg0: tensor<6x64xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>},
+    %arg1: tensor<64x10xf8E4M3FN> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+    %arg2: tensor<6x2xf8E8M0FNU> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {}]>}) -> tensor<6x10xbf16> {
+  // CHECK-NEXT: %[[DOT_GENERAL:.*]] = stablehlo.dot_general %arg0, %arg1, [%arg2], contracting_dims = [1] x [0]
+  // CHECK-SAME:   {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>>, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>}
+  // CHECK-NEXT: return %[[DOT_GENERAL]]
+  %0 = stablehlo.dot_general %arg0, %arg1, [%arg2], contracting_dims = [1] x [0]
+      {block_scaling_config = #stablehlo.block_scaling_config<lhs = <scale_idx = 2>>,
+       sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} :
+      (tensor<6x64xf8E4M3FN>, tensor<64x10xf8E4M3FN>, tensor<6x2xf8E8M0FNU>) -> tensor<6x10xbf16>
+  return %0 : tensor<6x10xbf16>
+}
+
 //===----------------------------------------------------------------------===//
 // Concatenate tests
 // More tests are in insert_explicit_reshards/concatenate.mlir

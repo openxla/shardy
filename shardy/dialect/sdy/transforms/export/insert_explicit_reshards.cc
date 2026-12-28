@@ -947,8 +947,12 @@ AxesPerFactor processOp(Operation* op, ShardingProjection& shardingProjection,
                    shardingRule, meshOp);
       })
       .Case([&](stablehlo::DotGeneralOp dotGeneralOp) {
-        processDot(dotGeneralOp, shardingProjection, outShardings, rewriter,
-                   shardingRule, meshOp);
+        // Extended dots use independent per-dim factors, which `processDot`
+        // does not support.
+        if (!dotGeneralOp.hasExtensions()) {
+          processDot(dotGeneralOp, shardingProjection, outShardings, rewriter,
+                     shardingRule, meshOp);
+        }
       });
   return AxesPerFactor();
 }
