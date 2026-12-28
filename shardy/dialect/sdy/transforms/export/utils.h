@@ -107,8 +107,8 @@ bool isCommunicationFreePadDim(int64_t dimIdx, stablehlo::PadOp padOp,
 // elements in [0, inDimSize) already local to that shard.
 //
 // This contract is evaluated on the pre-padding op and is not invariant across
-// sdy-pad-for-divisibility, which may normalize stride to 1 when origOut == 1
-// or pad origIn < paddedIn and origOut < paddedOut.
+// sdy-pad-for-divisibility, which may normalize stride when origOut == 1 or
+// pad origIn < paddedIn and origOut < paddedOut.
 bool isCommunicationFreeWindowDim(int64_t shardCount, int64_t inDimSize,
                                   int64_t outDimSize, int64_t windowDimSize,
                                   int64_t stride, int64_t winDilation,
