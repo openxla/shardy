@@ -149,10 +149,13 @@ struct DimExchangeInfo {
   int64_t rightHaloSize = 0;
   // Whether to use sliced halo exchange for this dimension.
   bool useSlicedHalo = false;
-  // Whether this dimension is a communication-free slice dimension (start == 0
-  // and stride == 1, with either outDimSize == 1 or unchanged per-shard ceil
-  // size) whose local input can be statically sliced at [0 : sFootprint].
-  bool staticZeroSlice = false;
+  // Set for a uniform communication-free slice dimension whose local input can
+  // be statically sliced at [localStart : localStart + sFootprint].
+  std::optional<int64_t> staticLocalSliceStart;
+  // Set for a non-uniform communication-free slice dimension where every
+  // active shard reads inside [0, sIn), so negative offsets on inactive
+  // trailing shards can be clamped to 0 instead of padding the local buffer.
+  bool localClampedSlice = false;
   // A stride-1 slice whose data all lives in one input shard.
   struct SingleSourceSlice {
     // Index of the input shard holding the data.
@@ -1556,6 +1559,16 @@ Value exchangeDimWithDynamicOffset(
     lowPad = std::max<int64_t>(0, -minRawOff);
     highPad = std::max<int64_t>(
         0, maxRawOff + dimExchange.sFootprint - concatDimSize);
+  } else if (dimExchange.localClampedSlice) {
+    // Every active shard reads within [0, sIn), and negative offsets on
+    // inactive trailing shards are clamped to 0 before sliceHighSideToType
+    // trims those shards away.
+    SDY_CHECK_EQ(dimExchange.leftHops, 0);
+    SDY_CHECK_EQ(dimExchange.rightHops, 0);
+    SDY_CHECK_EQ(baseDilation, 1);
+    SDY_CHECK_LE(maxBufferEnd, dilatedConcatSize);
+    lowPad = 0;
+    highPad = 0;
   } else {
     lowPad = std::max<int64_t>(0, -minBufferOff);
     highPad = std::max<int64_t>(0, maxBufferEnd - dilatedConcatSize);
@@ -1666,12 +1679,13 @@ Value exchangeDimWithDynamicOffset(
                            start0 + dimExchange.sFootprint, localSharding,
                            state.rewriter);
     }
-    // lowPad and trimStart guarantee every shard's offset in the buffer is
-    // non-negative.
+    // lowPad and trimStart guarantee that every shard's offset in the buffer is
+    // non-negative, except for localClampedSlice where inactive trailing shards
+    // may have negative offsets that must be clamped to zero.
+    bool clampToZero = dimExchange.localClampedSlice && minBufferOff < 0;
     DeviceOffsetInfo offsetInfo = getDeviceOffsetInfo(
         loc, getIdInPartitionGroup(), shardCount, diffSize, bufferBaseOffset,
-        baseDilation, state, /*needUndilated=*/!dilatedHaloBuffer,
-        /*clampToZero=*/false);
+        baseDilation, state, /*needUndilated=*/!dilatedHaloBuffer, clampToZero);
     offset = dilatedHaloBuffer ? offsetInfo.dilatedOffset
                                : offsetInfo.undilatedOffset;
     zeroConst = offsetInfo.zeroConst;
@@ -1808,10 +1822,12 @@ Value exchangeDataWithDynamicOffset(
     if (!dimExchanges[dimExchangeIdx].needsComm) {
       continue;
     }
-    if (dimExchanges[dimExchangeIdx].staticZeroSlice) {
-      operand = sliceAlongDim(loc, operand, dim, 0,
-                              dimExchanges[dimExchangeIdx].sFootprint,
-                              localSharding, state.rewriter);
+    if (dimExchanges[dimExchangeIdx].staticLocalSliceStart) {
+      int64_t localStart = *dimExchanges[dimExchangeIdx].staticLocalSliceStart;
+      operand =
+          sliceAlongDim(loc, operand, dim, localStart,
+                        localStart + dimExchanges[dimExchangeIdx].sFootprint,
+                        localSharding, state.rewriter);
       continue;
     }
     if (dimExchanges[dimExchangeIdx].singleSourceSlice) {
@@ -5775,17 +5791,23 @@ DataExchangeInfo getSliceDataExchangeInfo(stablehlo::SliceOp sliceOp,
       [&](int64_t dim, int64_t sIn, int64_t shardCount) {
         int64_t sliceSize = sliceOp.getType().getDimSize(dim);
         int64_t sOut = llvm::divideCeil(sliceSize, shardCount);
-        if (isCommunicationFreeSliceDim(dim, sliceOp, sharding, mesh)) {
-          DimExchangeInfo dimInfo;
-          dimInfo.sOut = sOut;
-          dimInfo.sFootprint = sOut;
-          dimInfo.useSlicedHalo = true;
-          dimInfo.staticZeroSlice = true;
-          return dimInfo;
-        }
         int64_t start = sliceOp.getStartIndices()[dim];
         int64_t stride = sliceOp.getStrides()[dim];
         int64_t sFootprint = sOut > 0 ? (sOut - 1) * stride + 1 : 0;
+        if (isCommunicationFreeSliceDim(dim, sliceOp, sharding, mesh)) {
+          DimExchangeInfo dimInfo;
+          dimInfo.sOut = sOut;
+          dimInfo.sFootprint = sFootprint;
+          dimInfo.useSlicedHalo = true;
+          if (sOut == 0) {
+            dimInfo.staticLocalSliceStart = 0;
+          } else if (sOut * stride == sIn || sliceSize == 1) {
+            dimInfo.staticLocalSliceStart = start;
+          } else {
+            dimInfo.localClampedSlice = true;
+          }
+          return dimInfo;
+        }
         DimExchangeInfo dimInfo = getDimExchangeInfo(
             shardCount, sIn, sOut, sFootprint, /*padLow=*/-start, stride,
             /*baseDilation=*/1, inputType.getDimSize(dim));
@@ -5821,7 +5843,8 @@ DataExchangeInfo getSliceDataExchangeInfo(stablehlo::SliceOp sliceOp,
       }
       DimExchangeInfo& dimInfo = info.dimExchanges[dimExchangeIdx++];
       int64_t sIn = info.divisibleInputShape[dim] / shardCount;
-      if (sIn != dimInfo.sOut) {
+      if (sIn != dimInfo.sOut || sliceOp.getStartIndices()[dim] != 0 ||
+          sliceOp.getStrides()[dim] != 1) {
         dimInfo.needsComm = true;
       }
     }
@@ -5851,7 +5874,7 @@ Value handleLocalSliceDims(Location loc, Value exchangedLocal,
   for (int64_t i = 0; i < rank; ++i) {
     int64_t stride = strides.empty() ? 1 : strides[i];
     if (sharding.getDimShardings()[i].getShardedSize(mesh) > 1) {
-      if (stride != 1) {
+      if (stride != 1 && exchangedLocalType.getDimSize(i) > 1) {
         localSliceStrides[i] = stride;
         needsLocalSlice = true;
       }
