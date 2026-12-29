@@ -118,7 +118,4 @@ def symlink_inputs(name, rule, symlinked_inputs, **kwargs):
                     flatten = True,
                 )
                 kwargs[kwarg] = [":" + symlinked_target_name]
-    rule(
-        name = name,
-        **kwargs
-    )
+    rule(name = name, **kwargs)
