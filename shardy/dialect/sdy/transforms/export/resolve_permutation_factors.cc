@@ -667,9 +667,12 @@ TensorShardingAttr removeAxisRefsFromSharding(
   for (DimensionShardingAttr& dimSharding : newDimShardings) {
     SmallVector<AxisRefAttr> newAxes =
         getAxisSetDiff(dimSharding.getAxes(), axesToRemove, mesh);
-    dimSharding = DimensionShardingAttr::get(sharding.getContext(), newAxes,
-                                             dimSharding.getIsClosed(),
-                                             dimSharding.getPriority());
+    std::optional<int64_t> priority =
+        (dimSharding.getIsClosed() && newAxes.empty())
+            ? std::nullopt
+            : dimSharding.getPriority();
+    dimSharding = DimensionShardingAttr::get(
+        sharding.getContext(), newAxes, dimSharding.getIsClosed(), priority);
   }
   return TensorShardingAttr::get(sharding.getContext(), sharding.getMeshOrRef(),
                                  newDimShardings, sharding.getReplicatedAxes(),
@@ -2144,6 +2147,7 @@ struct WindowDimExchangeInfo {
   int64_t localPadLow = 0;
   int64_t localPadHigh = 0;
   int64_t inferredOutDim = 0;
+  bool needsExchangeInManual = false;
 };
 
 // Computes the per-dimension HALO exchange info, effective low padding, local
@@ -2153,10 +2157,14 @@ WindowDimExchangeInfo getWindowDimExchangeInfo(
     int64_t shardCount, int64_t sIn, int64_t inputDimSize,
     int64_t outputDimSize, int64_t windowDimSize, int64_t stride,
     int64_t winDilation, int64_t baseDilation, int64_t padLow) {
-  auto cannotUseHalo = []() {
+  bool isCommFree = isCommunicationFreeWindowDim(
+      shardCount, inputDimSize, outputDimSize, windowDimSize, stride,
+      winDilation, baseDilation, padLow);
+  auto cannotUseHalo = [&]() {
     WindowDimExchangeInfo res;
     res.dimInfo.canUseHalo = false;
-    res.dimInfo.needsComm = true;
+    res.dimInfo.needsComm = !isCommFree;
+    res.needsExchangeInManual = true;
     return res;
   };
 
@@ -2205,14 +2213,15 @@ WindowDimExchangeInfo getWindowDimExchangeInfo(
   DimExchangeInfo dimInfo =
       getDimExchangeInfo(shardCount, sIn, sOut, sFootprint, padLow, stride,
                          baseDilation, inputDimSize, sFootprintDilated);
-  if (padLow != 0 || localPadHigh != 0 || sFootprint != sIn ||
-      sOut * stride != sIn * baseDilation || winDilation != 1 ||
-      baseDilation != 1 || inputDimSize % shardCount != 0 ||
-      outputDimSize % shardCount != 0) {
-    dimInfo.needsComm = true;
-  }
-  return WindowDimExchangeInfo{std::move(dimInfo), effectivePadLow, localPadLow,
-                               localPadHigh, inferredOutDim};
+  bool needsExchangeInManual =
+      dimInfo.needsComm || padLow != 0 || localPadHigh != 0 ||
+      sFootprint != sIn || sOut * stride != sIn * baseDilation ||
+      winDilation != 1 || baseDilation != 1 || inputDimSize % shardCount != 0 ||
+      outputDimSize % shardCount != 0;
+  dimInfo.needsComm = !isCommFree;
+  return WindowDimExchangeInfo{std::move(dimInfo), effectivePadLow,
+                               localPadLow,        localPadHigh,
+                               inferredOutDim,     needsExchangeInManual};
 }
 
 // Common data exchange and window geometry representation for windowed
@@ -2227,14 +2236,13 @@ struct WindowDataExchangeInfo {
 
 // Applies the computed WindowDimExchangeInfo for a sharded dimension to the
 // window data exchange state, updating local padding, effective low padding,
-// inferred output dimensions, and checking if communication or post-op slicing
-// is needed.
+// inferred output dimensions, and checking if post-op slicing is needed.
 inline void applyWindowDimExchangeInfo(WindowDimExchangeInfo& winDimInfo,
                                        int64_t spatialIdx, int64_t inDim,
                                        int64_t outDim,
                                        WindowDataExchangeInfo& winInfo) {
   if (winInfo.localPadding[2 * spatialIdx + 1] != winDimInfo.localPadHigh) {
-    winDimInfo.dimInfo.needsComm = true;
+    winDimInfo.needsExchangeInManual = true;
   }
   winInfo.effectivePadLows[inDim] = winDimInfo.effectivePadLow;
   winInfo.localPadding[2 * spatialIdx] = winDimInfo.localPadLow;
@@ -2242,6 +2250,23 @@ inline void applyWindowDimExchangeInfo(WindowDimExchangeInfo& winDimInfo,
   winInfo.inferredOutDims[outDim] = winDimInfo.inferredOutDim;
   if (winDimInfo.inferredOutDim > winDimInfo.dimInfo.sOut) {
     winInfo.needsSlice = true;
+  }
+}
+
+// When another window dimension requires HALO exchange inside
+// manual_computation, promotes non-trivial communication-free dimensions so
+// their local operand slice matches sFootprint.
+void promoteWindowDimsForManual(DataExchangeInfo& info,
+                                ArrayRef<bool> needsExchangeInManual) {
+  if (!info.needsComm()) {
+    return;
+  }
+  for (auto [dimInfo, promote] :
+       llvm::zip_equal(info.dimExchanges, needsExchangeInManual)) {
+    if (promote) {
+      SDY_CHECK(dimInfo.sFootprint > 0 || !dimInfo.canUseHalo);
+      dimInfo.needsComm = true;
+    }
   }
 }
 
@@ -3208,7 +3233,7 @@ std::optional<ConvolutionDataExchangeInfo> getConvolutionDataExchangeInfo(
     int64_t outDim = outputSpatialDims[i];
     int64_t rhsDim = kernelSpatialDims[i];
     if ((filterSharding &&
-         filterSharding.getDimShardings()[rhsDim].getShardedSize(mesh) > 1) ||
+         !filterSharding.getDimShardings()[rhsDim].emptyAxes()) ||
         sharding.getDimShardings()[lhsDim].getAxes() !=
             outSharding.getDimShardings()[outDim].getAxes()) {
       return std::nullopt;
@@ -3220,6 +3245,7 @@ std::optional<ConvolutionDataExchangeInfo> getConvolutionDataExchangeInfo(
   // outside manualAxes (handled by ConvertGlobalToLocalPass) and must be evenly
   // divisible by their shard count. Sharded spatial dimensions are added to
   // manualAxes and analyzed for window HALO exchange.
+  SmallVector<bool> needsExchangeInManual;
   for (int64_t dim = 0; dim < inputType.getRank(); ++dim) {
     int64_t shardCount = sharding.getDimShardings()[dim].getShardedSize(mesh);
     if (shardCount <= 1) {
@@ -3235,6 +3261,7 @@ std::optional<ConvolutionDataExchangeInfo> getConvolutionDataExchangeInfo(
         return std::nullopt;
       }
       info.dimExchanges.push_back(DimExchangeInfo{});
+      needsExchangeInManual.push_back(false);
       continue;
     }
 
@@ -3254,7 +3281,7 @@ std::optional<ConvolutionDataExchangeInfo> getConvolutionDataExchangeInfo(
         getDimProperty(convolutionOp.getRhsDilation(), i),
         getDimProperty(convolutionOp.getLhsDilation(), i),
         convInfo.effectivePadLows[dim]);
-    if (winDimInfo.dimInfo.sFootprint == 0) {
+    if (winDimInfo.dimInfo.sFootprint == 0 && winDimInfo.dimInfo.needsComm) {
       return std::nullopt;
     }
     applyWindowDimExchangeInfo(winDimInfo, i, dim, outDim, convInfo);
@@ -3273,8 +3300,11 @@ std::optional<ConvolutionDataExchangeInfo> getConvolutionDataExchangeInfo(
         }
       }
     }
+    needsExchangeInManual.push_back(winDimInfo.needsExchangeInManual);
     info.dimExchanges.push_back(std::move(winDimInfo.dimInfo));
   }
+
+  promoteWindowDimsForManual(info, needsExchangeInManual);
 
   // Require output non-spatial dimensions (batch and output feature) to be
   // evenly divisible by their shard counts, since sdy-pad-for-divisibility does
@@ -3409,6 +3439,20 @@ Value localConvolution(Location loc, stablehlo::ConvolutionOp convolutionOp,
                                    localOutSharding, rewriter)[0];
 }
 
+// Returns true if convOp has static shapes for its operands and result, and if
+// getZeroAttr supports its LHS element type for padding.
+bool hasSupportedConvolutionTypes(stablehlo::ConvolutionOp convOp,
+                                  OpBuilder& builder) {
+  RankedTensorType lhsType = convOp.getLhs().getType();
+  if (!lhsType.hasStaticShape() ||
+      !convOp.getRhs().getType().hasStaticShape() ||
+      !convOp.getType().hasStaticShape()) {
+    return false;
+  }
+  return getZeroAttr(RankedTensorType::get({}, lhsType.getElementType()),
+                     builder) != nullptr;
+}
+
 // Implements a sharded convolution operation using HALO exchange for sharded
 // spatial dimensions as follows:
 //
@@ -3442,9 +3486,10 @@ LogicalResult handleConvolutionOp(stablehlo::ConvolutionOp convolutionOp,
 
   TensorShardingAttr inSharding = getSharding(operand);
   TensorShardingAttr filterSharding = getSharding(filter);
-  auto origType = mlir::dyn_cast<RankedTensorType>(operand.getType());
-  auto filterTy = mlir::dyn_cast<RankedTensorType>(filter.getType());
-  if (isFullyReplicated(inSharding) || !origType || !filterTy) {
+  RankedTensorType origType = convolutionOp.getLhs().getType();
+  RankedTensorType filterTy = convolutionOp.getRhs().getType();
+  if (isFullyReplicated(inSharding) ||
+      !hasSupportedConvolutionTypes(convolutionOp, rewriter)) {
     return failure();
   }
 
@@ -3463,12 +3508,12 @@ LogicalResult handleConvolutionOp(stablehlo::ConvolutionOp convolutionOp,
   if (!convInfo) {
     return failure();
   }
-  if (!canUseHalo(convInfo->info)) {
-    return handleConvolutionOpViaAllGather(convolutionOp, state);
-  }
   const DataExchangeInfo& info = convInfo->info;
   if (!info.needsComm()) {
     return success();
+  }
+  if (!canUseHalo(info)) {
+    return handleConvolutionOpViaAllGather(convolutionOp, state);
   }
 
   Location loc = convolutionOp.getLoc();
@@ -3770,6 +3815,7 @@ ReduceWindowDataExchangeInfo getReduceWindowDataExchangeInfo(
   }
   rwInfo.inferredOutDims = llvm::to_vector(resultTy.getShape());
 
+  SmallVector<bool> needsExchangeInManual;
   rwInfo.info = buildDataExchangeInfo(
       sharding, mesh, inputType,
       [&](int64_t dim, int64_t sIn, int64_t shardCount) {
@@ -3782,8 +3828,10 @@ ReduceWindowDataExchangeInfo getReduceWindowDataExchangeInfo(
             rwInfo.effectivePadLows[dim]);
         applyWindowDimExchangeInfo(winDimInfo, /*spatialIdx=*/dim,
                                    /*inDim=*/dim, /*outDim=*/dim, rwInfo);
+        needsExchangeInManual.push_back(winDimInfo.needsExchangeInManual);
         return winDimInfo.dimInfo;
       });
+  promoteWindowDimsForManual(rwInfo.info, needsExchangeInManual);
   return rwInfo;
 }
 
@@ -3867,6 +3915,30 @@ SmallVector<Value> localReduceWindow(
                                    localSharding, rewriter);
 }
 
+// Returns true if rwOp has at least one input and result, all inputs and
+// results have static ranked shapes, and each input has the same element type
+// as its corresponding init value.
+bool hasSupportedReduceWindowTypes(stablehlo::ReduceWindowOp rwOp) {
+  if (rwOp.getInputs().empty() || rwOp.getResults().empty()) {
+    return false;
+  }
+  auto hasStaticRankedShape = [](Value v) {
+    auto type = dyn_cast<RankedTensorType>(v.getType());
+    return type && type.hasStaticShape();
+  };
+  if (!llvm::all_of(rwOp.getInputs(), hasStaticRankedShape) ||
+      !llvm::all_of(rwOp.getResults(), hasStaticRankedShape)) {
+    return false;
+  }
+  return llvm::all_of(
+      llvm::zip_equal(rwOp.getInputs(), rwOp.getInitValues()), [](auto pair) {
+        auto [input, initValue] = pair;
+        auto inType = cast<RankedTensorType>(input.getType());
+        auto initType = dyn_cast<RankedTensorType>(initValue.getType());
+        return initType && inType.getElementType() == initType.getElementType();
+      });
+}
+
 // Implements a sharded reduce_window operation using HALO exchange for
 // non-uniform dimensions as follows:
 //
@@ -3885,23 +3957,22 @@ LogicalResult handleReduceWindowOp(stablehlo::ReduceWindowOp rwOp,
   IRRewriter& rewriter = state.rewriter;
   SymbolTable& symbolTable = state.symbolTable;
 
-  if (rwOp.getInputs().empty()) {
+  if (!hasSupportedReduceWindowTypes(rwOp)) {
     return failure();
   }
   Value operand0 = rwOp.getInputs()[0];
   TensorShardingAttr inSharding = getSharding(operand0);
-  auto origType0 = mlir::dyn_cast<RankedTensorType>(operand0.getType());
-  if (isFullyReplicated(inSharding) || !origType0) {
+  if (isFullyReplicated(inSharding)) {
     return failure();
   }
+  auto origType0 = cast<RankedTensorType>(operand0.getType());
   for (Value input : rwOp.getInputs().drop_front()) {
-    if (getSharding(input) != inSharding) {
+    if (!inSharding.isEquivalent(getSharding(input))) {
       return failure();
     }
   }
   for (Value result : rwOp.getResults()) {
-    if (TensorShardingAttr outSharding = getSharding(result);
-        outSharding && outSharding != inSharding) {
+    if (!inSharding.isEquivalent(getSharding(result))) {
       return failure();
     }
   }
@@ -5559,10 +5630,10 @@ bool tryMergePadAndSlice(stablehlo::SliceOp sliceOp, IRRewriter& rewriter,
   if (!mesh || mesh.isSingleDevice()) {
     return false;
   }
-  auto inType = dyn_cast<RankedTensorType>(padOp.getOperand().getType());
+  RankedTensorType inType = padOp.getOperand().getType();
   RankedTensorType padType = padOp.getType();
   RankedTensorType sliceType = sliceOp.getType();
-  if (!inType || !inType.hasStaticShape() || !padType.hasStaticShape() ||
+  if (!inType.hasStaticShape() || !padType.hasStaticShape() ||
       !sliceType.hasStaticShape()) {
     return false;
   }
@@ -6258,10 +6329,10 @@ bool isUnsupportedGroupedConvFactor(stablehlo::ConvolutionOp convOp,
   return groupCount % getTotalAxesSize(*compatibleAxes, mesh) != 0;
 }
 
-// Returns the sliced dimension of `operand` mapped to `factorIndex`, or
-// `std::nullopt` if `factorIndex` maps to `update` instead.
-std::optional<int64_t> getDynamicUpdateSliceDim(OpShardingRuleAttr rule,
-                                                int64_t factorIndex) {
+// Returns the dimension of operand 0 mapped to factorIndex, or std::nullopt if
+// factorIndex does not appear in operand 0's dimension mappings.
+std::optional<int64_t> getOperand0DimForFactor(OpShardingRuleAttr rule,
+                                               int64_t factorIndex) {
   if (rule.getNumOperands() == 0) {
     return std::nullopt;
   }
@@ -6272,6 +6343,49 @@ std::optional<int64_t> getDynamicUpdateSliceDim(OpShardingRuleAttr rule,
     }
   }
   return std::nullopt;
+}
+
+// Returns true if factorIdx belongs to a communication-free spatial dimension
+// of convOp (whether mapped to LHS, output, or both, including composite
+// window-size/num-windows factors). Callers must check
+// hasSupportedConvolutionTypes first.
+bool isCommFreeConvolutionSpatialFactor(
+    stablehlo::ConvolutionOp convOp, OpShardingRuleAttr rule, int64_t factorIdx,
+    ArrayRef<TensorShardingAttr> inShardings,
+    ArrayRef<TensorShardingAttr> outShardings, MeshAttr mesh) {
+  SDY_CHECK_EQ(inShardings.size(), 2);
+  SDY_CHECK_EQ(outShardings.size(), 1);
+  stablehlo::ConvDimensionNumbersAttr dimNums = convOp.getDimensionNumbers();
+  ArrayRef<int64_t> inSpatialDims = dimNums.getInputSpatialDimensions();
+  ArrayRef<int64_t> outSpatialDims = dimNums.getOutputSpatialDimensions();
+  for (auto [spatialIdx, dims] :
+       llvm::enumerate(llvm::zip_equal(inSpatialDims, outSpatialDims))) {
+    auto [lhsDim, outDim] = dims;
+    bool inLhs = llvm::is_contained(
+        rule.getOperandMapping(0).getDimMappings()[lhsDim].getFactorIndices(),
+        factorIdx);
+    bool inOut = llvm::is_contained(
+        rule.getResultMapping(0).getDimMappings()[outDim].getFactorIndices(),
+        factorIdx);
+    if (inLhs || inOut) {
+      return isCommunicationFreeConvolutionSpatialDim(
+          spatialIdx, convOp, inShardings[0], inShardings[1], outShardings[0],
+          mesh);
+    }
+  }
+  return false;
+}
+
+// Returns true if factorIdx maps to a communication-free dimension of rwOp.
+// Callers must check hasSupportedReduceWindowTypes first.
+bool isCommFreeReduceWindowFactor(stablehlo::ReduceWindowOp rwOp,
+                                  OpShardingRuleAttr rule, int64_t factorIdx,
+                                  ArrayRef<TensorShardingAttr> inShardings,
+                                  ArrayRef<TensorShardingAttr> outShardings,
+                                  MeshAttr mesh) {
+  std::optional<int64_t> dimIdx = getOperand0DimForFactor(rule, factorIdx);
+  return dimIdx && isCommunicationFreeReduceWindowDim(
+                       *dimIdx, rwOp, inShardings, outShardings, mesh);
 }
 
 void resolvePermutationFactorsViaReplication(Operation* op,
@@ -6285,21 +6399,38 @@ void resolvePermutationFactorsViaReplication(Operation* op,
     return;
   }
   MeshOp meshOp = getMeshOp(state.symbolTable, *meshName);
-  if (!meshOp || meshOp.getMesh().isSingleDevice()) {
+  if (!meshOp) {
+    return;
+  }
+  MeshAttr mesh = meshOp.getMesh();
+  if (mesh.isSingleDevice()) {
     return;
   }
 
-  ShardingProjection projection =
-      ShardingProjection::build(inShardings, outShardings, rule,
-                                meshOp.getMesh(), /*closedIfMissing=*/true);
+  ShardingProjection projection = ShardingProjection::build(
+      inShardings, outShardings, rule, mesh, /*closedIfMissing=*/true);
   UpdateTensorShardings update(op->getNumOperands(), op->getNumResults());
 
+  auto convOp = dyn_cast<stablehlo::ConvolutionOp>(op);
+  bool hasSupportedConvTypes =
+      convOp && hasSupportedConvolutionTypes(convOp, state.rewriter);
+  auto rwOp = dyn_cast<stablehlo::ReduceWindowOp>(op);
+  bool hasSupportedRwTypes = rwOp && hasSupportedReduceWindowTypes(rwOp);
   SmallVector<AxisRefAttr> removedReductionAxes;
   for (int64_t i = 0; i < rule.getNumFactors(); ++i) {
+    // Keep communication-free convolution spatial factors (including composite
+    // kReduction/kPermutation factors when numWindows < windowSize) sharded
+    // without touching removedReductionAxes.
+    if (hasSupportedConvTypes &&
+        isCommFreeConvolutionSpatialFactor(convOp, rule, i, inShardings,
+                                           outShardings, mesh)) {
+      continue;
+    }
     // Replicate permutation factors when halo exchange is disabled, unless the
-    // slice or dynamic-update-slice dimension is communication-free. For
-    // concatenate and select_and_scatter, also replicate their
-    // need-replication factors when halo exchange is disabled (or falls back).
+    // slice, pad, reduce_window, convolution, or dynamic-update-slice dimension
+    // is communication-free. For concatenate and select_and_scatter, also
+    // replicate their need-replication factors when halo exchange is disabled
+    // (or falls back).
     //
     // For convolution, we also replicate unsupported parallel
     // group-conv-factors.
@@ -6307,10 +6438,9 @@ void resolvePermutationFactorsViaReplication(Operation* op,
         rule.getFactorType(i) == FactorType::kPermutation ||
         (isa<stablehlo::ConcatenateOp, stablehlo::SelectAndScatterOp>(op) &&
          rule.getFactorType(i) == FactorType::kNeedReplication);
-    if (auto convOp = dyn_cast<stablehlo::ConvolutionOp>(op);
-        convOp && (isReductionFactorWithPermutationSemantics(convOp, rule, i) ||
-                   isUnsupportedGroupedConvFactor(convOp, rule, i, projection,
-                                                  meshOp.getMesh()))) {
+    if (convOp &&
+        (isReductionFactorWithPermutationSemantics(convOp, rule, i) ||
+         isUnsupportedGroupedConvFactor(convOp, rule, i, projection, mesh))) {
       isReplicatedFactor = true;
       if (rule.getFactorType(i) == FactorType::kReduction) {
         for (const TensorFactorShardings& operandSharding :
@@ -6328,19 +6458,22 @@ void resolvePermutationFactorsViaReplication(Operation* op,
     }
     if (auto sliceOp = dyn_cast<stablehlo::SliceOp>(op)) {
       SDY_CHECK(inShardings[0] == outShardings[0]);
-      if (isCommunicationFreeSliceDim(i, sliceOp, inShardings[0],
-                                      meshOp.getMesh())) {
+      if (isCommunicationFreeSliceDim(i, sliceOp, inShardings[0], mesh)) {
         continue;
       }
     }
     if (auto padOp = dyn_cast<stablehlo::PadOp>(op)) {
-      if (isCommunicationFreePadDim(i, padOp, inShardings[0],
-                                    meshOp.getMesh())) {
+      if (isCommunicationFreePadDim(i, padOp, inShardings[0], mesh)) {
         continue;
       }
     }
+    if (hasSupportedRwTypes &&
+        isCommFreeReduceWindowFactor(rwOp, rule, i, inShardings, outShardings,
+                                     mesh)) {
+      continue;
+    }
     if (auto dusOp = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
-      std::optional<int64_t> dimIdx = getDynamicUpdateSliceDim(rule, i);
+      std::optional<int64_t> dimIdx = getOperand0DimForFactor(rule, i);
       // DynamicUpdateSliceOp must have a single use so the intermediate reshard
       // inserted during permutation factor resolution has a single use, which
       // is required for ReshardOfReshardPattern to fold it with the user
@@ -6353,8 +6486,8 @@ void resolvePermutationFactorsViaReplication(Operation* op,
             reshardOp.getSharding().getDimSharding(*dimIdx).emptyAxes();
       }
       if (dimIdx && !singleUserReplicatesDim &&
-          isCommunicationFreeDynamicUpdateSliceDim(
-              *dimIdx, dusOp, inShardings[0], meshOp.getMesh())) {
+          isCommunicationFreeDynamicUpdateSliceDim(*dimIdx, dusOp,
+                                                   inShardings[0], mesh)) {
         continue;
       }
     }
@@ -6381,8 +6514,7 @@ void resolvePermutationFactorsViaReplication(Operation* op,
             if (auto prefix = cur.getPrefixWithoutOverlap(removed)) {
               nextAxes.push_back(*prefix);
             }
-            if (auto suffix =
-                    cur.getSuffixWithoutOverlap(removed, meshOp.getMesh())) {
+            if (auto suffix = cur.getSuffixWithoutOverlap(removed, mesh)) {
               nextAxes.push_back(*suffix);
             }
           }
@@ -6398,7 +6530,6 @@ void resolvePermutationFactorsViaReplication(Operation* op,
         outShardings[0] = oldOutSharding.replaceUnreducedAxes(newUnreduced);
         sdy::setShardings(op, outShardings[0]);
         projection.getMutableResult(0).unreducedAxes = newUnreduced;
-        MeshAttr mesh = meshOp.getMesh();
         for (SmallVector<Operation*> worklist(op->getResult(0).getUsers());
              !worklist.empty();) {
           if (auto allReduceOp = dyn_cast<AllReduceOp>(worklist.pop_back_val());
