@@ -452,7 +452,7 @@ func.func @parallel_reduce_window_base_dilation_neg_step_mul(
 }
 
 // Strided base_dilations = [2] on indivisible tensor<13xi32> across 4 shards
-// (exercises canTrimSegments with baseDilation > 1).
+// (exercises segment trimming with baseDilation > 1).
 func.func @parallel_reduce_window_base_dilation_trim_segments(
     %arg0: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{"x"}]>}
 ) -> (tensor<12xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}]>}) {
@@ -516,6 +516,184 @@ func.func @parallel_reduce_window_base_dilation_wrapping_min_rem(
     sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{"x"}]>]>
   } : (tensor<8xi32>, tensor<i32>) -> tensor<24xi32>
   return %0 : tensor<24xi32>
+}
+
+// Communication-free uniform dilated+padded reduce_window on indivisible input
+// and output with negative values and non-zero init (exercises uniform local
+// lowering with dilation and padding).
+func.func @parallel_reduce_window_comm_free_indivisible_nonzero_init(
+    %arg0: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>}
+) -> (tensor<7xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}]>}) {
+  %init = stablehlo.constant dense<-100> : tensor<i32>
+  %0 = "stablehlo.slice"(%arg0) {
+    start_indices = array<i64: 0>,
+    limit_indices = array<i64: 7>,
+    strides = array<i64: 1>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<8xi32>) -> tensor<7xi32>
+  %1 = "stablehlo.reduce_window"(%0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %m = stablehlo.maximum %a, %b : tensor<i32>
+      stablehlo.return %m : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 2>,
+    window_strides = array<i64: 2>,
+    base_dilations = array<i64: 2>,
+    padding = dense<[[1, 0]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<7xi32>, tensor<i32>) -> tensor<7xi32>
+  return %1 : tensor<7xi32>
+}
+
+// Communication-free reduce_window on indivisible input (7 sliced from 8) where
+// real output element 3 reads the padded input slot 7 alongside element 6,
+// verifying that pad_for_divisibility masks slot 7 with the non-zero init value
+// (-100) rather than leaving -2 or padding with 0.
+func.func @parallel_reduce_window_comm_free_indivisible_masked_pad(
+    %arg0: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>}
+) -> (tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}]>}) {
+  %init = stablehlo.constant dense<-100> : tensor<i32>
+  %0 = "stablehlo.slice"(%arg0) {
+    start_indices = array<i64: 0>,
+    limit_indices = array<i64: 7>,
+    strides = array<i64: 1>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<8xi32>) -> tensor<7xi32>
+  %1 = "stablehlo.reduce_window"(%0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %m = stablehlo.maximum %a, %b : tensor<i32>
+      stablehlo.return %m : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 2>,
+    window_strides = array<i64: 2>,
+    padding = dense<[[0, 1]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<7xi32>, tensor<i32>) -> tensor<4xi32>
+  return %1 : tensor<4xi32>
+}
+
+// Communication-free strided base_dilations = [3] with post-op dynamic_slice
+// ((sIn * baseDil) % stride == 0).
+func.func @parallel_reduce_window_comm_free_post_op_slice(
+    %arg0: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>}
+) -> (tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}]>}) {
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 3>,
+    window_strides = array<i64: 2>,
+    base_dilations = array<i64: 3>,
+    padding = dense<[[0, 0]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<4xi32>, tensor<i32>) -> tensor<4xi32>
+  return %0 : tensor<4xi32>
+}
+
+// Communication-free strided reduce_window with pre-op pad and dynamic_slice
+// ((sIn * baseDil) % stride != 0) on indivisible input/output.
+func.func @parallel_reduce_window_comm_free_pre_op_slice(
+    %arg0: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>}
+) -> (tensor<3xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}]>}) {
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.slice"(%arg0) {
+    start_indices = array<i64: 0>,
+    limit_indices = array<i64: 7>,
+    strides = array<i64: 1>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<8xi32>) -> tensor<7xi32>
+  %1 = "stablehlo.reduce_window"(%0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 1>,
+    window_strides = array<i64: 3>,
+    padding = dense<[[0, 0]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<7xi32>, tensor<i32>) -> tensor<3xi32>
+  return %1 : tensor<3xi32>
+}
+
+// Communication-free strided reduce_window with base_dilations = [2] and pre-op
+// interior pad + dynamic_slice ((sIn * baseDil) % stride = 4 % 3 != 0).
+func.func @parallel_reduce_window_comm_free_pre_op_slice_base_dil(
+    %arg0: tensor<4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>}
+) -> (tensor<3xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}]>}) {
+  %init = stablehlo.constant dense<-100> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %m = stablehlo.maximum %a, %b : tensor<i32>
+      stablehlo.return %m : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 1>,
+    window_strides = array<i64: 3>,
+    base_dilations = array<i64: 2>,
+    padding = dense<[[0, 0]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<4xi32>, tensor<i32>) -> tensor<3xi32>
+  return %0 : tensor<3xi32>
+}
+
+// Mixed 2D reduce_window: dim 0 is communication-free (base_dilations = 3)
+// while dim 1 requires HALO exchange (window = 3, pad = [1, 1]).
+func.func @parallel_reduce_window_2d_mixed_comm_free_and_halo(
+    %arg0: tensor<8x8xi32> {sdy.sharding = #sdy.sharding<@mesh_a2_b2, [{"a"}, {"b"}]>}
+) -> (tensor<22x8xi32> {sdy.sharding = #sdy.sharding<@mesh_a2_b2, [{}, {}]>}) {
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 1, 3>,
+    window_strides = array<i64: 1, 1>,
+    base_dilations = array<i64: 3, 1>,
+    padding = dense<[[0, 0], [1, 1]]> : tensor<2x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_a2_b2, [{"a"}, {"b"}]>]>
+  } : (tensor<8x8xi32>, tensor<i32>) -> tensor<22x8xi32>
+  return %0 : tensor<22x8xi32>
+}
+
+// Asymmetric low padding [[3, 0], [0, 0]] with stride 2 (lowPad = 1 > 0,
+// highPad = 0) exercising right-segment trimming with non-zero lowPad.
+func.func @parallel_reduce_window_trim_right_with_low_pad(
+    %arg0: tensor<6x4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}, {}]>}
+) -> (tensor<4x4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}]>}) {
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 2, 1>,
+    window_strides = array<i64: 2, 1>,
+    padding = dense<[[3, 0], [0, 0]]> : tensor<2x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}, {}]>]>
+  } : (tensor<6x4xi32>, tensor<i32>) -> tensor<4x4xi32>
+  return %0 : tensor<4x4xi32>
+}
+
+// Multi-hop asymmetric padding [[7, 1]] on tensor<16xi32> across 4 shards
+// (sIn = 4, sOut = 5, lowPad = 0, highPad = 1 > 0, minBufferOff = 1)
+// exercising left-segment trimming with non-zero highPad.
+func.func @parallel_reduce_window_multi_hop_trim_left_with_high_pad(
+    %arg0: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{"x"}]>}
+) -> (tensor<20xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}]>}) {
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 5>,
+    window_strides = array<i64: 1>,
+    padding = dense<[[7, 1]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{"x"}]>]>
+  } : (tensor<16xi32>, tensor<i32>) -> tensor<20xi32>
+  return %0 : tensor<20xi32>
 }
 
 //--- part2.mlir
@@ -771,7 +949,7 @@ func.func @main() {
   "check.expect_eq"(%res_bd_nsm#0, %seq_bd_nsm) : (tensor<6xi32>, tensor<6xi32>) -> ()
   "check.expect_eq"(%res_bd_nsm#1, %seq_bd_nsm) : (tensor<6xi32>, tensor<6xi32>) -> ()
 
-  // 20. Strided base_dilations = [2] exercising canTrimSegments.
+  // 20. Strided base_dilations = [2] exercising segment trimming.
   %input_16_i32 = stablehlo.constant dense<[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]> : tensor<16xi32>
   %s16_4_0 = "stablehlo.slice"(%input_16_i32) {start_indices = array<i64: 0>, limit_indices = array<i64: 4>, strides = array<i64: 1>} : (tensor<16xi32>) -> tensor<4xi32>
   %s16_4_1 = "stablehlo.slice"(%input_16_i32) {start_indices = array<i64: 4>, limit_indices = array<i64: 8>, strides = array<i64: 1>} : (tensor<16xi32>) -> tensor<4xi32>
@@ -793,6 +971,59 @@ func.func @main() {
   } : (tensor<4xi32>, tensor<4xi32>) -> (tensor<12xi32>, tensor<12xi32>)
   "check.expect_eq"(%res_bd_npt#0, %seq_bd_npt) : (tensor<12xi32>, tensor<12xi32>) -> ()
   "check.expect_eq"(%res_bd_npt#1, %seq_bd_npt) : (tensor<12xi32>, tensor<12xi32>) -> ()
+
+  // 22. Communication-free uniform dilated+padded with negative values & non-zero init.
+  %input_neg8_i32 = stablehlo.constant dense<[-9, -8, -7, -6, -5, -4, -3, -2]> : tensor<8xi32>
+  %sn8_0 = "stablehlo.slice"(%input_neg8_i32) {start_indices = array<i64: 0>, limit_indices = array<i64: 4>, strides = array<i64: 1>} : (tensor<8xi32>) -> tensor<4xi32>
+  %sn8_1 = "stablehlo.slice"(%input_neg8_i32) {start_indices = array<i64: 4>, limit_indices = array<i64: 8>, strides = array<i64: 1>} : (tensor<8xi32>) -> tensor<4xi32>
+  %seq_cf_nz = func.call @sequential_reduce_window_comm_free_indivisible_nonzero_init(%input_neg8_i32) : (tensor<8xi32>) -> tensor<7xi32>
+  %res_cf_nz:2 = "interpreter.run_parallel"(%sn8_0, %sn8_1) {
+    programs = [[@parallel_reduce_window_comm_free_indivisible_nonzero_init, @parallel_reduce_window_comm_free_indivisible_nonzero_init]]
+  } : (tensor<4xi32>, tensor<4xi32>) -> (tensor<7xi32>, tensor<7xi32>)
+  "check.expect_eq"(%res_cf_nz#0, %seq_cf_nz) : (tensor<7xi32>, tensor<7xi32>) -> ()
+  "check.expect_eq"(%res_cf_nz#1, %seq_cf_nz) : (tensor<7xi32>, tensor<7xi32>) -> ()
+
+  // 22b. Communication-free indivisible input where a real output reads the masked padded slot.
+  %seq_cf_mask = func.call @sequential_reduce_window_comm_free_indivisible_masked_pad(%input_neg8_i32) : (tensor<8xi32>) -> tensor<4xi32>
+  %res_cf_mask:2 = "interpreter.run_parallel"(%sn8_0, %sn8_1) {
+    programs = [[@parallel_reduce_window_comm_free_indivisible_masked_pad, @parallel_reduce_window_comm_free_indivisible_masked_pad]]
+  } : (tensor<4xi32>, tensor<4xi32>) -> (tensor<4xi32>, tensor<4xi32>)
+  "check.expect_eq"(%res_cf_mask#0, %seq_cf_mask) : (tensor<4xi32>, tensor<4xi32>) -> ()
+  "check.expect_eq"(%res_cf_mask#1, %seq_cf_mask) : (tensor<4xi32>, tensor<4xi32>) -> ()
+
+  // 23. Communication-free strided base_dilation with post-op dynamic_slice.
+  %seq_cf_post = func.call @sequential_reduce_window_comm_free_post_op_slice(%input_4_i32) : (tensor<4xi32>) -> tensor<4xi32>
+  %res_cf_post:2 = "interpreter.run_parallel"(%s4_0, %s4_1) {
+    programs = [[@parallel_reduce_window_comm_free_post_op_slice, @parallel_reduce_window_comm_free_post_op_slice]]
+  } : (tensor<2xi32>, tensor<2xi32>) -> (tensor<4xi32>, tensor<4xi32>)
+  "check.expect_eq"(%res_cf_post#0, %seq_cf_post) : (tensor<4xi32>, tensor<4xi32>) -> ()
+  "check.expect_eq"(%res_cf_post#1, %seq_cf_post) : (tensor<4xi32>, tensor<4xi32>) -> ()
+
+  // 24. Communication-free strided with pre-op pad + dynamic_slice.
+  %seq_cf_pre = func.call @sequential_reduce_window_comm_free_pre_op_slice(%input_8_i32) : (tensor<8xi32>) -> tensor<3xi32>
+  %res_cf_pre:2 = "interpreter.run_parallel"(%s8_0, %s8_1) {
+    programs = [[@parallel_reduce_window_comm_free_pre_op_slice, @parallel_reduce_window_comm_free_pre_op_slice]]
+  } : (tensor<4xi32>, tensor<4xi32>) -> (tensor<3xi32>, tensor<3xi32>)
+  "check.expect_eq"(%res_cf_pre#0, %seq_cf_pre) : (tensor<3xi32>, tensor<3xi32>) -> ()
+  "check.expect_eq"(%res_cf_pre#1, %seq_cf_pre) : (tensor<3xi32>, tensor<3xi32>) -> ()
+
+  // 25. Communication-free strided with base_dilations = [2] and pre-op interior pad + dynamic_slice.
+  %seq_cf_pre_bd = func.call @sequential_reduce_window_comm_free_pre_op_slice_base_dil(%input_4_i32) : (tensor<4xi32>) -> tensor<3xi32>
+  %res_cf_pre_bd:2 = "interpreter.run_parallel"(%s4_0, %s4_1) {
+    programs = [[@parallel_reduce_window_comm_free_pre_op_slice_base_dil, @parallel_reduce_window_comm_free_pre_op_slice_base_dil]]
+  } : (tensor<2xi32>, tensor<2xi32>) -> (tensor<3xi32>, tensor<3xi32>)
+  "check.expect_eq"(%res_cf_pre_bd#0, %seq_cf_pre_bd) : (tensor<3xi32>, tensor<3xi32>) -> ()
+  "check.expect_eq"(%res_cf_pre_bd#1, %seq_cf_pre_bd) : (tensor<3xi32>, tensor<3xi32>) -> ()
+
+  // 26. Mixed 2D reduce_window: dim 0 comm-free + dim 1 HALO.
+  %seq_2d_mix = func.call @sequential_reduce_window_2d_mixed_comm_free_and_halo(%input_2d_i32) : (tensor<8x8xi32>) -> tensor<22x8xi32>
+  %res_2d_mix:4 = "interpreter.run_parallel"(%s00, %s01, %s10, %s11) {
+    programs = [[@parallel_reduce_window_2d_mixed_comm_free_and_halo, @parallel_reduce_window_2d_mixed_comm_free_and_halo, @parallel_reduce_window_2d_mixed_comm_free_and_halo, @parallel_reduce_window_2d_mixed_comm_free_and_halo]]
+  } : (tensor<4x4xi32>, tensor<4x4xi32>, tensor<4x4xi32>, tensor<4x4xi32>) -> (tensor<22x8xi32>, tensor<22x8xi32>, tensor<22x8xi32>, tensor<22x8xi32>)
+  "check.expect_eq"(%res_2d_mix#0, %seq_2d_mix) : (tensor<22x8xi32>, tensor<22x8xi32>) -> ()
+  "check.expect_eq"(%res_2d_mix#1, %seq_2d_mix) : (tensor<22x8xi32>, tensor<22x8xi32>) -> ()
+  "check.expect_eq"(%res_2d_mix#2, %seq_2d_mix) : (tensor<22x8xi32>, tensor<22x8xi32>) -> ()
+  "check.expect_eq"(%res_2d_mix#3, %seq_2d_mix) : (tensor<22x8xi32>, tensor<22x8xi32>) -> ()
 
   // Upstream tests from cl/1017572809 and cl/1018724551.
   %input_max = stablehlo.constant dense<[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]> : tensor<2x4xf32>
@@ -871,6 +1102,39 @@ func.func @main() {
   "check.expect_eq"(%res_wrap_mr#1, %seq_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
   "check.expect_eq"(%res_wrap_mr#2, %seq_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
   "check.expect_eq"(%res_wrap_mr#3, %seq_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
+
+  // Right-segment trimming with asymmetric lowPad > 0 (6x4 -> 4x4, 2-way).
+  %input_6x4 = "stablehlo.slice"(%input_2d_i32) {
+    start_indices = array<i64: 0, 0>,
+    limit_indices = array<i64: 6, 4>,
+    strides = array<i64: 1, 1>
+  } : (tensor<8x8xi32>) -> tensor<6x4xi32>
+  %seq_trim_r = func.call @sequential_reduce_window_trim_right_with_low_pad(%input_6x4) : (tensor<6x4xi32>) -> tensor<4x4xi32>
+  %s0_6x4 = "stablehlo.slice"(%input_6x4) {
+    start_indices = array<i64: 0, 0>,
+    limit_indices = array<i64: 3, 4>,
+    strides = array<i64: 1, 1>
+  } : (tensor<6x4xi32>) -> tensor<3x4xi32>
+  %s1_6x4 = "stablehlo.slice"(%input_6x4) {
+    start_indices = array<i64: 3, 0>,
+    limit_indices = array<i64: 6, 4>,
+    strides = array<i64: 1, 1>
+  } : (tensor<6x4xi32>) -> tensor<3x4xi32>
+  %res_trim_r:2 = "interpreter.run_parallel"(%s0_6x4, %s1_6x4) {
+    programs = [[@parallel_reduce_window_trim_right_with_low_pad, @parallel_reduce_window_trim_right_with_low_pad]]
+  } : (tensor<3x4xi32>, tensor<3x4xi32>) -> (tensor<4x4xi32>, tensor<4x4xi32>)
+  "check.expect_eq"(%res_trim_r#0, %seq_trim_r) : (tensor<4x4xi32>, tensor<4x4xi32>) -> ()
+  "check.expect_eq"(%res_trim_r#1, %seq_trim_r) : (tensor<4x4xi32>, tensor<4x4xi32>) -> ()
+
+  // Multi-hop left-segment trimming with asymmetric highPad > 0 (16 -> 20, 4-way).
+  %seq_trim_l = func.call @sequential_reduce_window_multi_hop_trim_left_with_high_pad(%input_16_i32) : (tensor<16xi32>) -> tensor<20xi32>
+  %res_trim_l:4 = "interpreter.run_parallel"(%s16_4_0, %s16_4_1, %s16_4_2, %s16_4_3) {
+    programs = [[@parallel_reduce_window_multi_hop_trim_left_with_high_pad, @parallel_reduce_window_multi_hop_trim_left_with_high_pad, @parallel_reduce_window_multi_hop_trim_left_with_high_pad, @parallel_reduce_window_multi_hop_trim_left_with_high_pad]]
+  } : (tensor<4xi32>, tensor<4xi32>, tensor<4xi32>, tensor<4xi32>) -> (tensor<20xi32>, tensor<20xi32>, tensor<20xi32>, tensor<20xi32>)
+  "check.expect_eq"(%res_trim_l#0, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
+  "check.expect_eq"(%res_trim_l#1, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
+  "check.expect_eq"(%res_trim_l#2, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
+  "check.expect_eq"(%res_trim_l#3, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
 
   return
 }

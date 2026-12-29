@@ -264,6 +264,70 @@ func.func @parallel_convolution_f8e8m0fnu_padded(
     : (tensor<1x8x1xf8E8M0FNU>, tensor<3x1x1xf8E8M0FNU>) -> tensor<1x8x1xf32>
   return %0 : tensor<1x8x1xf32>
 }
+
+// Communication-free uniform dilated+padded convolution with window reversal
+// on indivisible spatial dimension.
+func.func @parallel_convolution_comm_free_uniform_reverse(
+  %arg0: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {"x"}, {}]>},
+  %arg1: tensor<2x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>})
+  -> (tensor<1x7x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>}) {
+  %0 = "stablehlo.slice"(%arg0) {
+    start_indices = array<i64: 0, 0, 0>,
+    limit_indices = array<i64: 1, 7, 1>,
+    strides = array<i64: 1, 1, 1>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+  } : (tensor<1x8x1xf32>) -> tensor<1x7x1xf32>
+  %1 = stablehlo.convolution(%0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [2], pad = [[1, 0]], lhs_dilate = [2], reverse = [1]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x7x1xf32>, tensor<2x1x1xf32>) -> tensor<1x7x1xf32>
+  return %1 : tensor<1x7x1xf32>
+}
+
+// Communication-free convolution with post-op dynamic_slice combined with a
+// sharded contracting input feature dimension (dynamic_slice must run before
+// all_reduce).
+func.func @parallel_convolution_comm_free_post_op_and_reduction(
+  %arg0: tensor<1x2x4x1xf32> {sdy.sharding = #sdy.sharding<@mesh_a2_b2, [{}, {"b"}, {"a"}, {}]>},
+  %arg1: tensor<3x1x2x1xf32> {sdy.sharding = #sdy.sharding<@mesh_a2_b2, [{}, {}, {"b"}, {}]>})
+  -> (tensor<1x1x4x1xf32> {sdy.sharding = #sdy.sharding<@mesh_a2_b2, [{}, {}, {}, {}]>}) {
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, f, 0, 1] x [0, 1, i, o] -> [b, f, 0, 1],
+    window = {stride = [2, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [3, 1]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_a2_b2, [{}, {}, {"a"}, {}]>]>
+    }
+    : (tensor<1x2x4x1xf32>, tensor<3x1x2x1xf32>) -> tensor<1x1x4x1xf32>
+  return %0 : tensor<1x1x4x1xf32>
+}
+
+// Communication-free strided convolution with pre-op pad + dynamic_slice on
+// indivisible input/output ((sIn * lhsDil) % stride != 0).
+func.func @parallel_convolution_comm_free_pre_op_slice(
+  %arg0: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {"x"}, {}]>},
+  %arg1: tensor<1x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>})
+  -> (tensor<1x3x1xf32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}, {}]>}) {
+  %0 = "stablehlo.slice"(%arg0) {
+    start_indices = array<i64: 0, 0, 0>,
+    limit_indices = array<i64: 1, 7, 1>,
+    strides = array<i64: 1, 1, 1>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+  } : (tensor<1x8x1xf32>) -> tensor<1x7x1xf32>
+  %1 = stablehlo.convolution(%0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [3], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x7x1xf32>, tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+  return %1 : tensor<1x3x1xf32>
+}
 //--- part2.mlir
 
 func.func @main() {
@@ -527,5 +591,46 @@ func.func @main() {
   "check.expect_eq"(%res_e8m0#1, %seq_e8m0) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
   "check.expect_eq"(%res_e8m0#2, %seq_e8m0) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
   "check.expect_eq"(%res_e8m0#3, %seq_e8m0) : (tensor<1x8x1xf32>, tensor<1x8x1xf32>) -> ()
+
+  // 15. Communication-free uniform dilated+padded convolution with window reversal.
+  %seq_cf_rev = func.call @sequential_convolution_comm_free_uniform_reverse(%input_1x8x1, %filter_2x1x1)
+    : (tensor<1x8x1xf32>, tensor<2x1x1xf32>) -> tensor<1x7x1xf32>
+  %res_cf_rev:2 = "interpreter.run_parallel"(%in8_0, %filter_2x1x1, %in8_1, %filter_2x1x1) {
+    programs = [[@parallel_convolution_comm_free_uniform_reverse, @parallel_convolution_comm_free_uniform_reverse]]
+  } : (tensor<1x4x1xf32>, tensor<2x1x1xf32>, tensor<1x4x1xf32>, tensor<2x1x1xf32>)
+    -> (tensor<1x7x1xf32>, tensor<1x7x1xf32>)
+  "check.expect_eq"(%res_cf_rev#0, %seq_cf_rev) : (tensor<1x7x1xf32>, tensor<1x7x1xf32>) -> ()
+  "check.expect_eq"(%res_cf_rev#1, %seq_cf_rev) : (tensor<1x7x1xf32>, tensor<1x7x1xf32>) -> ()
+
+  // 16. Communication-free post-op dynamic_slice + sharded contracting feature dim.
+  %input_1x2x4x1 = stablehlo.constant dense<[[[[1.0], [2.0], [3.0], [4.0]], [[5.0], [6.0], [7.0], [8.0]]]]> : tensor<1x2x4x1xf32>
+  %filter_3x1x2x1 = stablehlo.constant dense<[[[[1.0], [2.0]]], [[[3.0], [4.0]]], [[[5.0], [6.0]]]]> : tensor<3x1x2x1xf32>
+  %seq_cf_pr = func.call @sequential_convolution_comm_free_post_op_and_reduction(%input_1x2x4x1, %filter_3x1x2x1)
+    : (tensor<1x2x4x1xf32>, tensor<3x1x2x1xf32>) -> tensor<1x1x4x1xf32>
+  %cf_a0_b0 = "stablehlo.slice"(%input_1x2x4x1) {start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: 1, 1, 2, 1>, strides = array<i64: 1, 1, 1, 1>} : (tensor<1x2x4x1xf32>) -> tensor<1x1x2x1xf32>
+  %cf_a0_b1 = "stablehlo.slice"(%input_1x2x4x1) {start_indices = array<i64: 0, 1, 0, 0>, limit_indices = array<i64: 1, 2, 2, 1>, strides = array<i64: 1, 1, 1, 1>} : (tensor<1x2x4x1xf32>) -> tensor<1x1x2x1xf32>
+  %cf_a1_b0 = "stablehlo.slice"(%input_1x2x4x1) {start_indices = array<i64: 0, 0, 2, 0>, limit_indices = array<i64: 1, 1, 4, 1>, strides = array<i64: 1, 1, 1, 1>} : (tensor<1x2x4x1xf32>) -> tensor<1x1x2x1xf32>
+  %cf_a1_b1 = "stablehlo.slice"(%input_1x2x4x1) {start_indices = array<i64: 0, 1, 2, 0>, limit_indices = array<i64: 1, 2, 4, 1>, strides = array<i64: 1, 1, 1, 1>} : (tensor<1x2x4x1xf32>) -> tensor<1x1x2x1xf32>
+  %cf_f_b0 = "stablehlo.slice"(%filter_3x1x2x1) {start_indices = array<i64: 0, 0, 0, 0>, limit_indices = array<i64: 3, 1, 1, 1>, strides = array<i64: 1, 1, 1, 1>} : (tensor<3x1x2x1xf32>) -> tensor<3x1x1x1xf32>
+  %cf_f_b1 = "stablehlo.slice"(%filter_3x1x2x1) {start_indices = array<i64: 0, 0, 1, 0>, limit_indices = array<i64: 3, 1, 2, 1>, strides = array<i64: 1, 1, 1, 1>} : (tensor<3x1x2x1xf32>) -> tensor<3x1x1x1xf32>
+  %res_cf_pr:4 = "interpreter.run_parallel"(%cf_a0_b0, %cf_f_b0, %cf_a0_b1, %cf_f_b1, %cf_a1_b0, %cf_f_b0, %cf_a1_b1, %cf_f_b1) {
+    programs = [[@parallel_convolution_comm_free_post_op_and_reduction, @parallel_convolution_comm_free_post_op_and_reduction, @parallel_convolution_comm_free_post_op_and_reduction, @parallel_convolution_comm_free_post_op_and_reduction]]
+  } : (tensor<1x1x2x1xf32>, tensor<3x1x1x1xf32>, tensor<1x1x2x1xf32>, tensor<3x1x1x1xf32>, tensor<1x1x2x1xf32>, tensor<3x1x1x1xf32>, tensor<1x1x2x1xf32>, tensor<3x1x1x1xf32>)
+    -> (tensor<1x1x4x1xf32>, tensor<1x1x4x1xf32>, tensor<1x1x4x1xf32>, tensor<1x1x4x1xf32>)
+  "check.expect_eq"(%res_cf_pr#0, %seq_cf_pr) : (tensor<1x1x4x1xf32>, tensor<1x1x4x1xf32>) -> ()
+  "check.expect_eq"(%res_cf_pr#1, %seq_cf_pr) : (tensor<1x1x4x1xf32>, tensor<1x1x4x1xf32>) -> ()
+  "check.expect_eq"(%res_cf_pr#2, %seq_cf_pr) : (tensor<1x1x4x1xf32>, tensor<1x1x4x1xf32>) -> ()
+  "check.expect_eq"(%res_cf_pr#3, %seq_cf_pr) : (tensor<1x1x4x1xf32>, tensor<1x1x4x1xf32>) -> ()
+
+  // 17. Communication-free strided convolution with pre-op pad + dynamic_slice.
+  %filter_1x1x1 = stablehlo.constant dense<[[[2.5]]]> : tensor<1x1x1xf32>
+  %seq_cf_pre = func.call @sequential_convolution_comm_free_pre_op_slice(%input_1x8x1, %filter_1x1x1)
+    : (tensor<1x8x1xf32>, tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+  %res_cf_pre:2 = "interpreter.run_parallel"(%in8_0, %filter_1x1x1, %in8_1, %filter_1x1x1) {
+    programs = [[@parallel_convolution_comm_free_pre_op_slice, @parallel_convolution_comm_free_pre_op_slice]]
+  } : (tensor<1x4x1xf32>, tensor<1x1x1xf32>, tensor<1x4x1xf32>, tensor<1x1x1xf32>)
+    -> (tensor<1x3x1xf32>, tensor<1x3x1xf32>)
+  "check.expect_eq"(%res_cf_pre#0, %seq_cf_pre) : (tensor<1x3x1xf32>, tensor<1x3x1xf32>) -> ()
+  "check.expect_eq"(%res_cf_pre#1, %seq_cf_pre) : (tensor<1x3x1xf32>, tensor<1x3x1xf32>) -> ()
   return
 }

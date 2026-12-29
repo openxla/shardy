@@ -5,6 +5,8 @@
 sdy.mesh @mesh = <["a"=2, "b"=2]>
 // CHECK: @mesh_a4 = <["a"=4, "b"=2]>
 sdy.mesh @mesh_a4 = <["a"=4, "b"=2]>
+// CHECK: sdy.mesh @mesh_2_1 = <["x"=2, "one"=1]>
+sdy.mesh @mesh_2_1 = <["x"=2, "one"=1]>
 
 // CHECK-LABEL: func @convolution_spatial_permutation
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<1x1x16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>}, %[[ARG1:.*]]: tensor<3x3x1x1xf32>)
@@ -897,21 +899,19 @@ func.func @convolution_padded_spatial_sharded_all_gather(
   return %0 : tensor<4x64x64x12xf32>
 }
 
-// When (sOut * stride) % lhsDilation != 0 and stride != 1, HALO exchange is not
-// supported (sFootprint == 0) and convolution falls back to replication.
-// CHECK-LABEL: func @convolution_lhs_dilation_unaligned_stride_replicated
+// Even when (sOut * stride) % lhsDilation != 0 and stride != 1, if every shard
+// only reads its own local LHS elements (shard 0 reads [0..1], shard 1 reads
+// [2..2]), convolution is communication-free in both REPL and HALO modes.
+// CHECK-LABEL: func @convolution_lhs_dilation_unaligned_stride_comm_free
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>},
 // CHECK-SAME:  %[[ARG1:.*]]: tensor<3x1x1x1xf32>)
 // CHECK-SAME: -> (tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>})
-func.func @convolution_lhs_dilation_unaligned_stride_replicated(
+func.func @convolution_lhs_dilation_unaligned_stride_comm_free(
     %arg0: tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>},
     %arg1: tensor<3x1x1x1xf32>)
     -> (tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>}) {
-  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {}, {}, {}]> : tensor<1x1x4x8xf32>
-  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
-  // CHECK-SAME{LITERAL}: dim_numbers = [b, f, 0, 1]x[0, 1, i, o]->[b, f, 0, 1], window = {stride = [2, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [3, 1]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x1x4x8xf32>, tensor<3x1x1x1xf32>) -> tensor<1x1x4x8xf32>
-  // CHECK-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {}, {"a"}, {}]> : tensor<1x1x4x8xf32>
-  // CHECK-NEXT: return %[[RES]] : tensor<1x1x4x8xf32>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[ARG0]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, f, 0, 1]x[0, 1, i, o]->[b, f, 0, 1], window = {stride = [2, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [3, 1]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {"a"}, {}]>]>} : (tensor<1x1x4x8xf32>, tensor<3x1x1x1xf32>) -> tensor<1x1x4x8xf32>
   %0 = stablehlo.convolution(%arg0, %arg1)
     dim_numbers = [b, f, 0, 1] x [0, 1, i, o] -> [b, f, 0, 1],
     window = {stride = [2, 1], pad = [[0, 0], [0, 0]], lhs_dilate = [3, 1]} {
@@ -920,8 +920,37 @@ func.func @convolution_lhs_dilation_unaligned_stride_replicated(
       sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {"a"}, {}]>]>
     }
     : (tensor<1x1x4x8xf32>, tensor<3x1x1x1xf32>) -> tensor<1x1x4x8xf32>
+  // CHECK-NEXT: return %[[CONV]] : tensor<1x1x4x8xf32>
   return %0 : tensor<1x1x4x8xf32>
 }
+
+// When (sOut * stride) % lhsDilation != 0, stride != 1, and shard 1 reads LHS
+// element 1 from shard 0 (not communication-free), HALO exchange is not
+// supported and convolution falls back to replication.
+// CHECK-LABEL: func @convolution_lhs_dilation_unaligned_stride_replicated
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<4x1x1x1xf32>)
+// CHECK-SAME: -> (tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>})
+func.func @convolution_lhs_dilation_unaligned_stride_replicated(
+    %arg0: tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>},
+    %arg1: tensor<4x1x1x1xf32>)
+    -> (tensor<1x1x4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {"a"}, {}]>}) {
+  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {}, {}, {}]> : tensor<1x1x4x8xf32>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, f, 0, 1]x[0, 1, i, o]->[b, f, 0, 1], window = {stride = [2, 1], pad = [[1, 0], [0, 0]], lhs_dilate = [3, 1]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x1x4x8xf32>, tensor<4x1x1x1xf32>) -> tensor<1x1x4x8xf32>
+  // CHECK-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {}, {"a"}, {}]> : tensor<1x1x4x8xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, f, 0, 1] x [0, 1, i, o] -> [b, f, 0, 1],
+    window = {stride = [2, 1], pad = [[1, 0], [0, 0]], lhs_dilate = [3, 1]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {"a"}, {}]>]>
+    }
+    : (tensor<1x1x4x8xf32>, tensor<4x1x1x1xf32>) -> tensor<1x1x4x8xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x1x4x8xf32>
+  return %0 : tensor<1x1x4x8xf32>
+}
+
 // Non-trivial stride producing an indivisible output spatial dimension falls
 // back to replication in REPL mode, and pads high-side output + slices in HALO
 // mode.
@@ -1163,4 +1192,248 @@ func.func @convolution_lhs_dilation_trim_segments(
     : (tensor<1x13x1xf32>, tensor<2x1x1xf32>) -> tensor<1x12x1xf32>
   // CHECK-NEXT: return %[[RES]] : tensor<1x12x1xf32>
   return %0 : tensor<1x12x1xf32>
+}
+
+// Communication-free convolution where numWindows (2) < windowSize (3) creates
+// composite spatial factors (kReduction on LHS/RHS + kPermutation on LHS/out).
+// Both REPL and HALO modes must keep the spatial dimension sharded without
+// replicating either factor.
+// CHECK-LABEL: func @convolution_comm_free_composite_spatial_factors
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}]>})
+// CHECK-SAME: -> (tensor<1x2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>})
+func.func @convolution_comm_free_composite_spatial_factors(
+    %arg0: tensor<1x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>},
+    %arg1: tensor<3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}]>})
+    -> (tensor<1x2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>}) {
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[ARG0]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [4], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {}]>]>} : (tensor<1x8x1xf32>, tensor<3x1x1xf32>) -> tensor<1x2x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [4], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {}]>]>
+    }
+    : (tensor<1x8x1xf32>, tensor<3x1x1xf32>) -> tensor<1x2x1xf32>
+  // CHECK-NEXT: return %[[CONV]] : tensor<1x2x1xf32>
+  return %0 : tensor<1x2x1xf32>
+}
+
+// Mixed 2D convolution where spatial dim 0 has zero output size (comm-free,
+// already marked canUseHalo = false by cannotUseHalo()) while spatial dim 1
+// needs HALO exchange: HALO falls back to replication, keeping comm-free dim 0
+// sharded and replicating only dim 1.
+// CHECK-LABEL: func @convolution_2d_mixed_zero_out_comm_free_and_halo
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x4x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<5x3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}, {}]>})
+// CHECK-SAME: -> (tensor<1x0x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>})
+func.func @convolution_2d_mixed_zero_out_comm_free_and_halo(
+    %arg0: tensor<1x4x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>},
+    %arg1: tensor<5x3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}, {}]>})
+    -> (tensor<1x0x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>}) {
+  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {"a"}, {}, {}]> : tensor<1x4x8x1xf32>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f], window = {stride = [1, 1], pad = [[0, 0], [1, 1]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {}, {}]>]>} : (tensor<1x4x8x1xf32>, tensor<5x3x1x1xf32>) -> tensor<1x0x8x1xf32>
+  // CHECK-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {"a"}, {"b"}, {}]> : tensor<1x0x8x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, 1, f] x [0, 1, i, o] -> [b, 0, 1, f],
+    window = {stride = [1, 1], pad = [[0, 0], [1, 1]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {"b"}, {}]>]>
+    }
+    : (tensor<1x4x8x1xf32>, tensor<5x3x1x1xf32>) -> tensor<1x0x8x1xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x0x8x1xf32>
+  return %0 : tensor<1x0x8x1xf32>
+}
+
+// Mixed 2D convolution where spatial dim 0 is communication-free
+// (lhs_dilate = 3, window = 1, sFootprint = 2 > 0) while spatial dim 1 needs
+// HALO exchange (window = 3, pad = [1, 1]):
+// - REPL mode: Keeps comm-free dim 0 sharded and replicates only dim 1.
+// - HALO mode: Promotes dim 0 inside manual_computation with zero dim-0 hops
+//   and a post-op dynamic_slice, while dim 1 performs HALO exchange.
+// CHECK-LABEL: func @convolution_2d_mixed_comm_free_and_halo
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x4x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}, {}]>})
+// CHECK-SAME: -> (tensor<1x10x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>})
+func.func @convolution_2d_mixed_comm_free_and_halo(
+    %arg0: tensor<1x4x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>},
+    %arg1: tensor<1x3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}, {}]>})
+    -> (tensor<1x10x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>}) {
+  // REPL-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {"a"}, {}, {}]> : tensor<1x4x8x1xf32>
+  // REPL-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
+  // REPL-SAME{LITERAL}: dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f], window = {stride = [1, 1], pad = [[0, 0], [1, 1]], lhs_dilate = [3, 1]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {}, {}]>]>} : (tensor<1x4x8x1xf32>, tensor<1x3x1x1xf32>) -> tensor<1x10x8x1xf32>
+  // REPL-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {"a"}, {"b"}, {}]> : tensor<1x10x8x1xf32>
+
+  // HALO-NEXT: %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // HALO-NEXT: %[[RES:.*]] = sdy.manual_computation(%[[ARG0]], %[[ARG1]], %[[CST]]) in_shardings=[<@mesh, [{}, {"a"}, {"b"}, {}]>, <@mesh, [{}, {}, {}, {}]>, <@mesh, []>] out_shardings=[<@mesh, [{}, {"a"}, {"b"}, {}]>] manual_axes={"a", "b"} (%[[MC_LHS:.*]]: tensor<1x2x4x1xf32>, %[[MC_RHS:.*]]: tensor<1x3x1x1xf32>, %[[MC_PAD:.*]]: tensor<f32>) {
+  // HALO-NEXT:   %[[SLICE_L:.*]] = stablehlo.slice %[[MC_LHS]] [0:1, 0:2, 3:4, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x2x4x1xf32>) -> tensor<1x2x1x1xf32>
+  // HALO-NEXT:   %[[CP_L:.*]] = "stablehlo.collective_permute"(%[[SLICE_L]])
+  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>}> : (tensor<1x2x1x1xf32>) -> tensor<1x2x1x1xf32>
+  // HALO-NEXT:   %[[SLICE_R:.*]] = stablehlo.slice %[[MC_LHS]] [0:1, 0:2, 0:1, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x2x4x1xf32>) -> tensor<1x2x1x1xf32>
+  // HALO-NEXT:   %[[CP_R:.*]] = "stablehlo.collective_permute"(%[[SLICE_R]])
+  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[1, 0], [3, 2]]> : tensor<2x2xi64>}> : (tensor<1x2x1x1xf32>) -> tensor<1x2x1x1xf32>
+  // HALO-NEXT:   %[[CONCAT:.*]] = stablehlo.concatenate %[[CP_L]], %[[MC_LHS]], %[[CP_R]], dim = 2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x2x1x1xf32>, tensor<1x2x4x1xf32>, tensor<1x2x1x1xf32>) -> tensor<1x2x6x1xf32>
+  // HALO-NEXT:   %[[LOCAL_CONV:.*]] = stablehlo.convolution(%[[CONCAT]], %[[MC_RHS]])
+  // HALO-SAME{LITERAL}: dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f], window = {stride = [1, 1], pad = [[1, 1], [0, 0]], lhs_dilate = [3, 1]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x2x6x1xf32>, tensor<1x3x1x1xf32>) -> tensor<1x6x4x1xf32>
+  // HALO-NEXT:   %[[C_ZERO:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // HALO-NEXT:   %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // HALO-NEXT:   %[[C_DIV:.*]] = stablehlo.constant dense<2> : tensor<ui32>
+  // HALO-NEXT:   %[[DIV:.*]] = stablehlo.divide %[[PID]], %[[C_DIV]] : tensor<ui32>
+  // HALO-NEXT:   %[[CONV_ID:.*]] = stablehlo.convert %[[DIV]] : (tensor<ui32>) -> tensor<i32>
+  // HALO-NEXT:   %[[C_BASE:.*]] = stablehlo.constant dense<1> : tensor<i32>
+  // HALO-NEXT:   %[[OFF:.*]] = stablehlo.subtract %[[C_BASE]], %[[CONV_ID]] : tensor<i32>
+  // HALO-NEXT:   %[[POST:.*]] = stablehlo.dynamic_slice %[[LOCAL_CONV]], %[[C_ZERO]], %[[OFF]], %[[C_ZERO]], %[[C_ZERO]], sizes = [1, 5, 4, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x6x4x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x5x4x1xf32>
+  // HALO-NEXT:   sdy.return %[[POST]] : tensor<1x5x4x1xf32>
+  // HALO-NEXT: } : (tensor<1x4x8x1xf32>, tensor<1x3x1x1xf32>, tensor<f32>) -> tensor<1x10x8x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, 1, f] x [0, 1, i, o] -> [b, 0, 1, f],
+    window = {stride = [1, 1], pad = [[0, 0], [1, 1]], lhs_dilate = [3, 1]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {"b"}, {}]>]>
+    }
+    : (tensor<1x4x8x1xf32>, tensor<1x3x1x1xf32>) -> tensor<1x10x8x1xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x10x8x1xf32>
+  return %0 : tensor<1x10x8x1xf32>
+}
+
+// Mixed 2D convolution where spatial dim 0 is communication-free (in = 8,
+// window = 1, stride = 3, pad = [0, 2] -> out = 4 across 2 shards) and requires
+// exchangeDimWithDynamicOffset to pad and dynamically slice the local operand
+// after promotion by promoteWindowDimsForManual, while spatial dim 1 requires
+// HALO exchange (window = 3, pad = [1, 1]):
+// - REPL mode: Keeps comm-free dim 0 sharded and replicates only dim 1.
+// - HALO mode: Pads and dynamically slices dim 0 locally with zero dim-0 hops,
+//   and exchanges boundary halos on dim 1.
+// CHECK-LABEL: func @convolution_2d_mixed_comm_free_pre_op_and_halo
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x8x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}, {}]>})
+// CHECK-SAME: -> (tensor<1x4x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>})
+func.func @convolution_2d_mixed_comm_free_pre_op_and_halo(
+    %arg0: tensor<1x8x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>},
+    %arg1: tensor<1x3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}, {}]>})
+    -> (tensor<1x4x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {"b"}, {}]>}) {
+  // REPL-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {"a"}, {}, {}]> : tensor<1x8x8x1xf32>
+  // REPL-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
+  // REPL-SAME{LITERAL}: dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f], window = {stride = [3, 1], pad = [[0, 2], [1, 1]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {}, {}]>]>} : (tensor<1x8x8x1xf32>, tensor<1x3x1x1xf32>) -> tensor<1x4x8x1xf32>
+  // REPL-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {"a"}, {"b"}, {}]> : tensor<1x4x8x1xf32>
+
+  // HALO-NEXT: %[[CST:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // HALO-NEXT: %[[RES:.*]] = sdy.manual_computation(%[[ARG0]], %[[ARG1]], %[[CST]]) in_shardings=[<@mesh, [{}, {"a"}, {"b"}, {}]>, <@mesh, [{}, {}, {}, {}]>, <@mesh, []>] out_shardings=[<@mesh, [{}, {"a"}, {"b"}, {}]>] manual_axes={"a", "b"} (%[[MC_LHS:.*]]: tensor<1x4x4x1xf32>, %[[MC_RHS:.*]]: tensor<1x3x1x1xf32>, %[[MC_PAD:.*]]: tensor<f32>) {
+  // HALO-NEXT:   %[[PAD0:.*]] = stablehlo.pad %[[MC_LHS]], %[[MC_PAD]], low = [0, 0, 0, 0], high = [0, 2, 0, 0], interior = [0, 0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x4x4x1xf32>, tensor<f32>) -> tensor<1x6x4x1xf32>
+  // HALO-NEXT:   %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // HALO-NEXT:   %[[C_DIV:.*]] = stablehlo.constant dense<2> : tensor<ui32>
+  // HALO-NEXT:   %[[DIV:.*]] = stablehlo.divide %[[PID]], %[[C_DIV]] : tensor<ui32>
+  // HALO-NEXT:   %[[ID:.*]] = stablehlo.convert %[[DIV]] : (tensor<ui32>) -> tensor<i32>
+  // HALO-NEXT:   %[[C_MUL:.*]] = stablehlo.constant dense<2> : tensor<i32>
+  // HALO-NEXT:   %[[C_ADD:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // HALO-NEXT:   %[[MUL:.*]] = stablehlo.multiply %[[ID]], %[[C_MUL]] : tensor<i32>
+  // HALO-NEXT:   %[[OFF:.*]] = stablehlo.add %[[MUL]], %[[C_ADD]] : tensor<i32>
+  // HALO-NEXT:   %[[C_ZERO:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // HALO-NEXT:   %[[SLICE0:.*]] = stablehlo.dynamic_slice %[[PAD0]], %[[C_ZERO]], %[[OFF]], %[[C_ZERO]], %[[C_ZERO]], sizes = [1, 4, 4, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x6x4x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x4x4x1xf32>
+  // HALO-NEXT:   %[[SLICE_L:.*]] = stablehlo.slice %[[SLICE0]] [0:1, 0:4, 3:4, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x4x4x1xf32>) -> tensor<1x4x1x1xf32>
+  // HALO-NEXT:   %[[CP_L:.*]] = "stablehlo.collective_permute"(%[[SLICE_L]])
+  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>}> : (tensor<1x4x1x1xf32>) -> tensor<1x4x1x1xf32>
+  // HALO-NEXT:   %[[SLICE_R:.*]] = stablehlo.slice %[[SLICE0]] [0:1, 0:4, 0:1, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x4x4x1xf32>) -> tensor<1x4x1x1xf32>
+  // HALO-NEXT:   %[[CP_R:.*]] = "stablehlo.collective_permute"(%[[SLICE_R]])
+  // HALO-SAME{LITERAL}: source_target_pairs = dense<[[1, 0], [3, 2]]> : tensor<2x2xi64>}> : (tensor<1x4x1x1xf32>) -> tensor<1x4x1x1xf32>
+  // HALO-NEXT:   %[[CONCAT:.*]] = stablehlo.concatenate %[[CP_L]], %[[SLICE0]], %[[CP_R]], dim = 2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x4x1x1xf32>, tensor<1x4x4x1xf32>, tensor<1x4x1x1xf32>) -> tensor<1x4x6x1xf32>
+  // HALO-NEXT:   %[[LOCAL_CONV:.*]] = stablehlo.convolution(%[[CONCAT]], %[[MC_RHS]])
+  // HALO-SAME{LITERAL}: dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f], window = {stride = [3, 1], pad = [[0, 0], [0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}, {}]>]>} : (tensor<1x4x6x1xf32>, tensor<1x3x1x1xf32>) -> tensor<1x2x4x1xf32>
+  // HALO-NEXT:   sdy.return %[[LOCAL_CONV]] : tensor<1x2x4x1xf32>
+  // HALO-NEXT: } : (tensor<1x8x8x1xf32>, tensor<1x3x1x1xf32>, tensor<f32>) -> tensor<1x4x8x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, 1, f] x [0, 1, i, o] -> [b, 0, 1, f],
+    window = {stride = [3, 1], pad = [[0, 2], [1, 1]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {"b"}, {}]>]>
+    }
+    : (tensor<1x8x8x1xf32>, tensor<1x3x1x1xf32>) -> tensor<1x4x8x1xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x4x8x1xf32>
+  return %0 : tensor<1x4x8x1xf32>
+}
+
+// Dynamic unsharded batch dimension with an otherwise communication-free
+// sharded spatial dimension must fall back to replication in both REPL and HALO
+// modes so downstream passes do not partition dynamic-shaped convolutions.
+// CHECK-LABEL: func @convolution_comm_free_dynamic_unsharded_dim
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<?x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}]>})
+// CHECK-SAME: -> (tensor<?x2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>})
+func.func @convolution_comm_free_dynamic_unsharded_dim(
+    %arg0: tensor<?x8x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>},
+    %arg1: tensor<3x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}, {}]>})
+    -> (tensor<?x2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>}) {
+  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {}, {}]> : tensor<?x8x1xf32>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [4], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}]>]>} : (tensor<?x8x1xf32>, tensor<3x1x1xf32>) -> tensor<?x2x1xf32>
+  // CHECK-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {"a"}, {}]> : tensor<?x2x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [4], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {}]>]>
+    }
+    : (tensor<?x8x1xf32>, tensor<3x1x1xf32>) -> tensor<?x2x1xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<?x2x1xf32>
+  return %0 : tensor<?x2x1xf32>
+}
+
+// A size-1 axis on a kernel spatial dimension of RHS is rejected by
+// isCommunicationFreeConvolutionSpatialDim, so both REPL and HALO modes must
+// replicate the spatial dimension to match sdy-pad-for-divisibility.
+// CHECK-LABEL: func @convolution_comm_free_rhs_size_one_axis
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x7x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_1, [{}, {"x"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_1, [{"one"}, {}, {}]>})
+// CHECK-SAME: -> (tensor<1x3x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_1, [{}, {"x"}, {}]>})
+func.func @convolution_comm_free_rhs_size_one_axis(
+    %arg0: tensor<1x7x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_1, [{}, {"x"}, {}]>},
+    %arg1: tensor<1x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_1, [{"one"}, {}, {}]>})
+    -> (tensor<1x3x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_1, [{}, {"x"}, {}]>}) {
+  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh_2_1, [{}, {}, {}]> : tensor<1x7x1xf32>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [3], pad = [[0, 0]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_1, [{}, {}, {}]>]>} : (tensor<1x7x1xf32>, tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+  // CHECK-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh_2_1, [{}, {"x"}, {}]> : tensor<1x3x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [3], pad = [[0, 0]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_1, [{}, {"x"}, {}]>]>
+    }
+    : (tensor<1x7x1xf32>, tensor<1x1x1xf32>) -> tensor<1x3x1xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x3x1xf32>
+  return %0 : tensor<1x3x1xf32>
+}
+
+// Quantized convolution whose LHS element type has no zero attribute must fall
+// back to replication in both REPL and HALO modes, even when the window is
+// otherwise communication-free.
+// CHECK-LABEL: func @convolution_comm_free_quantized_unsupported
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x8x1x!quant.uniform<i8:f32, 1.000000e+00:17>> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x1x1x!quant.uniform<i8:f32, 1.000000e+00>>)
+// CHECK-SAME: -> (tensor<1x4x1x!quant.uniform<i8:f32, 1.000000e+00:17>> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>})
+func.func @convolution_comm_free_quantized_unsupported(
+    %arg0: tensor<1x8x1x!quant.uniform<i8:f32, 1.000000e+00:17>> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>},
+    %arg1: tensor<1x1x1x!quant.uniform<i8:f32, 1.000000e+00:0>>)
+    -> (tensor<1x4x1x!quant.uniform<i8:f32, 1.000000e+00:17>> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"a"}, {}]>}) {
+  // CHECK-NEXT: %[[RESHARD_IN:.*]] = sdy.reshard %[[ARG0]] <@mesh, [{}, {}, {}]> : tensor<1x8x1x!quant.uniform<i8:f32, 1.000000e+00:17>>
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[RESHARD_IN]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [3], pad = [[0, 2]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64, sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}, {}]>]>} : (tensor<1x8x1x!quant.uniform<i8:f32, 1.000000e+00:17>>, tensor<1x1x1x!quant.uniform<i8:f32, 1.000000e+00>>) -> tensor<1x4x1x!quant.uniform<i8:f32, 1.000000e+00:17>>
+  // CHECK-NEXT: %[[RES:.*]] = sdy.reshard %[[CONV]] <@mesh, [{}, {"a"}, {}]> : tensor<1x4x1x!quant.uniform<i8:f32, 1.000000e+00:17>>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f] x [0, i, o] -> [b, 0, f],
+    window = {stride = [3], pad = [[0, 2]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"a"}, {}]>]>
+    }
+    : (tensor<1x8x1x!quant.uniform<i8:f32, 1.000000e+00:17>>, tensor<1x1x1x!quant.uniform<i8:f32, 1.000000e+00:0>>) -> tensor<1x4x1x!quant.uniform<i8:f32, 1.000000e+00:17>>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x4x1x!quant.uniform<i8:f32, 1.000000e+00:17>>
+  return %0 : tensor<1x4x1x!quant.uniform<i8:f32, 1.000000e+00:17>>
 }
