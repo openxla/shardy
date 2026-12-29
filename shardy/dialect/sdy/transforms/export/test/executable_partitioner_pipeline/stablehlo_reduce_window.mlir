@@ -452,7 +452,7 @@ func.func @parallel_reduce_window_base_dilation_neg_step_mul(
 }
 
 // Strided base_dilations = [2] on indivisible tensor<13xi32> across 4 shards
-// (exercises canTrimSegments with baseDilation > 1).
+// (exercises segment trimming with baseDilation > 1).
 func.func @parallel_reduce_window_base_dilation_trim_segments(
     %arg0: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{"x"}]>}
 ) -> (tensor<12xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}]>}) {
@@ -655,6 +655,107 @@ func.func @parallel_reduce_window_2d_mixed_comm_free_and_halo(
     sdy.sharding = #sdy.sharding_per_value<[<@mesh_a2_b2, [{"a"}, {"b"}]>]>
   } : (tensor<8x8xi32>, tensor<i32>) -> tensor<22x8xi32>
   return %0 : tensor<22x8xi32>
+}
+
+// Asymmetric low padding [[3, 0], [0, 0]] with stride 2 (lowPad = 1 > 0,
+// highPad = 0) exercising right-segment trimming with non-zero lowPad.
+func.func @parallel_reduce_window_trim_right_with_low_pad(
+    %arg0: tensor<6x4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}, {}]>}
+) -> (tensor<4x4xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}, {}]>}) {
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 2, 1>,
+    window_strides = array<i64: 2, 1>,
+    padding = dense<[[3, 0], [0, 0]]> : tensor<2x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}, {}]>]>
+  } : (tensor<6x4xi32>, tensor<i32>) -> tensor<4x4xi32>
+  return %0 : tensor<4x4xi32>
+}
+
+// Multi-hop asymmetric padding [[7, 1]] on tensor<16xi32> across 4 shards
+// (sIn = 4, sOut = 5, lowPad = 0, highPad = 1 > 0, minBufferOff = 1)
+// exercising left-segment trimming with non-zero highPad.
+func.func @parallel_reduce_window_multi_hop_trim_left_with_high_pad(
+    %arg0: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{"x"}]>}
+) -> (tensor<20xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}]>}) {
+  %init = stablehlo.constant dense<0> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 5>,
+    window_strides = array<i64: 1>,
+    padding = dense<[[7, 1]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{"x"}]>]>
+  } : (tensor<16xi32>, tensor<i32>) -> tensor<20xi32>
+  return %0 : tensor<20xi32>
+}
+
+// Strided unaligned base_dilations = [4], stride = 2 across 4 shards
+// ((sOut * stride) % baseDilation = 6 % 4 = 2, wrapping post-op offset with
+// (maxDelta - delta(t)) % stride == 0).
+func.func @parallel_reduce_window_base_dilation_strided_wrapping(
+    %arg0: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{"x"}]>}
+) -> (tensor<12xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}]>}) {
+  %init = stablehlo.constant dense<1> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 7>,
+    window_strides = array<i64: 2>,
+    base_dilations = array<i64: 4>,
+    padding = dense<[[0, 0]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{"x"}]>]>
+  } : (tensor<8xi32>, tensor<i32>) -> tensor<12xi32>
+  return %0 : tensor<12xi32>
+}
+
+// Strided unaligned base_dilations = [8], stride = 2 across 4 shards (sOut = 6,
+// deltas = {0, 4, 0, 4}, scaledStep = 2, scaledMinRem = 1, wrapping post-op
+// offset ((id * 2 + 3) % 4) - 1 with non-zero init value).
+func.func @parallel_reduce_window_base_dilation_strided_wrapping_min_rem(
+    %arg0: tensor<8xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{"x"}]>}
+) -> (tensor<24xi32> {sdy.sharding = #sdy.sharding<@mesh_x4, [{}]>}) {
+  %init = stablehlo.constant dense<1> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %sum = stablehlo.add %a, %b : tensor<i32>
+      stablehlo.return %sum : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 11>,
+    window_strides = array<i64: 2>,
+    base_dilations = array<i64: 8>,
+    padding = dense<[[0, 0]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x4, [{"x"}]>]>
+  } : (tensor<8xi32>, tensor<i32>) -> tensor<24xi32>
+  return %0 : tensor<24xi32>
+}
+
+// Strided unaligned base_dilations = [5], stride = 2, pad = [[2, 0]] across 2
+// shards (rising non-wrapping post-op offset with baseDilation % stride != 0).
+func.func @parallel_reduce_window_base_dilation_strided_rising(
+    %arg0: tensor<6xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{"x"}]>}
+) -> (tensor<12xi32> {sdy.sharding = #sdy.sharding<@mesh_x2, [{}]>}) {
+  %init = stablehlo.constant dense<-5> : tensor<i32>
+  %0 = "stablehlo.reduce_window"(%arg0, %init) ({
+    ^bb0(%a: tensor<i32>, %b: tensor<i32>):
+      %m = stablehlo.maximum %a, %b : tensor<i32>
+      stablehlo.return %m : tensor<i32>
+  }) {
+    window_dimensions = array<i64: 6>,
+    window_strides = array<i64: 2>,
+    base_dilations = array<i64: 5>,
+    padding = dense<[[2, 0]]> : tensor<1x2xi64>,
+    sdy.sharding = #sdy.sharding_per_value<[<@mesh_x2, [{"x"}]>]>
+  } : (tensor<6xi32>, tensor<i32>) -> tensor<12xi32>
+  return %0 : tensor<12xi32>
 }
 
 //--- part2.mlir
@@ -910,7 +1011,7 @@ func.func @main() {
   "check.expect_eq"(%res_bd_nsm#0, %seq_bd_nsm) : (tensor<6xi32>, tensor<6xi32>) -> ()
   "check.expect_eq"(%res_bd_nsm#1, %seq_bd_nsm) : (tensor<6xi32>, tensor<6xi32>) -> ()
 
-  // 20. Strided base_dilations = [2] exercising canTrimSegments.
+  // 20. Strided base_dilations = [2] exercising segment trimming.
   %input_16_i32 = stablehlo.constant dense<[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]> : tensor<16xi32>
   %s16_4_0 = "stablehlo.slice"(%input_16_i32) {start_indices = array<i64: 0>, limit_indices = array<i64: 4>, strides = array<i64: 1>} : (tensor<16xi32>) -> tensor<4xi32>
   %s16_4_1 = "stablehlo.slice"(%input_16_i32) {start_indices = array<i64: 4>, limit_indices = array<i64: 8>, strides = array<i64: 1>} : (tensor<16xi32>) -> tensor<4xi32>
@@ -1063,6 +1164,71 @@ func.func @main() {
   "check.expect_eq"(%res_wrap_mr#1, %seq_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
   "check.expect_eq"(%res_wrap_mr#2, %seq_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
   "check.expect_eq"(%res_wrap_mr#3, %seq_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
+
+  // Right-segment trimming with asymmetric lowPad > 0 (6x4 -> 4x4, 2-way).
+  %input_6x4 = "stablehlo.slice"(%input_2d_i32) {
+    start_indices = array<i64: 0, 0>,
+    limit_indices = array<i64: 6, 4>,
+    strides = array<i64: 1, 1>
+  } : (tensor<8x8xi32>) -> tensor<6x4xi32>
+  %seq_trim_r = func.call @sequential_reduce_window_trim_right_with_low_pad(%input_6x4) : (tensor<6x4xi32>) -> tensor<4x4xi32>
+  %s0_6x4 = "stablehlo.slice"(%input_6x4) {
+    start_indices = array<i64: 0, 0>,
+    limit_indices = array<i64: 3, 4>,
+    strides = array<i64: 1, 1>
+  } : (tensor<6x4xi32>) -> tensor<3x4xi32>
+  %s1_6x4 = "stablehlo.slice"(%input_6x4) {
+    start_indices = array<i64: 3, 0>,
+    limit_indices = array<i64: 6, 4>,
+    strides = array<i64: 1, 1>
+  } : (tensor<6x4xi32>) -> tensor<3x4xi32>
+  %res_trim_r:2 = "interpreter.run_parallel"(%s0_6x4, %s1_6x4) {
+    programs = [[@parallel_reduce_window_trim_right_with_low_pad, @parallel_reduce_window_trim_right_with_low_pad]]
+  } : (tensor<3x4xi32>, tensor<3x4xi32>) -> (tensor<4x4xi32>, tensor<4x4xi32>)
+  "check.expect_eq"(%res_trim_r#0, %seq_trim_r) : (tensor<4x4xi32>, tensor<4x4xi32>) -> ()
+  "check.expect_eq"(%res_trim_r#1, %seq_trim_r) : (tensor<4x4xi32>, tensor<4x4xi32>) -> ()
+
+  // Multi-hop left-segment trimming with asymmetric highPad > 0 (16 -> 20, 4-way).
+  %seq_trim_l = func.call @sequential_reduce_window_multi_hop_trim_left_with_high_pad(%input_16_i32) : (tensor<16xi32>) -> tensor<20xi32>
+  %res_trim_l:4 = "interpreter.run_parallel"(%s16_4_0, %s16_4_1, %s16_4_2, %s16_4_3) {
+    programs = [[@parallel_reduce_window_multi_hop_trim_left_with_high_pad, @parallel_reduce_window_multi_hop_trim_left_with_high_pad, @parallel_reduce_window_multi_hop_trim_left_with_high_pad, @parallel_reduce_window_multi_hop_trim_left_with_high_pad]]
+  } : (tensor<4xi32>, tensor<4xi32>, tensor<4xi32>, tensor<4xi32>) -> (tensor<20xi32>, tensor<20xi32>, tensor<20xi32>, tensor<20xi32>)
+  "check.expect_eq"(%res_trim_l#0, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
+  "check.expect_eq"(%res_trim_l#1, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
+  "check.expect_eq"(%res_trim_l#2, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
+  "check.expect_eq"(%res_trim_l#3, %seq_trim_l) : (tensor<20xi32>, tensor<20xi32>) -> ()
+
+  // Strided unaligned base_dilations = [4], stride = 2 across 4 shards (wrapping).
+  %seq_strided_wrap = func.call @sequential_reduce_window_base_dilation_strided_wrapping(%input_8_i32) : (tensor<8xi32>) -> tensor<12xi32>
+  %res_strided_wrap:4 = "interpreter.run_parallel"(%s8_4_0, %s8_4_1, %s8_4_2, %s8_4_3) {
+    programs = [[@parallel_reduce_window_base_dilation_strided_wrapping, @parallel_reduce_window_base_dilation_strided_wrapping, @parallel_reduce_window_base_dilation_strided_wrapping, @parallel_reduce_window_base_dilation_strided_wrapping]]
+  } : (tensor<2xi32>, tensor<2xi32>, tensor<2xi32>, tensor<2xi32>) -> (tensor<12xi32>, tensor<12xi32>, tensor<12xi32>, tensor<12xi32>)
+  "check.expect_eq"(%res_strided_wrap#0, %seq_strided_wrap) : (tensor<12xi32>, tensor<12xi32>) -> ()
+  "check.expect_eq"(%res_strided_wrap#1, %seq_strided_wrap) : (tensor<12xi32>, tensor<12xi32>) -> ()
+  "check.expect_eq"(%res_strided_wrap#2, %seq_strided_wrap) : (tensor<12xi32>, tensor<12xi32>) -> ()
+  "check.expect_eq"(%res_strided_wrap#3, %seq_strided_wrap) : (tensor<12xi32>, tensor<12xi32>) -> ()
+
+  // Strided unaligned base_dilations = [8], stride = 2 across 4 shards
+  // (wrapping with scaledStep = 2 and scaledMinRem = 1).
+  %seq_strided_wrap_mr = func.call @sequential_reduce_window_base_dilation_strided_wrapping_min_rem(%input_8_i32) : (tensor<8xi32>) -> tensor<24xi32>
+  %res_strided_wrap_mr:4 = "interpreter.run_parallel"(%s8_4_0, %s8_4_1, %s8_4_2, %s8_4_3) {
+    programs = [[@parallel_reduce_window_base_dilation_strided_wrapping_min_rem, @parallel_reduce_window_base_dilation_strided_wrapping_min_rem, @parallel_reduce_window_base_dilation_strided_wrapping_min_rem, @parallel_reduce_window_base_dilation_strided_wrapping_min_rem]]
+  } : (tensor<2xi32>, tensor<2xi32>, tensor<2xi32>, tensor<2xi32>) -> (tensor<24xi32>, tensor<24xi32>, tensor<24xi32>, tensor<24xi32>)
+  "check.expect_eq"(%res_strided_wrap_mr#0, %seq_strided_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
+  "check.expect_eq"(%res_strided_wrap_mr#1, %seq_strided_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
+  "check.expect_eq"(%res_strided_wrap_mr#2, %seq_strided_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
+  "check.expect_eq"(%res_strided_wrap_mr#3, %seq_strided_wrap_mr) : (tensor<24xi32>, tensor<24xi32>) -> ()
+
+  // Strided unaligned base_dilations = [5], stride = 2 across 2 shards (rising).
+  %input_6_signed = stablehlo.constant dense<[-10, 20, -30, 40, -50, 60]> : tensor<6xi32>
+  %seq_strided_rise = func.call @sequential_reduce_window_base_dilation_strided_rising(%input_6_signed) : (tensor<6xi32>) -> tensor<12xi32>
+  %sr_0 = "stablehlo.slice"(%input_6_signed) {start_indices = array<i64: 0>, limit_indices = array<i64: 3>, strides = array<i64: 1>} : (tensor<6xi32>) -> tensor<3xi32>
+  %sr_1 = "stablehlo.slice"(%input_6_signed) {start_indices = array<i64: 3>, limit_indices = array<i64: 6>, strides = array<i64: 1>} : (tensor<6xi32>) -> tensor<3xi32>
+  %res_strided_rise:2 = "interpreter.run_parallel"(%sr_0, %sr_1) {
+    programs = [[@parallel_reduce_window_base_dilation_strided_rising, @parallel_reduce_window_base_dilation_strided_rising]]
+  } : (tensor<3xi32>, tensor<3xi32>) -> (tensor<12xi32>, tensor<12xi32>)
+  "check.expect_eq"(%res_strided_rise#0, %seq_strided_rise) : (tensor<12xi32>, tensor<12xi32>) -> ()
+  "check.expect_eq"(%res_strided_rise#1, %seq_strided_rise) : (tensor<12xi32>, tensor<12xi32>) -> ()
 
   return
 }

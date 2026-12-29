@@ -975,9 +975,13 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
 
     ArrayRef<int64_t> paddedShape = paddedType.getShape();
 
-    // Update limit_indices to expand the slice to match padded shape.
+    // Update limit_indices (and stride for single-element slices if needed) to
+    // expand the slice to match padded shape.
     ArrayRef<int64_t> limitIndices = op.getLimitIndices();
     SmallVector<int64_t> newLimits = llvm::to_vector(limitIndices);
+    SmallVector<int64_t> newStrides = llvm::to_vector(op.getStrides());
+    ArrayRef<int64_t> paddedOperandShape =
+        cast<RankedTensorType>(adaptor.getOperand().getType()).getShape();
 
     TensorShardingAttr operandSharding =
         converter->getSharding(op.getOperand());
@@ -988,10 +992,23 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
       if (paddedShape[i] == resultType.getDimSize(i)) {
         continue;
       }
-      newLimits[i] = op.getStartIndices()[i] + paddedShape[i];
-      SDY_CHECK(newLimits[i] == limitIndices[i] ||
-                isCommunicationFreeSliceDim(i, op, operandSharding, mesh));
-      if (op.getStartIndices()[i] != 0 || op.getStrides()[i] != 1 ||
+      SDY_CHECK(isCommunicationFreeSliceDim(i, op, operandSharding, mesh));
+      int64_t start = op.getStartIndices()[i];
+      int64_t origOut = resultType.getDimSize(i);
+      int64_t stride = newStrides[i];
+      int64_t neededLimit;
+      if (origOut == 1) {
+        // For a single-element slice, stride does not affect the selected
+        // element; normalize to 1 before computing neededLimit to avoid
+        // overflow and keep the expanded limit in bounds.
+        newStrides[i] = 1;
+        neededLimit = start + paddedShape[i];
+      } else {
+        neededLimit = start + (paddedShape[i] - 1) * stride + 1;
+      }
+      newLimits[i] = neededLimit;
+      SDY_CHECK_LE(newLimits[i], paddedOperandShape[i]);
+      if (start != 0 || stride != 1 ||
           limitIndices[i] != op.getOperand().getType().getDimSize(i)) {
         preservesOperandPadding = false;
       }
@@ -1001,7 +1018,7 @@ class StablehloSliceOpPattern : public OpConversionPattern<stablehlo::SliceOp> {
         rewriter, op.getLoc(), paddedType, adaptor.getOperand(),
         rewriter.getDenseI64ArrayAttr(op.getStartIndices()),
         rewriter.getDenseI64ArrayAttr(newLimits),
-        rewriter.getDenseI64ArrayAttr(op.getStrides()));
+        rewriter.getDenseI64ArrayAttr(newStrides));
 
     // Copy sharding attribute to the new result.
     copyPaddedOpAttrs(op, newOp);
