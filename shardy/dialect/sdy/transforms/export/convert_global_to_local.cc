@@ -2112,11 +2112,45 @@ FailureOr<LocalWindowLoweringPlan> buildLocalWindowLoweringPlan(
       continue;
     }
 
-    int64_t lLowLast = padLow + (shardCount - 1) * diff;
-    int64_t maxLow = std::max(padLow, lLowLast);
-    int64_t minLow = std::min(padLow, lLowLast);
+    bool usePostOp = (sIn * baseDil) % stride == 0;
+    // Clamp local low padding for shards that only read padding (whose
+    // footprint lies outside [0, sInDilated)) so the local buffer does not grow
+    // with shardCount. On the post-op path, keep the value congruent modulo
+    // stride so every offset shift stays a multiple of stride. When usePostOp
+    // is true, stride divides sIn * baseDil and therefore divides diff, so
+    // every padLow + t * diff shares the same residue modulo stride and
+    // clampLocalPadLow is monotonic across shards.
+    auto clampLocalPadLow = [&](int64_t lLow) -> int64_t {
+      if (lLow >= sFootprintDilated) {
+        return usePostOp
+                   ? sFootprintDilated + (lLow - sFootprintDilated) % stride
+                   : sFootprintDilated;
+      }
+      if (lLow <= -sInDilated) {
+        return usePostOp ? -sInDilated - (-sInDilated - lLow) % stride
+                         : -sInDilated;
+      }
+      return lLow;
+    };
 
-    if ((sIn * baseDil) % stride == 0) {
+    int64_t clampedFirst = clampLocalPadLow(padLow);
+    int64_t clampedLast = clampLocalPadLow(padLow + (shardCount - 1) * diff);
+    int64_t maxLow = std::max(clampedFirst, clampedLast);
+    int64_t minLow = std::min(clampedFirst, clampedLast);
+    if (maxLow == minLow) {
+      // Every shard clamped to the same all-padding side, so uniform local
+      // padding produces sOut directly without a dynamic_slice or a remainder
+      // modulo stride.
+      if (maxLow >= sFootprintDilated) {
+        setLocalPadding(sFootprintDilated,
+                        sInDilated < stride ? 0 : -sInDilated);
+      } else {
+        setLocalPadding(-sInDilated, sFootprintDilated);
+      }
+      continue;
+    }
+
+    if (usePostOp) {
       if (!localOutType.hasStaticShape()) {
         return failure();
       }
@@ -2134,7 +2168,7 @@ FailureOr<LocalWindowLoweringPlan> buildLocalWindowLoweringPlan(
         plan.postOpOffsetsPerDim.assign(outRank, SmallVector<int64_t>(1, 0));
       }
       plan.postOpOffsetsPerDim[outDim] = buildPerDeviceOffsets([&](int64_t t) {
-        int64_t shift = safePadLow - (padLow + t * diff);
+        int64_t shift = safePadLow - clampLocalPadLow(padLow + t * diff);
         SDY_CHECK_EQ(shift % stride, 0);
         return shift / stride;
       });
@@ -2158,8 +2192,9 @@ FailureOr<LocalWindowLoweringPlan> buildLocalWindowLoweringPlan(
       plan.preOp->padHigh[inDim] = kHigh;
       plan.preOp->padInterior[inDim] = baseDil - 1;
       plan.preOp->sliceSizes[inDim] = sFootprintDilated;
-      plan.preOp->offsetsPerDim[inDim] = buildPerDeviceOffsets(
-          [&](int64_t t) { return kLow - (padLow + t * diff); });
+      plan.preOp->offsetsPerDim[inDim] = buildPerDeviceOffsets([&](int64_t t) {
+        return kLow - clampLocalPadLow(padLow + t * diff);
+      });
       setLocalPadding(0, 0);
       if (baseDil != 1) {
         plan.localBaseDilations[wIdx] = 1;

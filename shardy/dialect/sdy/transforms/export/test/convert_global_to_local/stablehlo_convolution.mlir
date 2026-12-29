@@ -516,6 +516,36 @@ func.func @conv_comm_free_rhs_size_one_axis(
   return %0 : tensor<1x4x1xf32>
 }
 
+// Trailing all-padding shards in a communication-free convolution
+// (post-divisibility-padding from origIn = 1) clamp local low padding to
+// -sInDilated (-1) instead of growing the local output with the shard count.
+// CHECK-LABEL: func @conv_comm_free_post_op_clamp_trailing_padding
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<1x1x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {"y"}, {}]>},
+// CHECK-SAME:  %[[ARG1:.*]]: tensor<1x1x1xf32>)
+// CHECK-SAME: -> (tensor<1x10x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {"y"}, {}]>})
+func.func @conv_comm_free_post_op_clamp_trailing_padding(
+    %arg0: tensor<1x4x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {"y"}, {}]>},
+    %arg1: tensor<1x1x1xf32>)
+    -> (tensor<1x40x1xf32> {sdy.sharding = #sdy.sharding<@mesh_2_4, [{}, {"y"}, {}]>}) {
+  // CHECK-NEXT: %[[CONV:.*]] = stablehlo.convolution(%[[ARG0]], %[[ARG1]])
+  // CHECK-SAME{LITERAL}: dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f], window = {stride = [1], pad = [[0, 10]]} {batch_group_count = 1 : i64, feature_group_count = 1 : i64} : (tensor<1x1x1xf32>, tensor<1x1x1xf32>) -> tensor<1x11x1xf32>
+  // CHECK-NEXT: %[[PID:.*]] = stablehlo.partition_id : tensor<ui32>
+  // CHECK-NEXT: %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK-NEXT: %[[TABLE:.*]] = stablehlo.constant dense<[0, 1, 1, 1, 0, 1, 1, 1]> : tensor<8xi32>
+  // CHECK-NEXT: %[[OFF_1D:.*]] = stablehlo.dynamic_slice %[[TABLE]], %[[PID]], sizes = [1] : (tensor<8xi32>, tensor<ui32>) -> tensor<1xi32>
+  // CHECK-NEXT: %[[OFF:.*]] = stablehlo.reshape %[[OFF_1D]] : (tensor<1xi32>) -> tensor<i32>
+  // CHECK-NEXT: %[[RES:.*]] = stablehlo.dynamic_slice %[[CONV]], %[[C0]], %[[OFF]], %[[C0]], sizes = [1, 10, 1] : (tensor<1x11x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x10x1xf32>
+  %0 = stablehlo.convolution(%arg0, %arg1)
+    dim_numbers = [b, 0, f]x[0, i, o]->[b, 0, f],
+    window = {stride = [1], pad = [[0, 36]]} {
+      batch_group_count = 1 : i64,
+      feature_group_count = 1 : i64,
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh_2_4, [{}, {"y"}, {}]>]>
+    } : (tensor<1x4x1xf32>, tensor<1x1x1xf32>) -> tensor<1x40x1xf32>
+  // CHECK-NEXT: return %[[RES]] : tensor<1x10x1xf32>
+  return %0 : tensor<1x40x1xf32>
+}
+
 // -----
 
 sdy.mesh @mesh_2_4 = <["x"=2, "y"=4]>
