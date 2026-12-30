@@ -190,19 +190,6 @@ def ResolveSingleDeviceShardingPass
   ];
 }
 
-// Deprecated: InsertExplicitReshardsPass now rejects input unreduced_axes
-// directly. Kept temporarily until remaining downstream callers are removed.
-def VerifyUnreducedAxesPass : Pass<"sdy-verify-unreduced-axes", "func::FuncOp"> {
-  let summary = "Verifies the consistency of unreduced axis usage.";
-  let description = [{
-    Verifies that for every operation, if its operands have unreduced axes, the
-    operation either explicitly reduces them (e.g., via `sdy.reshard` or
-    `sdy.all_reduce`) or passes them through to its results with compatible
-    `reduction_op` (or is a boundary operation like `func.call`).
-  }];
-  let dependentDialects = ["mlir::sdy::SdyDialect"];
-}
-
 def VerifySingleMeshConsistencyPass
     : Pass<"sdy-verify-single-mesh-consistency", "ModuleOp"> {
   let summary = "Verifies single-mesh consistency after explicit reshard insertion.";
@@ -360,10 +347,9 @@ def ConvertGlobalToLocalPass : Pass<"sdy-convert-global-to-local", "ModuleOp"> {
     Converts an SDY program from global logical shapes to shard-local physical
     shapes using a type converter driven by `TensorShardingAttr`s.
 
-    Lowers all SDY collective and unreduced ops (`sdy.all_gather`,
+    Lowers all SDY collective and reshard ops (`sdy.all_gather`,
     `sdy.all_slice`, `sdy.all_to_all`, `sdy.all_reduce`, `sdy.reduce_scatter`,
-    `sdy.collective_permute`, `sdy.sharded_to_unreduced`,
-    `sdy.replicated_to_unreduced`, and remaining `sdy.reshard`),
+    `sdy.collective_permute`, and remaining `sdy.reshard`),
     `sdy.manual_computation`, and `sdy.constant` to StableHLO, dispatches
     custom-dialect ops to `PartitioningOpInterface::convertGlobalToLocal`, and
     records `@main` parameter and output shardings on `ModuleOp` as

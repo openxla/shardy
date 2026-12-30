@@ -59,7 +59,6 @@ cc_library(
         "unflatten_call_graph.cc",
         "update_non_divisible_input_output_shardings.cc",
         "verify_single_mesh_consistency.cc",
-        "verify_unreduced_axes.cc",
     ],
     hdrs = [
         "optimize_collectives_util.h",

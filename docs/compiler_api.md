@@ -217,12 +217,10 @@ func.func @main(%arg0: tensor<8x16xf32>) -> tensor<8x16xf32> {
     `sdy.all_slice`, `sdy.all_to_all`, `sdy.collective_permute`,
     `sdy.all_reduce`, and `sdy.reduce_scatter`) for global-shape collective
     representation prior to local lowering.
-*   Tensors with deferred partial reductions can carry `unreduced` axes (for
-    example `unreduced={"y"}`, `unreduced=max{"y"}`, or `unreduced=min{"y"}`).
-    Sharded or replicated axes can be moved to `unreduced` via
-    `sdy.sharded_to_unreduced` and `sdy.replicated_to_unreduced`, and
-    `unreduced` axes can be reduced explicitly via `sdy.all_reduce` or
-    `sdy.reduce_scatter`.
+*   Internally during export, tensors with deferred partial reductions can carry
+    `unreduced` axes (for example `unreduced={"y"}`, `unreduced=max{"y"}`, or
+    `unreduced=min{"y"}`), which are reduced explicitly via `sdy.all_reduce`
+    or `sdy.reduce_scatter`.
 
 ```mlir
 sdy.mesh @mesh_xy = <["x"=2, "y"=2]>

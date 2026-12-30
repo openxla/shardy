@@ -16,9 +16,8 @@ partitioner such as GSPMD.
 ## Partitioner stages
 
 When `avoid-export-for-partitioning` is `false` (the default),
-`sdy-export-pipeline` verifies unreduced axes (`-sdy-verify-unreduced-axes`),
-inserts explicit `sdy.reshard` operations (`-sdy-insert-explicit-reshards`),
-optionally checks single-mesh consistency
+`sdy-export-pipeline` inserts explicit `sdy.reshard` operations
+(`-sdy-insert-explicit-reshards`), optionally checks single-mesh consistency
 (`-sdy-verify-single-mesh-consistency`), canonicalizes reshards, and then runs
 the partitioner pipeline up to the requested `partitioner-stage`.
 
