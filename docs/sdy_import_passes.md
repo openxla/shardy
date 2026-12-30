@@ -63,9 +63,7 @@ then this pass replaces all other uses of the input of the chain, that:
   within the same block)
 
 with the result of the chain, as it should dictate the sharding of those
-uses. This pass also handles `FuncDataFlowEdgeOp` inputs and propagates
-unreduced axes backward across `stablehlo.transpose`, `stablehlo.reshape`,
-and `mhlo.copy`.
+uses. This pass also handles `FuncDataFlowEdgeOp` inputs.
 
 NOTE: The `in_shardings` of a `ManualComputationOp` are in essence sharding
 constraints on the corresponding operands, so this pass will also apply
