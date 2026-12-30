@@ -339,12 +339,15 @@ _Unflattens the call graph._
 
 Unflattens the call graph by deduplicating functions that share the same
 origin (`sdy.original_func_name`), manual axes (`sdy.func_manual_axes`), and
-(by default) input/output shardings, then removes those helper attributes.
+(by default) input/output shardings and equivalent sharded bodies (ignoring
+locations and propagation debug metadata), then removes those helper
+attributes and erases any private clones (and private callees orphaned by
+them) that become unused without removing unrelated symbols.
 
 #### Options
 
 ```
--dedup-functions-fully : If true, deduplicates all clones of the same original function (with matching manual axes) into a single shared callee (choosing the sharding variant with the most call sites), regardless of input and output shardings. If false (default), deduplicates only functions with identical input and output shardings.
+-dedup-functions-fully : If true, deduplicates all clones of the same original function (with matching manual axes) into a single shared callee (choosing the sharding variant with the most call sites), regardless of input, output, and body shardings. If false (default), deduplicates only functions with identical input/output shardings and equivalent sharded bodies.
 ```
 
 ### `-sdy-update-non-divisible-input-output-shardings`
