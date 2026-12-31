@@ -19,6 +19,7 @@ limitations under the License.
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Support/LLVM.h"
+#include "mlir/Transforms/Passes.h"
 #include "shardy/common/file_utils.h"
 #include "shardy/common/logging.h"
 #include "shardy/dialect/sdy/ir/constants.h"
@@ -131,6 +132,14 @@ void addExportPipeline(OpPassManager& pm, int& dumpIndex,
     pm.addPass(createRemoveSubAxesInInputOutputShardingsPass());
   }
   pm.addPass(createCloseShardingsPass());
+  if (options.unflattenCallGraph) {
+    // Truncating non-divisible boundaries can make signatures match even
+    // when the function bodies still have different shardings.
+    UnflattenCallGraphPassOptions unflattenOptions;
+    unflattenOptions.verifyBodyEquivalence = true;
+    pm.addPass(createUnflattenCallGraphPass(unflattenOptions));
+    pm.addPass(createSymbolDCEPass());
+  }
 
   // We dump the module after propagation at this point, since the export passes
   // before are removing internal implementation details of the propagation
