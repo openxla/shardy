@@ -88,11 +88,13 @@ sdy_opt --pass-pipeline='builtin.module(sdy-export-pipeline{partitioner-stage=co
 -   **`sdy-propagation-pipeline`**: Runs `sdy-import-pipeline`, call-graph
     flattening (unless `dedup-functions-fully=true`), sharding constraint
     application, sharding group import, `UserPriorityPropagationPass`, function
-    result propagation, call-graph unflattening, optional
-    [automatic partitioning](automatic_partitioner.md), call reshards, and
-    `sdy-export-pipeline`. On the CLI, `sdy-propagation-pipeline` exposes
+    result propagation, optional
+    [automatic partitioning](automatic_partitioner.md), and call reshards. It
+    then runs `sdy-export-pipeline` with `unflatten-call-graph=true` so that
+    export can merge callee clones that become equivalent only after closing
+    shardings. On the CLI, `sdy-propagation-pipeline` exposes
     `dedup-functions-fully` (default `false`) and disables mesh inlining
-    (`inlineMeshes = false`) for readability; C++ callers configure all options
+    (`inlineMeshes = false`) for readability. C++ callers configure propagation
     through `mlir::sdy::PropagationOptions`. See
     [SDY propagation passes](sdy_propagation_passes.md).
 -   **`sdy-export-pipeline`**: Runs post-propagation cleanup and the SPMD
@@ -114,6 +116,12 @@ sdy_opt --pass-pipeline='builtin.module(sdy-export-pipeline{partitioner-stage=co
         [SDY common passes](sdy_common_passes.md)).
     -   `update-non-divisible-input-output-shardings` (default `true`): trim
         non-divisible and sub-axis shardings on function inputs and outputs.
+    -   `unflatten-call-graph` (default `false` for standalone export): after
+        closing shardings, merge clones of the same function only if their
+        manual axes and input/output shardings match and their sharded bodies
+        are equivalent. Export then runs symbol DCE on the entire module, which
+        can remove unreferenced `private` or `nested` entry points. Setting
+        `avoid-export-for-partitioning=true` does not skip either pass.
     -   `mark-partial-result-with-unreduced-axes` (default `false`): mark
         partial reduction results with `unreduced` axes instead of inserting
         immediate all-reduces (automatically enabled when `partitioner-stage` is

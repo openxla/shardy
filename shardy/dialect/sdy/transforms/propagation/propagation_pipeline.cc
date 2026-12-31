@@ -60,6 +60,7 @@ void populateExportOptions(ExportOptions& options,
       propOptions.markPartialResultWithUnreducedAxes;
   options.rngBitGeneratorUnsafe = propOptions.rngBitGeneratorUnsafe;
   options.verifySingleMeshConsistency = propOptions.verifySingleMeshConsistency;
+  options.unflattenCallGraph = true;
 }
 
 }  // namespace
@@ -67,6 +68,8 @@ void populateExportOptions(ExportOptions& options,
 void addPropagationPipeline(OpPassManager& pm, int& dumpIndex,
                             const PropagationOptions& options) {
   addImportPipeline(pm, dumpIndex, options);
+  // TODO(b/508587496): Consider moving FlattenCallGraphPass into the import
+  // pipeline to mirror UnflattenCallGraphPass in the export pipeline.
   if (!options.dedupFunctionsFully) {  // Conservative compilation mode.
     pm.addPass(createFlattenCallGraphPass());
     pm.addPass(createSymbolDCEPass());  // After FlattenCallGraphPass.
@@ -90,8 +93,6 @@ void addPropagationPipeline(OpPassManager& pm, int& dumpIndex,
   }
   pm.addNestedPass<func::FuncOp>(createSinkFuncDataFlowEdgesPass());
   pm.addPass(createPropagateToFuncResultsPass());
-  pm.addPass(createUnflattenCallGraphPass());
-  pm.addPass(createSymbolDCEPass());  // After UnflattenCallGraphPass.
   if (options.enableAutoPartitioning) {
     pm.addPass(createSaveModuleOpPass(options.dumpDirectory,
                                       "propagation_before_auto_partitioning",
