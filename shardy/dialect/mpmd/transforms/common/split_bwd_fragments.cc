@@ -221,8 +221,9 @@ void PullResultsOutOf(IRRewriter& rewriter, FragmentOp fragment,
 
   // If the non pullable ops and the terminator are all the ops of the fragment
   // then there is simply nothing to pull.
-  if (non_pullable_ops.size() + 1 ==
-      fragment->getBlock()->getOperations().size()) {
+  if (llvm::all_of(region.front().without_terminator(), [&](Operation& op) {
+        return non_pullable_ops.contains(&op);
+      })) {
     return;
   }
   // We calculate the residuals as the root values flowing to the pullables.
