@@ -1177,3 +1177,53 @@ func.func private @foo(%arg0: tensor<8x2xi32>) -> tensor<8x2xi32> {
 func.func private @bar(%arg0: tensor<8x2xi32>) -> tensor<8x2xi32> {
   return %arg0 : tensor<8x2xi32>
 }
+
+// -----
+sdy.mesh @mesh = <["a"=2, "b"=2]>
+
+// Calling @bar_0 twice triggers flattening. Annotate its sibling @bar_1
+// directly so the difference in openness and replication survives propagation.
+// Only after closing shardings can all three calls share @bar_0.
+// CHECK-LABEL: func @main(
+// CHECK-SAME:      %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>},
+// CHECK-SAME:      %arg1: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>},
+// CHECK-SAME:      %arg2: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>})
+// CHECK-SAME:      -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>},
+// CHECK-SAME:          tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>},
+// CHECK-SAME:          tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) {
+func.func @main(
+    %arg0: tensor<8x8xf32>, %arg1: tensor<8x8xf32>, %arg2: tensor<8x8xf32>)
+    -> (tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>) {
+  // CHECK-NEXT: %[[C0:.*]] = call @bar_0(%arg0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a"}, {}]>]>} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT: %[[C1:.*]] = call @bar_0(%arg1) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a"}, {}]>]>} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT: %[[C2:.*]] = call @bar_0(%arg2) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a"}, {}]>]>} : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  // CHECK-NEXT: return %[[C0]], %[[C1]], %[[C2]] : tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>
+  %0 = call @bar_0(%arg0) : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  %1 = call @bar_0(%arg1) : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  %2 = call @bar_1(%arg2) : (tensor<8x8xf32>) -> tensor<8x8xf32>
+  return %0, %1, %2 : tensor<8x8xf32>, tensor<8x8xf32>, tensor<8x8xf32>
+}
+
+// CHECK-NOT: func private @bar_
+// CHECK-LABEL: func private @bar_0(
+// CHECK-SAME:      %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>})
+// CHECK-SAME:      -> (tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>}) {
+// CHECK-NEXT:    %[[ABS:.*]] = stablehlo.abs %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"a"}, {}]>]>} : tensor<8x8xf32>
+// CHECK-NEXT:    return %[[ABS]] : tensor<8x8xf32>
+// CHECK-NEXT:  }
+// CHECK-NOT: func private @bar_
+func.func private @bar_0(
+    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {}]>})
+    -> tensor<8x8xf32>
+    attributes {sdy.original_func_name = "bar"} {
+  %0 = stablehlo.abs %arg0 : tensor<8x8xf32>
+  return %0 : tensor<8x8xf32>
+}
+
+func.func private @bar_1(
+    %arg0: tensor<8x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a"}, {?}], replicated={"b"}>})
+    -> tensor<8x8xf32>
+    attributes {sdy.original_func_name = "bar"} {
+  %0 = stablehlo.abs %arg0 : tensor<8x8xf32>
+  return %0 : tensor<8x8xf32>
+}

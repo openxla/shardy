@@ -12,15 +12,18 @@ an extension point through `mlir::sdy::AutoPartitionerRegistry` in
 Inside `mlir::sdy::addPropagationPipeline`, Shardy checks
 `PropagationOptions::enableAutoPartitioning`:
 
-1.  Shardy runs import passes, user-priority propagation
-    (`UserPriorityPropagationPass`), function data-flow edge sinking, result
-    sharding propagation, and call-graph unflattening.
+1.  After import, Shardy flattens the call graph unless
+    `options.dedupFunctionsFully` is `true`. It then runs
+    `UserPriorityPropagationPass`, sinks function data-flow edges, and
+    propagates shardings to function results.
 2.  If `options.enableAutoPartitioning` is `true`, Shardy dumps
     `propagation_before_auto_partitioning.mlir` (when `dumpDirectory` is set)
     and calls `AutoPartitionerRegistry::addPasses(pm)` to append the registered
-    auto-partitioning passes.
-3.  Shardy then runs `InsertFuncCallReshardsPass` and `addExportPipeline` to
-    finalize shardings and run the [SPMD partitioner](spmd_partitioner.md).
+    auto-partitioning passes. With flattening enabled (the default), these
+    passes see a separate callee for each call site.
+3.  Shardy runs `InsertFuncCallReshardsPass` and then `addExportPipeline`.
+    Export closes shardings, unflattens the call graph, and runs symbol DCE
+    before [SPMD partitioning](spmd_partitioner.md).
 
 Because user-specified shardings are propagated first, the automatic partitioner
 receives a module that already reflects all user constraints and only needs to
@@ -74,7 +77,7 @@ mlir::sdy::addPropagationPipeline(pm, options);
 ## Contract for auto-partitioning passes
 
 Passes added through `AutoPartitionerRegistry` operate in place on the
-`mlir::ModuleOp` and must follow two rules:
+`mlir::ModuleOp` and must follow these rules:
 
 -   **Annotate shardings only**: passes may add or update SDY sharding
     attributes on operations, function arguments, and function results, but
@@ -83,6 +86,10 @@ Passes added through `AutoPartitionerRegistry` operate in place on the
 -   **Respect existing shardings**: the module may already carry user-specified
     and propagated shardings on entry, and Shardy's export passes will process
     the resulting shardings afterward.
+-   **Preserve call-graph metadata**: keep `sdy.original_func_name` and
+    `sdy.func_manual_axes` on functions that have them. `UnflattenCallGraphPass`
+    uses these attributes to identify clones of the same function with matching
+    manual axes.
 
 ## Integration with XLA
 

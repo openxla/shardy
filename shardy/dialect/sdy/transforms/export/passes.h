@@ -165,6 +165,14 @@ struct ExportOptions : public PassPipelineOptions<ExportOptions> {
       llvm::cl::init(false)
 #endif
   };
+
+  Option<bool> unflattenCallGraph{
+      *this, "unflatten-call-graph",
+      llvm::cl::desc(
+          "Unflatten the call graph after closing shardings, then run "
+          "whole-module symbol DCE. This can remove unreferenced private "
+          "or nested entry points."),
+      llvm::cl::init(false)};
 };
 
 // Adds a sequence of export passes needed as a post-processing step for SDY
