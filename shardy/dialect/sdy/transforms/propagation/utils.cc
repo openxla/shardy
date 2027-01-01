@@ -21,6 +21,7 @@ limitations under the License.
 #include "llvm/ADT/BitVector.h"  // IWYU pragma: keep
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"  // IWYU pragma: keep
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
@@ -63,6 +64,34 @@ PropagationDirection intersectionOfPropagationDirections(
     PropagationDirection d1, PropagationDirection d2) {
   return bothForwardAndBackward(d1, d2) ? PropagationDirection::NONE
                                         : std::min(d2, d1);
+}
+
+TensorShardingAttr getNonPlaceholderSharding(Value value) {
+  TensorShardingAttr sharding = getSharding(value);
+  if (!sharding) {
+    return nullptr;
+  }
+  if (!sharding.getReplicatedAxes().empty() ||
+      !sharding.getUnreducedAxes().empty()) {
+    return sharding;
+  }
+  if (sharding.getRank() == 0) {
+    if (auto opResult = dyn_cast<OpResult>(value);
+        opResult && opResult.getOwner()->getNumResults() > 1) {
+      return nullptr;
+    }
+    return sharding;
+  }
+  bool isPlaceholder = llvm::all_of(
+      sharding.getDimShardings(), [](const DimensionShardingAttr dimSharding) {
+        return dimSharding.emptyAxes() && !dimSharding.getIsClosed() &&
+               !dimSharding.getPriority().has_value();
+      });
+  return isPlaceholder ? nullptr : sharding;
+}
+
+bool hasNonPlaceholderSharding(Value value) {
+  return getNonPlaceholderSharding(value) != nullptr;
 }
 
 bool isEquivalent(TensorShardingAttr sharding,
